@@ -13,18 +13,19 @@ from jaxtyping import Array, Complex, Float, Key
 
 from . import config as run_config
 from .chart import flow_to_physical, physical_to_flow, sample_flow
+from .injections import eval_galaxies
 from .network import LisaFlow
 from .problem import LisaGB, window_power
 from .sample import ODE_STEPS, sample_posterior
 from .simulator import (
+    add_noise,
     clean_signal,
     log_likelihood,
     preprocess,
-    sample_observation,
-    sample_physical,
+    sample_scene,
     sample_window,
+    snr,
 )
-from .train import print_peak_memory
 
 N_DRAWS = 127
 BATCH = 10
@@ -40,14 +41,10 @@ def quantities(
     o: Complex[Array, "F 3"],
     f: Float[Array, ""],
 ) -> dict:
-    """Every test quantity of each of M parameter sets, sources in their own canonical order, loudest first."""
+    """Every test quantity of each of M parameter sets, per slot; source_snr is over the instrument alone."""
     power = window_power(problem, f)
     h = clean_signal(problem, theta[..., :, None, :], f)
     source_snr = jnp.sqrt(jnp.sum(2.0 * jnp.abs(h) ** 2 / power, axis=(-2, -1)))
-    # the same truth-independent label for the truth and every draw: sort by own snr
-    order = jnp.argsort(-source_snr, axis=-1)
-    take = lambda v: jnp.take_along_axis(v, order, axis=-1)
-    theta = jnp.take_along_axis(theta, order[..., None], axis=-2)
     # each source's template projected on the data, <o|h_s> / |h_s|
     overlap = (
         jnp.sum(2.0 * jnp.real(o * jnp.conj(h)) / power, axis=(-2, -1)) / source_snr
@@ -55,15 +52,10 @@ def quantities(
     return dict(
         x=physical_to_flow(problem, theta, f),
         f0_bins=theta[..., 0] * problem.t_obs,
-        source_snr=take(source_snr),
-        overlap=take(overlap),
+        source_snr=source_snr,
+        overlap=overlap,
         log_likelihood=log_likelihood(problem, theta, o, f),
-        snr=jnp.sqrt(
-            jnp.sum(
-                2.0 * jnp.abs(clean_signal(problem, theta, f)) ** 2 / power,
-                axis=(-2, -1),
-            )
-        ),
+        snr=snr(problem, theta, f),
     )
 
 
@@ -71,6 +63,7 @@ def quantities(
 def validate_injection(
     problem: LisaGB,
     flow: LisaFlow,
+    galaxies: Complex[Array, "G B 3"] | None,
     key: Key[Array, ""],
     n_draws: int = N_DRAWS,
     ode_steps: int = ODE_STEPS,
@@ -78,8 +71,8 @@ def validate_injection(
     """One prior injection and n_draws flow draws on it; row 0 of every quantity is the truth."""
     key_f, key_p, key_n, key_u, key_tarp = jr.split(key, 5)
     f = sample_window(problem, key_f)
-    truth = sample_physical(problem, key_p, f)
-    o = sample_observation(problem, key_n, truth, f)
+    scene = sample_scene(problem, key_p, f, galaxies)
+    truth, o = scene.p, add_noise(problem, key_n, scene.signal, f)
     y = preprocess(problem, o, f)
     z0 = jr.normal(key_u, (n_draws, *truth.shape))
     post = sample_posterior(problem, flow, z0, y, f, ode_steps)
@@ -279,7 +272,7 @@ def report(rows: dict, title: str) -> None:
                 )
             )
         print(
-            f"{'f0 width/ideal':>15}"
+            f"{'f0 width/bound':>15}"
             + "".join(
                 f"{median(rows['width_ratio'][:, s], band[:, s]):18.1f}"
                 for s in range(n_sources)
@@ -293,12 +286,13 @@ def sample(
     """Draw the flow on n_validation prior injections: every quantity, row 0 the truth."""
     n, ode_steps = config.n_validation, config.ode_steps
     print(f"\nvalidation: injections {n}, draws {N_DRAWS}", flush=True)
-    # a stream of plain prior injections apart from the eval's and the scorecard's
+    # a stream of plain prior injections apart from the eval's
     keys = jr.split(jr.fold_in(jr.key(config.seed), 1), n)
     # BATCH injections per call: one injection's 127 draws leave the GPU latency-bound
     batched = eqx.filter_jit(
-        eqx.filter_vmap(validate_injection, in_axes=(None, None, 0, None, None))
+        eqx.filter_vmap(validate_injection, in_axes=(None, None, None, 0, None, None))
     )
+    galaxies = eval_galaxies(problem, config.seed)
     rows, start = [], time.perf_counter()
     for i in range(0, n, BATCH):
         rows.append(
@@ -307,6 +301,7 @@ def sample(
                 batched(
                     problem,
                     flow,
+                    galaxies,
                     keys[i : i + BATCH],
                     N_DRAWS,
                     ode_steps,
@@ -318,7 +313,6 @@ def sample(
                 f"[{i + BATCH}/{n}] injections drawn, {time.perf_counter() - start:.0f} s",
                 flush=True,
             )
-    print_peak_memory()
     return {k: np.concat([r[k] for r in rows]) for k in rows[0]}
 
 

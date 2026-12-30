@@ -7,9 +7,10 @@ import jax.random as jr
 from canna.lisa.physics import (
     equatorial_to_galactic,
     galactic_scales,
+    sample_sky,
     sky_log_density,
 )
-from canna.lisa.problem import LisaGB, noise_psd
+from canna.lisa.problem import LisaGB, f0_window, noise_psd
 from canna.lisa.simulator import clean_signal, sample_physical, snr
 from ._helpers import window
 
@@ -59,11 +60,12 @@ def test_sample_physical_columns_respect_declared_ranges_and_angle_domains():
     # [-pi/2, pi/2]) per 2-angle block.
     problem = LisaGB(n_sources=8)
     p = sample_physical(problem, jr.key(44), window(problem))
+    low, high = f0_window(problem, window(problem))
     f0, fdot, amp = p[..., 0], p[..., 1], p[..., 2]
     sky_azimuth, sky_latitude = p[..., 3], p[..., 4]
     orient_azimuth, orient_latitude = p[..., 5], p[..., 6]
     phi0 = p[..., 7]
-    assert jnp.all((f0 >= problem.f0_range[0]) & (f0 <= problem.f0_range[1]))
+    assert jnp.all((f0 >= low) & (f0 <= high))
     assert jnp.all(fdot > 0)
     assert jnp.all(amp > 0)
     assert jnp.all((sky_azimuth >= 0) & (sky_azimuth < 2 * jnp.pi))
@@ -97,15 +99,8 @@ def test_sample_physical_supports_zero_sources():
 
 
 def test_sky_follows_the_galactic_prior():
-    # sky and orientation are drawn independently of the band, so a narrow one will do
-    problem = LisaGB(n_sources=3, t_obs=1.0e6, f0_range=(3.0e-3, 3.2e-3))
-    f = window(problem)
-    draws = jax.lax.map(
-        lambda key: sample_physical(problem, key, f),
-        jr.split(jr.key(6), 4096),
-        batch_size=512,
-    )
-    l, b = equatorial_to_galactic(draws[..., 3].ravel(), draws[..., 4].ravel())
+    sky = jax.vmap(sample_sky)(jr.split(jr.key(6), 12288))
+    l, b = equatorial_to_galactic(sky[:, 0], sky[:, 1])
     scale = jnp.asarray(galactic_scales())
     assert jnp.allclose(jnp.mean(jnp.stack([l, b]), axis=1), 0.0, atol=0.05 * scale)
     assert jnp.allclose(jnp.std(jnp.stack([l, b]), axis=1), scale, rtol=0.1)

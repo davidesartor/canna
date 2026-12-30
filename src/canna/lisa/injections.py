@@ -1,25 +1,33 @@
-"""The eval's injections, one per log-uniform window, and their Fisher forecasts."""
+"""A subband's eval injections, one per window, and their Fisher forecasts."""
 
 from functools import partial
+from typing import NamedTuple
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 from einops import rearrange
-from jaxtyping import Array
+from jaxtyping import Array, Complex, Float, Key
 
-from .problem import LisaGB, window_centre
+from .problem import LisaGB
 from .simulator import (
     log_likelihood,
+    sample_galaxies,
     sample_observation,
     sample_physical,
+    sample_scene,
     sample_window,
-    snr,
+    snr_over_unresolved,
+    source_snrs,
+    window_quantile,
 )
 
 N_POSTERIOR = 1024
 N_INJECTIONS = 128
+# the eval's own galaxies, unseen in training
+N_EVAL_GALAXIES = 4
 N_PRIOR_DRAWS = 1024
 N_FISHER_DRAWS = 32
 
@@ -43,36 +51,61 @@ def fisher_draws(
     return mean + (z / jnp.sqrt(w)) @ v.T / d
 
 
-def sort_by_f0(p: Array) -> Array:
-    """Sources by ascending f0, the slot order training teaches the flow; any leading axes."""
-    return jnp.take_along_axis(p, jnp.argsort(p[..., 0], axis=-1)[..., None], axis=-2)
+def eval_galaxies(problem: LisaGB, seed: int) -> Complex[Array, "G B 3"] | None:
+    """The faint sources of the eval, scorecard and validation windows."""
+    return sample_galaxies(problem, jr.fold_in(jr.key(seed), 6), N_EVAL_GALAXIES)
 
 
-def eval_injections(problem: LisaGB, seed: int):
-    """N_INJECTIONS windows log-uniform over the band, lowest f first, one prior injection each, sources by f0.
+class Injections(NamedTuple):
+    """The eval's windows: the sources to infer in their slots' order, their snrs over the instrument and the
+    unresolved sources, the whole noiseless signal and a noise key."""
 
-    Returns (latents [N, S, 8], windows, window SNRs, noise keys, prior precision).
-    """
+    p: Float[Array, "J S 8"]
+    f: Float[Array, " J"]
+    snr: Float[Array, "J S"]
+    signal: Complex[Array, "J F 3"]
+    noise_key: Key[Array, " J"]
+
+
+@eqx.filter_jit
+def sort_by_snr(
+    problem: LisaGB, p: Float[Array, "N S 8"], f: Float[Array, ""]
+) -> Float[Array, "N S 8"]:
+    """Each draw's sources in their slots' order, for draws without slots (MCMC) that hold all the window's sources."""
+
+    def order(q: Float[Array, "S 8"]) -> Float[Array, "S 8"]:
+        S = len(q)
+        first_bin = problem.response.get_kmin(q[:, 0])
+        snrs = snr_over_unresolved(
+            problem, source_snrs(problem, q, f), first_bin, jnp.ones(S, bool), jnp.zeros(S)
+        )
+        return q[jnp.argsort(-snrs)]
+
+    return jax.lax.map(order, p, batch_size=64)
+
+
+def eval_injections(problem: LisaGB, seed: int) -> Injections:
+    """N_INJECTIONS windows spread evenly over the subband's window distribution, lowest f first, one scene each."""
     # the seed's stream 3: training splits it in three, and fold_in(key, i) is split(key, n)[i]
-    key_pick, key_window, key_noise, key_prior = jr.split(jr.fold_in(jr.key(seed), 3), 4)
-    # one log-uniform draw in each of N_INJECTIONS equal log-f0 bins
-    lo, hi = np.log10(problem.f0_range)
-    u = (np.arange(N_INJECTIONS) + np.asarray(jr.uniform(key_window, (N_INJECTIONS,)))) / N_INJECTIONS
-    windows = jax.vmap(partial(window_centre, problem))(jnp.asarray(10.0 ** (lo + u * (hi - lo))))
-    latents = sort_by_f0(
-        jax.vmap(partial(sample_physical, problem))(jr.split(key_pick, N_INJECTIONS), windows)
+    key_scene, key_window, key_noise = jr.split(jr.fold_in(jr.key(seed), 3), 3)
+    # one draw in each of N_INJECTIONS equal shares of the windows
+    u = (jnp.arange(N_INJECTIONS) + jr.uniform(key_window, (N_INJECTIONS,))) / N_INJECTIONS
+    f = jax.vmap(partial(window_quantile, problem))(u)
+    galaxies = eval_galaxies(problem, seed)
+    scene = jax.vmap(lambda key, f: sample_scene(problem, key, f, galaxies))(
+        jr.split(key_scene, N_INJECTIONS), f
     )
-    snrs = np.asarray(jax.lax.map(lambda pc: snr(problem, *pc), (latents, windows)))
+    return Injections(
+        scene.p, f, scene.snr, scene.signal, jr.split(key_noise, N_INJECTIONS)
+    )
 
-    # Gaussian-approx prior precision, in physical units, from plain prior draws
-    key_prior_window, key_prior_pick = jr.split(key_prior)
-    prior_windows = jax.vmap(partial(sample_window, problem))(jr.split(key_prior_window, N_PRIOR_DRAWS))
-    prior_latents = jax.vmap(partial(sample_physical, problem))(
-        jr.split(key_prior_pick, N_PRIOR_DRAWS), prior_windows
-    )
-    prior_prec_p = scaled_inverse(jnp.cov(rearrange(prior_latents, "n s p -> (s p) n")))
-    # latents stay on device: clean_signal writes the chirp in with .at[].set()
-    return latents, windows, snrs, jr.split(key_noise, N_INJECTIONS), prior_prec_p
+
+def prior_precision(problem: LisaGB, seed: int) -> Float[Array, "D D"]:
+    """The Gaussian-approximate prior precision of a window's sources, in physical units, from plain prior draws."""
+    key_window, key_p = jr.split(jr.fold_in(jr.key(seed), 7))
+    f = jax.vmap(partial(sample_window, problem))(jr.split(key_window, N_PRIOR_DRAWS))
+    p = jax.vmap(partial(sample_physical, problem))(jr.split(key_p, N_PRIOR_DRAWS), f)
+    return scaled_inverse(jnp.cov(rearrange(p, "n s p -> (s p) n")))
 
 
 def fisher_samples(

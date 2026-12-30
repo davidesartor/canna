@@ -9,14 +9,12 @@ from pathlib import Path
 import numpy as np
 from einops import rearrange
 
-from .samples import robust_width
+from .samples import HALF_LIMIT, robust_width
 
 # the obliquity of the ecliptic at J2000 [rad]: LisaGB's sky is equatorial (lisaorbits v3), papers quote ecliptic
 OBLIQUITY = np.deg2rad(23.4392911)
 # draws per source the corner report keeps of each set: 64 injections at full draws make a ~30 MB page
 PAGE_DRAWS = {"flow": 512, "mcmc": 512, "fisher": 256}
-# float16 holds offsets from the truth in robust flow widths; past this they are only "off the page"
-HALF_LIMIT = 6.0e4
 COORDINATES = {
     "physical": ["f₀", "log₁₀ ḟ", "log₁₀ A", "λ", "β", "ψ", "ι", "φ₀"],
     "flow": [
@@ -191,43 +189,47 @@ def corner_index(
     return {"meta": meta, "injections": injections}, b"".join(blob)
 
 
-def corner_data(eval_dir: Path) -> tuple[dict, bytes]:
-    """The eval corner page's index and draws: the flow's draws, the Fisher's and, once `mcmc pack` has
-    run on the problem, the eval catalog's MCMC reference."""
+def eval_record(band_dir: Path) -> tuple:
+    """A subband's eval folder <run>/eval/<tag>/band<b>: its run's config.yaml, its eval.yaml and its problem."""
     import yaml
 
+    from .problem import subband_problems
+
+    config = yaml.safe_load((band_dir.parents[2] / "config.yaml").read_text())
+    stage = yaml.safe_load((band_dir.parent / "eval.yaml").read_text())
+    band = int(band_dir.name.removeprefix("band"))
+    problems = subband_problems(config["n_sources"], **config["problem"])
+    return config, stage, problems[band]
+
+
+def corner_data(band_dir: Path) -> tuple[dict, bytes]:
+    """The eval corner page's index and draws: the flow's draws, the Fisher's and, once `mcmc pack` has
+    run on the problem, the eval catalog's MCMC reference."""
     from .mcmc import load_reference
-    from .problem import LisaGB
     from .samples import load as load_samples
 
-    run_dir = eval_dir.parents[1]
-    config = yaml.safe_load((run_dir / "config.yaml").read_text())
-    stage = (
-        yaml.safe_load((eval_dir / "eval.yaml").read_text())
-        if (eval_dir / "eval.yaml").exists()
-        else {}
-    )
-    problem = LisaGB(**config["problem"])
-    d = load_samples(eval_dir / "draws.npz")
+    run_dir = band_dir.parents[2]
+    config, stage, problem = eval_record(band_dir)
+    d = load_samples(band_dir / "draws.npz")
     reference = load_reference(problem, config["seed"])
     if reference is not None and (
         reference["truth"].shape != d["truth"].shape
         or not np.allclose(reference["truth"], d["truth"])
     ):
         print(
-            f"[plots] {eval_dir}: the MCMC reference's truths differ, left out",
+            f"[plots] {band_dir}: the MCMC reference's truths differ, left out",
             file=sys.stderr,
         )
         reference = None
     sets = []
     for j in range(len(d["truth"])):
         sets.append({"flow": d["draws"][j], "fisher": d["fisher"][j]})
-        if reference is not None and np.isfinite(reference["mcmc"][j]).all():
+        if reference is not None and np.isfinite(reference["mcmc"][j]).any():
             sets[j]["mcmc"] = reference["mcmc"][j]
     index, blob = corner_index(problem, d, sets, lead="flow")
     index["meta"] |= {
         "title": f"{run_dir.name}: corners",
-        "subtitle": f"{config.get('name', '')} at {str(config.get('commit', ''))[:7]}, eval {eval_dir.name}"
+        "subtitle": f"{config.get('name', '')} at {str(config.get('commit', ''))[:7]}, eval {band_dir.parent.name}, {band_dir.name}"
         f" (epoch {int(d['epoch'])}, {stage.get('ode_steps', config.get('ode_steps'))} ODE steps,"
         f" {stage.get('weights', config.get('weights'))} weights).",
     }
@@ -319,7 +321,7 @@ window.onerror = (message, source, line) => {
   <div class="stack"><span class="k">Coordinates</span><div class="seg" id="view" style="--cols: 2"></div></div>
   <div class="stack"><label class="k" for="win">Window, by frequency: <output id="win-out"></output></label><input type="range" id="win" min="0" step="1"></div>
   <div class="stack"><label class="k" for="rank">Window, by SNR: <output id="rank-out"></output></label><input type="range" id="rank" min="0" step="1"></div>
-  <div class="stack"><span class="k">Source (SNR, lowest f₀ first)</span><div class="seg" id="src" style="--cols: 5"></div></div>
+  <div class="stack"><span class="k">Source (SNR, highest first)</span><div class="seg" id="src" style="--cols: 5"></div></div>
   <div class="stack"><span class="k">Eval sources by SNR</span><div class="seg" id="picks" style="--cols: 3"></div></div>
   <p class="note">Click a corner cell to enlarge it, a legend entry to cycle it through points and contours, contours only and hidden. The view lives in the URL, so a link reopens it.</p>
 </aside>
@@ -342,7 +344,7 @@ window.onerror = (message, source, line) => {
       <ul>
         <li><b>Physical:</b> f₀ in frequency bins from the window's first bin (per source: offset from the truth), log₁₀ of the chirp ḟ in Hz/s and of the strain amplitude A, the <b>ecliptic</b> longitude λ and latitude β (rotated from the simulator's equatorial RA and Dec by the J2000 obliquity, 23.4393°; λ unwrapped around the truth), the polarisation ψ, the inclination ι (sin ι uniform in [−1, 1]) and the initial phase φ₀. ψ and φ₀ are folded onto the copy nearest the truth by the likelihood's exact symmetries ψ → ψ + π and (ψ, φ₀) → (ψ + π/2, φ₀ + π).</li>
         <li><b>Flow:</b> the 8 coordinates the network learns (<code>chart.physical_to_flow</code>): x<sub>f</sub> = (2 ln f₀ − ln f<sub>lo</sub> − ln f<sub>hi</sub>) / (ln f<sub>hi</sub> − ln f<sub>lo</sub>) over the window's drawable f₀ range (one unit is half of it); x<sub>ḟ</sub> = (log₁₀ ḟ − μ(f₀)) / σ, standardised by the (f₀, ḟ, A) prior's conditional mean and std at f₀; galactic l and b over the galactic sky prior's stds; and the helicity amplitudes z± = asinh(A / A₁ · (1 ∓ sin ι)² / 4) · e<sup>i(φ₀′ ± 2ψ)</sup>, A₁ the amplitude of SNR ≈ 1 and φ₀′ the phase at mid-observation. They need no folding: every (ψ, φ₀) copy has the same z±.</li>
-        <li><b>Sets:</b> the flow's draws, the joint MCMC (all the window's sources free) and the Fisher forecast (Hessian averaged over noise, plus the prior), every draw's sources ordered by f₀ as the truth's, whichever the page has, each thinned as the header says. The first in the legend leads: it sets the axes and the widths, and its density is shaded. Contours hold 39% and 86% of each set (1σ and 2σ of a 2-D Gaussian); widths are 1.4826 × MAD.</li>
+        <li><b>Sets:</b> the flow's draws, the joint MCMC (the window's loud sources free) and the Fisher forecast (Hessian averaged over noise, plus the prior), every draw's sources ordered by falling SNR as the truth's, whichever the page has, each thinned as the header says. The first in the legend leads: it sets the axes and the widths, and its density is shaded. Contours hold 39% and 86% of each set (1σ and 2σ of a 2-D Gaussian); widths are 1.4826 × MAD.</li>
       </ul>
     </details>
   </div>
@@ -804,9 +806,9 @@ def write_corner(path: Path, index: dict, blob: bytes) -> Path:
     return path
 
 
-def corner_report(eval_dir: Path) -> Path:
-    """eval_dir/corner.html: one interactive page of every eval injection's corners, physical and flow coordinates."""
-    return write_corner(eval_dir / "corner.html", *corner_data(eval_dir))
+def corner_report(band_dir: Path) -> Path:
+    """band_dir/corner.html: one interactive page of every eval injection's corners, physical and flow coordinates."""
+    return write_corner(band_dir / "corner.html", *corner_data(band_dir))
 
 
 def significant(values, digits: int = 4) -> list:
@@ -914,8 +916,8 @@ window.onerror = (message, source, line) => {
   <div class="tiles" id="tiles"></div>
   <div class="card">
     <h2>Losses</h2>
-    <p class="note">Train: per chunk of steps, the median (line) and 10–90% (band) of the per-step values. Eval catalog: once per epoch, on the eval's injections and noise, the same every epoch, each injection at the midpoints of 16 equal steps of flow time; the lowest frame + flow picks the best checkpoint, beside the latest.</p>
-    <div class="legend"><span><svg width="22" height="10"><rect x="1" y="1" width="20" height="8" fill="var(--s1)" fill-opacity="0.18"/><line x1="1" x2="21" y1="5" y2="5" stroke="var(--s1)" stroke-width="1.5"/></svg>train</span><span><svg width="22" height="10"><line x1="1" x2="21" y1="5" y2="5" stroke="var(--s2)" stroke-width="2"/></svg>eval catalog</span></div>
+    <p class="note">Train: per chunk of steps, the median (line) and 10–90% (band) of the per-step values. Eval catalog: once per epoch, on the eval's injections and noise, the same every epoch, each injection once in each of 16 bins of log₁₀(1 − t); the lowest volume + flow picks the best checkpoint, beside the latest. Dashed: the average of the weights over the last steps (mean age 5% of the run so far), on a fresh training batch of each subband and on the catalog, the subbands weighted by their share of the windows; it previews what a cooldown would give and is never the result. Latest − averaged: volume + flow on the same fresh batches, above 0 where averaging helps.</p>
+    <div class="legend"><span><svg width="22" height="10"><rect x="1" y="1" width="20" height="8" fill="var(--s1)" fill-opacity="0.18"/><line x1="1" x2="21" y1="5" y2="5" stroke="var(--s1)" stroke-width="1.5"/></svg>train</span><span><svg width="22" height="10"><line x1="1" x2="21" y1="5" y2="5" stroke="var(--s2)" stroke-width="2"/></svg>eval catalog</span><span><svg width="22" height="10"><line x1="1" x2="21" y1="5" y2="5" stroke="var(--ink-2)" stroke-width="1.5" stroke-dasharray="4 3"/></svg>averaged weights</span></div>
     <div class="grid" id="losses"></div>
   </div>
   <div class="card">
@@ -929,7 +931,7 @@ window.onerror = (message, source, line) => {
   </div>
   <div class="card">
     <h2>Flow per flow time and SNR or window f₀</h2>
-    <div class="stack" style="max-width: 520px"><div class="seg" id="flow-mode" style="--cols: 2"></div></div>
+    <div class="stack" style="max-width: 260px"><div class="seg" id="flow-mode" style="--cols: 1"></div></div>
     <div class="stack" style="max-width: 360px"><div class="seg" id="flow-by" style="--cols: 2"></div></div>
     <div class="stack" style="max-width: 360px"><div class="seg" id="flow-group" style="--cols: 5"></div></div>
     <p class="note" id="flow-note"></p>
@@ -941,15 +943,15 @@ window.onerror = (message, source, line) => {
     <details>
       <summary>What the curves are</summary>
       <ul>
-        <li><b>frame</b>: the frame's Gaussian NLL of x₁, (x₁ − μ)²/σ² + 2 log(σ/σ<sub>prior</sub>). Once per observation, the data stream sets a frame (μ, σ) per source coordinate, a zoom on the prior's mean and width; the training loss weights it by sg(σ/σ<sub>prior</sub>) and adds a 10⁻³ ridge on the zoom, unweighted, which floors σ near 0.005 σ<sub>prior</sub>. <b>flow</b>: the flow's Gaussian NLL of z₁ = (x₁ − μ)/σ, the truth in the frame; the sampler steps along (m − z<sub>t</sub>) / (1 − t) and returns μ + σ z₁. Both negative once σ &lt; 1. <b>grad norm</b>: before clipping.</li>
-        <li><b>Frame per window f₀ and SNR</b>: each eval-catalog source in the bin of its window's f₀ and its own true SNR, per coordinate group (f₀, ḟ, sky, z₊, z₋). Width ÷ prior: mean log₁₀ σ/σ<sub>prior</sub>. χ²/dof: the mean (x₁ − μ)²/σ², 1 where the frame's σ is calibrated, above it where too narrow. f₀ width ÷ Fisher: mean log₁₀ of f₀'s σ over the monochromatic Fisher width √3/(π SNR T); 0 at the Fisher width.</li>
-        <li><b>Flow per flow time and SNR or window f₀</b>: each source once in each bin of log₁₀(1 − t), 1 − t the flow time left, and in the bin of its true SNR; per window f₀, each injection, the mean over its sources. Width ÷ frame: mean log₁₀ σ<sub>z</sub>, the flow's predicted width of z₁ in units of the frame's σ; χ²/dof: the mean (z₁ − m)²/σ<sub>z</sub>², 1 where σ<sub>z</sub> is calibrated.</li>
+        <li><b>volume</b>: 2 log(cos θ · w/w<sub>prior</sub>), only logged. Once per observation, the data stream sets a frame per source coordinate, a center μ and a half-width w; it trains on the pinball losses that put the 10% and 90% quantiles of x₁ at μ ∓ w. <b>flow</b>: the flow's mean squared error on its target u = k cos θ − z₀ sin θ, with k = (x₁ − μ)/w and θ = atan2(w t, 1 − t); the sampler steps along dw = m dθ in the frame. The two add up to −2 log density of x₁ given the noisy point, up to constants, for a unit normal error of u. <b>grad norm</b>: before clipping.</li>
+        <li><b>Frame per window f₀ and SNR</b>: each eval-catalog source in the bin of its window's f₀ and its own true SNR, per coordinate group (f₀, ḟ, sky, z₊, z₋). Width ÷ prior: mean log₁₀ w/w<sub>prior</sub>. Share inside: the share of sources with |x₁ − μ| &lt; w, 0.8 where the frame is calibrated, below it where too narrow. f₀ width ÷ Fisher: mean log₁₀ of f₀'s w/1.28 (a Gaussian's σ) over the monochromatic Fisher width √3/(π SNR T); 0 at the Fisher width.</li>
+        <li><b>Flow per flow time and SNR or window f₀</b>: each source once in each bin of log₁₀(1 − t), 1 − t the flow time left, and in the bin of its true SNR; per window f₀, each injection, the mean over its sources. The value is the mean (u − m)², whose best is the variance of u given the noisy point: 0.6 early and 1 late for a Gaussian posterior the frame is calibrated to.</li>
       </ul>
     </details>
   </div>
   <div class="card">
     <h2>Optimizer</h2>
-    <p class="note">Grad norm before clipping, per chunk of steps as above; the backbone's weight RMS once per epoch.</p>
+    <p class="note">Grad norm before clipping, per chunk of steps as above; the backbone's weight RMS and each token stream's largest absolute activation over the blocks, on the catalog, once per epoch.</p>
     <div class="grid" id="optimizer"></div>
   </div>
 </div>
@@ -959,10 +961,10 @@ window.onerror = (message, source, line) => {
 <script>
 "use strict";
 const META = DATA.meta, E = META.epochs, G = META.groups;
-const LOSSES = {frame: "frame loss", flow: "flow loss", grad_norm: "grad norm"};
-const CATALOG = {w_rms: "backbone weight RMS"};
+const LOSSES = {frame: "volume", flow: "flow loss", grad_norm: "grad norm"};
+const CATALOG = {w_rms: "backbone weight RMS", max_data: "largest activation, data", max_registers: "largest activation, registers", max_sources: "largest activation, sources", max_sinks: "largest activation, sinks"};
 const PICKED = DATA.binned_epochs, K = PICKED.length;
-const S = {k: K - 1, frame: {mode: "width", group: G[0]}, flow: {mode: "width", group: G[0], by: "snr"}};
+const S = {k: K - 1, frame: {mode: "width", group: G[0]}, flow: {mode: "mse", group: G[0], by: "snr"}};
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 function rgba(name, alpha) {
@@ -1141,25 +1143,33 @@ const STEP_AXIS = {log: true, label: "step"};
 const trainLayers = (q, shift) => [{type: "band", x: DATA.train.step, lo: shift(q.lo), hi: shift(q.hi), colour: "--s1"}, {type: "line", x: DATA.train.step, y: shift(q.median), colour: "--s1", width: 1.5}];
 const trainRows = (q, k) => `${row("", "train 90%", sig(q.hi[k]))}${row("--s1", "train median", sig(q.median[k]))}${row("", "train 10%", sig(q.lo[k]))}`;
 // the epoch whose end is the first at or after a step: the eval-catalog point that step leads to
+const evalAt = s => { const e = DATA.average.step.findIndex(v => v >= s); return e < 0 ? DATA.average.step.length - 1 : e; };
 const epochAt = s => { const e = DATA.epoch_step.findIndex(v => v >= s); return e < 0 ? E - 1 : e; };
 
 // train and eval catalog of one loss on one chart, above one shared floor
 function losses() {
-  const t = DATA.train, h = DATA.catalog, parent = document.getElementById("losses");
+  const t = DATA.train, h = DATA.catalog, a = DATA.average, parent = document.getElementById("losses");
   for (const name of ["frame", "flow"]) {
     const q = t.losses[name], c = h[name];
     if (!q) continue;
-    const gap = aboveFloor([q.lo, q.median, q.hi, c || []]);
+    const batch = a[name], catalog = a[`catalog_${name}`];
+    const gap = aboveFloor([q.lo, q.median, q.hi, c || [], batch, catalog]);
     const layers = trainLayers(q, gap.shift);
     if (c) layers.push({type: "line", x: DATA.epoch_step, y: gap.shift(c), colour: "--s2"});
+    layers.push({type: "line", x: a.step, y: gap.shift(batch), colour: "--s1", width: 1.5, dash: [4, 3]}, {type: "line", x: a.step, y: gap.shift(catalog), colour: "--s2", width: 1.5, dash: [4, 3]});
     plot(chartIn(parent, `loss-${name}`, LOSSES[name]), {
       x: STEP_AXIS, y: {log: true, label: gap.label(LOSSES[name])}, sync: "step", layers,
       hover: {x: t.step, html: k => {
-        const e = epochAt(t.step[k]);
-        return `step ${kilo(t.step[k])}<table>${trainRows(q, k)}${c ? row("--s2", `eval, epoch ${e + 1}`, sig(c[e])) : ""}</table>`;
+        const e = epochAt(t.step[k]), m = evalAt(t.step[k]);
+        return `step ${kilo(t.step[k])}<table>${trainRows(q, k)}${c ? row("--s2", `eval, epoch ${e + 1}`, sig(c[e])) : ""}${row("--s1", "averaged, train", sig(batch[m]))}${row("--s2", "averaged, eval", sig(catalog[m]))}</table>`;
       }},
     });
   }
+  plot(chartIn(parent, "loss-gap", "latest − averaged weights"), {
+    x: STEP_AXIS, y: {label: "volume + flow, same batch"}, sync: "step",
+    layers: [{type: "hline", at: 0}, {type: "line", x: a.step, y: a.gap, colour: "--s1", width: 1.5}],
+    hover: {x: a.step, html: k => `step ${kilo(a.step[k])}<table>${row("--s1", "latest − averaged", sig(a.gap[k]))}</table>`},
+  });
 }
 function optimizer() {
   const q = DATA.train.losses.grad_norm, h = DATA.catalog, step = DATA.epoch_step, parent = document.getElementById("optimizer");
@@ -1187,26 +1197,23 @@ const AXES = {
 };
 const span = (axis, b) => `[${sig(10 ** axis.edges[b])}, ${sig(10 ** axis.edges[b + 1])}]${axis.unit}`;
 const BIN_TEXT = {snr: "SNR", f0: "f₀", time: "1 − t"};
-const CALIBRATED = "1 where σ is calibrated, above it where σ is too narrow.";
 const CARDS = {
   frame: {
     axes: () => ["f0", "snr"],
     modes: [
-      {v: "width", html: "width ÷ prior", y: "log₁₀ σ ÷ σ_prior", data: () => DATA.frame.width,
-       note: "Mean log₁₀ of the frame's σ over the prior's, per bin of the window's f₀ and the source's true SNR: darker where narrower."},
-      {v: "calibration", html: "χ²/dof", y: "χ²/dof = mean (error ÷ σ)²", log: true, ref: 1, data: () => DATA.frame.calibration,
-       note: `Mean of (x₁ − μ)²/σ², the frame's squared error in units of its own σ, per bin of the window's f₀ and the source's true SNR; ${CALIBRATED} Red where too narrow, blue where too wide.`},
+      {v: "width", html: "width ÷ prior", y: "log₁₀ w ÷ w_prior", data: () => DATA.frame.width,
+       note: "Mean log₁₀ of the frame's half-width over the prior's, per bin of the window's f₀ and the source's true SNR: darker where narrower."},
+      {v: "calibration", html: "share inside", y: "share of sources inside the frame", ref: 0.8, flip: true, data: () => DATA.frame.calibration,
+       note: "Share of sources within the frame's half-width of its center, per bin of the window's f₀ and the source's true SNR; 0.8 where the frame is calibrated. Red where too narrow, blue where too wide."},
       {v: "fisher", html: "f₀ width ÷ Fisher", y: "log₁₀ σ_f₀ ÷ Fisher width", ref: 0, flip: true, data: () => DATA.frame.f0_fisher, single: true,
-       note: "Mean log₁₀ of f₀'s frame σ over the monochromatic Fisher width √3/(π SNR T), per bin of the window's f₀ and the source's true SNR; 0 at the Fisher width, red below it, blue above."},
+       note: "Mean log₁₀ of f₀'s frame half-width ÷ 1.28 (a Gaussian's σ) over the monochromatic Fisher width √3/(π SNR T), per bin of the window's f₀ and the source's true SNR; 0 at the Fisher width, red below it, blue above."},
     ],
   },
   flow: {
     axes: () => ["time", S.flow.by],
     modes: [
-      {v: "width", html: "width ÷ frame", y: "log₁₀ σ_z", data: () => DATA.flow.width[S.flow.by],
-       note: "Mean log₁₀ σ_z, the flow's predicted width of z₁ in the frame, per log-spaced bin of flow time and the source's SNR or the window's f₀: below 0 where the flow resolves beyond the frame, darker where narrower."},
-      {v: "calibration", html: "χ²/dof", y: "χ²/dof = mean (error ÷ σ_z)²", log: true, ref: 1, data: () => DATA.flow.calibration[S.flow.by],
-       note: `Mean of (z₁ − m)²/σ_z², the flow's squared error in units of its own σ_z, per log-spaced bin of flow time and the source's SNR or the window's f₀; ${CALIBRATED} Red where too narrow, blue where too wide.`},
+      {v: "mse", html: "mean squared error", y: "mean (u − m)²", log: true, ref: 1, data: () => DATA.flow.mse[S.flow.by],
+       note: "Mean of (u − m)², the flow's squared error on its target in the frame, per log-spaced bin of flow time and the source's SNR or the window's f₀: where the posterior is a Gaussian the frame is calibrated to, the best is 0.6 early (1 − t ≫ w) and 1 late. Blue below 1, red above."},
     ],
   },
 };
@@ -1413,13 +1420,18 @@ def run_report(run_dir: Path) -> Path:
         1 - (np.arange(chunks) + 0.5) / chunks
     )
 
+    # the weight average against the latest weights, on the same fresh batches
+    average = np.average(h["average"], axis=2, weights=h["band_shares"])
+    average, interval = rearrange(average, "e v l -> (e v) l"), int(h["eval_interval"])
+    gap = average[:, :2].sum(-1) - average[:, 2:4].sum(-1)
+
     evals = [
         {
-            "name": path.parent.name,
-            "corner": (path.parent / "draws.npz").exists(),
-            "validation": (path.parent / "scorecard.npz").exists(),
+            "name": f"{band_dir.parent.name}/{band_dir.name}",
+            "corner": (band_dir / "draws.npz").exists(),
+            "validation": (band_dir / "scorecard.npz").exists(),
         }
-        for path in sorted((run_dir / "eval").glob("*/eval.yaml"))
+        for band_dir in sorted((run_dir / "eval").glob("*/band*"))
     ]
     loss_names = [str(name) for name in h["loss_names"]]
     # the binned diagnostics at up to RUN_BINNED_EPOCHS epochs, evenly spaced from the first to the latest
@@ -1455,6 +1467,14 @@ def run_report(run_dir: Path) -> Path:
             str(name): significant(h["catalog"][:, c])
             for c, name in enumerate(h["catalog_names"])
         },
+        "average": {
+            "step": (interval * np.arange(1, len(average) + 1)).tolist(),
+            "gap": significant(gap),
+        }
+        | {
+            str(name): significant(average[:, c])
+            for c, name in enumerate(h["average_names"])
+        },
         "epoch_step": steps.astype(int).tolist(),
         "binned_epochs": picked.tolist(),
         "frame": {
@@ -1463,10 +1483,7 @@ def run_report(run_dir: Path) -> Path:
             "f0_fisher": significant(h["f0_fisher"][picked]),
         },
         "flow": {
-            name: {
-                by: significant(h[f"flow_{name}_{by}"][picked]) for by in ("snr", "f0")
-            }
-            for name in ("width", "calibration")
+            "mse": {by: significant(h[f"flow_mse_{by}"][picked]) for by in ("snr", "f0")},
         },
     }
     page = RUN_PAGE
@@ -1592,7 +1609,7 @@ window.onerror = (message, source, line) => {
   </div>
   <div class="card" id="sharpness-card">
     <h2>Sharpness</h2>
-    <p class="note">The f₀ posterior's robust width over the monochromatic Fisher bound √3 / (π SNR) at the draws' median SNR, per slot (sources loudest first); lines are running medians, the shade is the picked SNR band.</p>
+    <p class="note">The f₀ posterior's robust width over the monochromatic Fisher bound √3 / (π SNR) at the draws' median SNR, per slot (by falling SNR over the unresolved sources); lines are running medians, the shade is the picked SNR band.</p>
     <div class="legend" id="sharpness-legend"></div>
     <div class="grid" id="sharpness"></div>
   </div>
@@ -1618,7 +1635,7 @@ window.onerror = (message, source, line) => {
     <details>
       <summary>What the checks are</summary>
       <ul>
-        <li><b>Rank calibration</b> (SBC): for a calibrated posterior the truth's rank among the draws is uniform. Per quantity and column, the p of Säilynoja+22's γ test of that uniformity; ✕ marks p below the level. Columns are the slots (sources loudest first), each source's quantity on its own, and the joint draw, a statistic of all sources at once. <b>TARP</b> is the rank in distance to a random reference point; <b>band depth</b> and <b>average rank</b> rank how central the truth is among the draws, so there a high rank is a central truth, a too-wide posterior.</li>
+        <li><b>Rank calibration</b> (SBC): for a calibrated posterior the truth's rank among the draws is uniform. Per quantity and column, the p of Säilynoja+22's γ test of that uniformity; ✕ marks p below the level. Columns are the slots (by falling SNR over the unresolved sources), each source's quantity on its own, and the joint draw, a statistic of all sources at once. <b>TARP</b> is the rank in distance to a random reference point; <b>band depth</b> and <b>average rank</b> rank how central the truth is among the draws, so there a high rank is a central truth, a too-wide posterior.</li>
         <li><b>Mean rank − ½</b>: &gt; 0 when the truth sits above the draws. <b>Share in the middle half</b>: &gt; ½ when the posterior is too wide, &lt; ½ when too narrow.</li>
         <li><b>ECDF − z</b>: the ranks' empirical CDF minus the uniform's at fractional rank z, with the simultaneous band the γ test accepts; a curve above zero at small z has too many low ranks (the truth below the draws).</li>
         <li><b>SNR bands</b> are of the draws' median SNR, a function of the data alone, so stratifying by them keeps each stratum's ranks uniform under calibration.</li>
@@ -1939,23 +1956,17 @@ function scores() {
 
 function scorecard() {
   const parent = document.getElementById("scorecard"), found = SC.width.map(w => w < SC.found_bins);
-  document.getElementById("scorecard-note").innerHTML = `Every source of ${SC.n_random} random and the eval injections (epoch ${SC.epoch}, ${SC.ode_steps} ODE steps), by true SNR. ` +
-    `A source is found when its f₀ width is under ${SC.found_bins} bin; in the table widths, × ideal and offsets are medians over found sources, the 68% / 95% coverage and the mean rank of the truth (½ is centred) over all.`;
-  document.getElementById("scorecard-legend").innerHTML = dotKey("--s1", "random") + dotKey("--s2", "eval") + lineKey("--ink-2", "Fisher bound / found threshold / ±1", "4 3");
-  const sets = [["random", "--s1", k => !SC.is_eval[k]], ["eval", "--s2", k => SC.is_eval[k]]];
-  const pick = (keep, f) => SC.snr.flatMap((_, k) => keep(k) ? [f(k)] : []);
-  const hover = k => `${SC.is_eval[k] ? "eval" : "random"} injection ${SC.injection[k]}<table>${row("", "SNR", sig(SC.snr[k]))}${row("", "width [bins]", sig(SC.width[k]))}` +
+  document.getElementById("scorecard-note").innerHTML = `Every source of the eval injections (epoch ${SC.epoch}, ${SC.ode_steps} ODE steps), by true SNR. ` +
+    `A source is found when its f₀ width is under ${SC.found_bins} bin; in the table widths, × Fisher and offsets are medians over found sources, the 68% / 95% coverage and the mean rank of the truth (½ is centred) over all.`;
+  document.getElementById("scorecard-legend").innerHTML = dotKey("--s1", "source") + dotKey("--ink-2", "Fisher forecast, all eight parameters free") + lineKey("--ink-2", "found threshold / ±1", "4 3");
+  const kept = SC.snr.flatMap((_, k) => found[k] ? [k] : []);
+  const hover = k => `injection ${SC.injection[k]}<table>${row("", "SNR", sig(SC.snr[k]))}${row("", "width [bins]", sig(SC.width[k]))}${row("", "Fisher width [bins]", sig(SC.ideal[k]))}` +
     `${row("", "offset [bins]", signed(SC.offset[k]))}${row("", "offset / width", signed(SC.offset[k] / SC.width[k]))}${row("", "rank", sig(SC.rank[k]))}</table>`;
-  const snr = SC.snr.filter(v => v > 0), lo = Math.min(...snr), hi = Math.max(...snr);
-  const bound = Array.from({length: 40}, (_, i) => lo * (hi / lo) ** (i / 39));
   plot(chartIn(parent, "scorecard-width", "f₀ width [bins]"), {
     x: {log: true, label: "source SNR"}, y: {log: true}, height: 320,
     layers: [
-      ...sets.map(([, colour, keep]) => {
-        const idx = pick(keep, k => k);
-        return {type: "points", x: idx.map(k => SC.snr[k]), y: idx.map(k => SC.width[k]), colour, alpha: 0.55, hover: i => hover(idx[i])};
-      }),
-      {type: "line", x: bound, y: bound.map(v => Math.sqrt(3) / (Math.PI * v)), colour: "--ink-2", width: 1.5, dash: [4, 3], decor: true},
+      {type: "points", x: SC.snr, y: SC.ideal, colour: "--ink-2", alpha: 0.35, hover},
+      {type: "points", x: SC.snr, y: SC.width, colour: "--s1", alpha: 0.55, hover},
       {type: "hline", at: SC.found_bins, decor: true},
     ],
     hover: {points: true},
@@ -1963,16 +1974,13 @@ function scorecard() {
   plot(chartIn(parent, "scorecard-offset", "found sources' f₀ offset / width"), {
     x: {log: true, label: "source SNR"}, y: {log: false}, height: 320,
     layers: [
-      ...sets.map(([, colour, keep]) => {
-        const idx = pick(k => keep(k) && found[k], k => k);
-        return {type: "points", x: idx.map(k => SC.snr[k]), y: idx.map(k => SC.offset[k] / SC.width[k]), colour, alpha: 0.55, hover: i => hover(idx[i])};
-      }),
+      {type: "points", x: kept.map(k => SC.snr[k]), y: kept.map(k => SC.offset[k] / SC.width[k]), colour: "--s1", alpha: 0.55, hover: i => hover(kept[i])},
       {type: "hline", at: 1, decor: true}, {type: "hline", at: -1, decor: true}, {type: "hline", at: 0, dash: [], decor: true},
     ],
     hover: {points: true},
   });
-  document.getElementById("scorecard-table").innerHTML = table(["set", "SNR", "n", "found", "width", "× ideal", "offset", "in 68%", "in 95%", "mean rank"],
-    SC.table.map(([set, band, n, ...v]) => [set, band, String(n), ...v.map((x, i) => i === 3 ? signed(x) : sig(x))]));
+  document.getElementById("scorecard-table").innerHTML = table(["SNR", "n", "found", "width", "× Fisher", "offset", "in 68%", "in 95%", "mean rank"],
+    SC.table.map(([band, n, ...v]) => [band, String(n), ...v.map((x, i) => i === 3 ? signed(x) : sig(x))]));
 }
 
 function mcmc() {
@@ -2212,46 +2220,38 @@ def calibration_data(scores: dict, what: str) -> dict:
 
 
 def scorecard_data(sc: dict) -> dict:
-    """The validation page's f0 scorecard of scorecard.py's rows (card_ prefix stripped) and stage."""
+    """The validation page's f0 scorecard of scorecard.score's rows (card_ prefix stripped) and stage."""
     from .scorecard import FOUND_BINS
 
     bands = snr_bands()
-    # per set and true-SNR band, as scorecard.summary prints it: widths and offsets over found sources only
+    # per true-SNR band, as scorecard.summary prints it: widths and offsets over found sources only
     table = []
-    for set_name, which in [
-        ("all", np.ones_like(sc["is_eval"])),
-        ("eval", sc["is_eval"]),
-        ("random", ~sc["is_eval"]),
-    ]:
-        for (lo, hi), label in zip(bands, BANDS):
-            m = which & in_band(sc["snr"], lo, hi)
-            if not m.any():
-                continue
-            found = m & (sc["width"] < FOUND_BINS)
-            med = lambda v: (
-                float(np.median(v[found])) if found.any() else float("nan")
-            )
-            values = [
-                found.sum() / m.sum(),
-                med(sc["width"]),
-                med(sc["width"] / sc["ideal"]),
-                med(sc["offset"]),
-                sc["in68"][m].mean(),
-                sc["in95"][m].mean(),
-                sc["rank"][m].mean(),
-            ]
-            table.append([set_name, label, int(m.sum()), *significant(values, 3)])
+    for (lo, hi), label in zip(bands, BANDS):
+        m = in_band(sc["snr"], lo, hi)
+        if not m.any():
+            continue
+        found = m & (sc["width"] < FOUND_BINS)
+        med = lambda v: float(np.median(v[found])) if found.any() else float("nan")
+        values = [
+            found.sum() / m.sum(),
+            med(sc["width"]),
+            med(sc["width"] / sc["ideal"]),
+            med(sc["offset"]),
+            sc["in68"][m].mean(),
+            sc["in95"][m].mean(),
+            sc["rank"][m].mean(),
+        ]
+        table.append([label, int(m.sum()), *significant(values, 3)])
     return {
         "found_bins": FOUND_BINS,
         "epoch": int(sc["epoch"]),
         "ode_steps": int(sc["ode_steps"]),
-        "n_random": int(sc["n_random"]),
         "snr": significant(sc["snr"]),
         "width": significant(sc["width"]),
+        "ideal": significant(sc["ideal"]),
         "offset": significant(sc["offset"]),
         "rank": significant(sc["rank"], 3),
         "injection": sc["injection"].astype(int).tolist(),
-        "is_eval": sc["is_eval"].astype(bool).tolist(),
         "table": table,
     }
 
@@ -2311,28 +2311,16 @@ def write_validation(path: Path, index: dict) -> Path:
     return path
 
 
-def validation_report(eval_dir: Path) -> Path:
-    """eval_dir/validation.html: the eval's rank calibration, sharpness and proper scores, f0 scorecard and, once
+def validation_report(band_dir: Path) -> Path:
+    """band_dir/validation.html: the eval's rank calibration, sharpness and proper scores, f0 scorecard and, once
     `mcmc pack` has run on the problem, the flow against the eval catalog's MCMC reference.
     """
-    import yaml
-
     from .mcmc import load_reference
-    from .problem import LisaGB
     from .samples import load as load_samples
 
-    run_dir = eval_dir.parents[1]
-    config = (
-        yaml.safe_load((run_dir / "config.yaml").read_text())
-        if (run_dir / "config.yaml").exists()
-        else {}
-    )
-    stage = (
-        yaml.safe_load((eval_dir / "eval.yaml").read_text())
-        if (eval_dir / "eval.yaml").exists()
-        else {}
-    )
-    card = load_samples(eval_dir / "scorecard.npz")
+    run_dir = band_dir.parents[2]
+    config, stage, problem = eval_record(band_dir)
+    card = load_samples(band_dir / "scorecard.npz")
     calibration = (
         calibration_data(card, "prior injections") if "draws" in card else None
     )
@@ -2344,27 +2332,26 @@ def validation_report(eval_dir: Path) -> Path:
                 for k, v in card.items()
                 if k.startswith("card_")
             }
-            | {k: card[k] for k in ("epoch", "ode_steps", "n_random")}
+            | {k: card[k] for k in ("epoch", "ode_steps")}
         )
     mcmc = None
-    if config and (eval_dir / "draws.npz").exists():
-        problem = LisaGB(**config["problem"])
+    if (band_dir / "draws.npz").exists():
         reference = load_reference(problem, config["seed"])
-        d = load_samples(eval_dir / "draws.npz")
+        d = load_samples(band_dir / "draws.npz")
         if reference is not None and np.allclose(reference["truth"], d["truth"]):
             mcmc = mcmc_data(problem, d, reference)
     links = [
         [href, text]
         for href, text, there in [
-            ("corner.html", "corners", (eval_dir / "draws.npz").exists()),
-            ("../../run.html", "training", (run_dir / "history.npz").exists()),
+            ("corner.html", "corners", (band_dir / "draws.npz").exists()),
+            ("../../../run.html", "training", (run_dir / "history.npz").exists()),
         ]
         if there
     ]
     index = {
         "meta": {
             "title": f"{run_dir.name}: validation",
-            "subtitle": f"{config.get('name', '')} at {str(config.get('commit', ''))[:7]} · eval {eval_dir.name}",
+            "subtitle": f"{config.get('name', '')} at {str(config.get('commit', ''))[:7]} · eval {band_dir.parent.name} · {band_dir.name}",
             "links": links,
             "facts": {str(key): str(value) for key, value in stage.items()},
         },
@@ -2372,80 +2359,49 @@ def validation_report(eval_dir: Path) -> Path:
         "scorecard": scorecard,
         "mcmc": mcmc,
     }
-    return write_validation(eval_dir / "validation.html", index)
+    return write_validation(band_dir / "validation.html", index)
 
 
-def eval_pages(eval_dir: Path) -> list[Path]:
+def eval_pages(band_dir: Path) -> list[Path]:
     """corner.html from draws.npz and validation.html from scorecard.npz, both with the problem's MCMC reference
     once `mcmc pack` has written it."""
     pages = []
-    if (eval_dir / "draws.npz").exists():
-        pages.append(corner_report(eval_dir))
-    if (eval_dir / "scorecard.npz").exists():
-        pages.append(validation_report(eval_dir))
+    if (band_dir / "draws.npz").exists():
+        pages.append(corner_report(band_dir))
+    if (band_dir / "scorecard.npz").exists():
+        pages.append(validation_report(band_dir))
     return pages
 
 
-def mcmc_pages(path: Path, problem=None) -> list[Path]:
-    """The MCMC reference's pages beside reports/mcmc/data: its corners against the Fisher, and the SBC and scores
-    of the MCMC on the eval catalog."""
+def mcmc_page(path: Path, problem=None) -> Path:
+    """The MCMC reference's corners against the Fisher, beside reports/mcmc/data."""
     from . import config as run_config
     from .mcmc import FDOT_SIGMAS, problem_id
-    from .problem import LisaGB
+    from .problem import subband_problems
     from .samples import load as load_samples
 
     d = load_samples(path)
-    name, seed, pid = str(d["config"]), int(d["seed"]), str(d["problem_id"])
-    problem = problem or LisaGB(**run_config.load(name).problem)
-    assert (
-        problem_id(problem, seed) == pid
-    ), f"{path}: config {name} is no longer problem {pid}"
+    band, seed, pid = int(d["band"]), int(d["seed"]), str(d["problem_id"])
+    if problem is None:
+        config = run_config.load()
+        problem = subband_problems(config.n_sources, **config.problem)[band]
+    assert problem_id(problem, seed) == pid, f"{path}: subband {band} is no longer problem {pid}"
+
+    chained = np.isfinite(d["mcmc"][:, 0, :, 0])
+    keep = np.flatnonzero(chained.any(-1))
+    sub = {k: d[k][keep] for k in ("truth", "f", "snr", "source_snr")}
+    sets = [{"mcmc": d["mcmc"][j], "fisher": d["fisher"][j]} for j in keep]
+    index, blob = corner_index(problem, sub, sets, lead="mcmc")
+    index["meta"] |= {
+        "title": f"MCMC reference {pid}: corners",
+        "subtitle": (
+            f"Subband {band}, seed {seed}, problem {pid}: joint MCMC of the {chained.sum()} loud sources of"
+            f" {len(keep)} eval injections, ḟ prior cut at {FDOT_SIGMAS:g}σ."
+            f" Worst R-hat {np.nanmax(d['rhat']):.3f}, least ESS {d['ess'][chained].min():.0f}."
+        ),
+    }
     stem = path.parent.parent / path.stem
-    corner, validation = stem.with_name(f"{stem.name}-corner.html"), stem.with_name(
-        f"{stem.name}-validation.html"
-    )
-    complete = np.isfinite(d["mcmc"]).all(axis=(1, 2, 3))
-    n_sources = int(np.isfinite(d["mcmc"][:, 0, :, 0]).sum())
-    subtitle = (
-        f"{name}, seed {seed}, problem {pid}: joint MCMC (all sources free on the window's likelihood,"
-        f" ḟ prior cut at {FDOT_SIGMAS:g}σ) on {n_sources} of {d['truth'].shape[0] * d['truth'].shape[1]} eval sources."
-    )
-
-    # corners of the injections with every source run, the MCMC leading and the Fisher as reference
-    pages, links = [], []
-    keep = np.flatnonzero(complete)
-    if len(keep):
-        sub = {k: d[k][keep] for k in ("truth", "f", "snr", "source_snr")}
-        sets = [{"mcmc": d["mcmc"][j], "fisher": d["fisher"][j]} for j in keep]
-        index, blob = corner_index(problem, sub, sets, lead="mcmc")
-        index["meta"] |= {
-            "title": f"MCMC reference {pid}: corners",
-            "subtitle": subtitle,
-        }
-        pages.append(write_corner(corner, index, blob))
-        links.append([corner.name, "corners"])
-
-    facts = {
-        "config": name,
-        "seed": seed,
-        "problem": pid,
-        "injections run": f"{int(complete.sum())} of {len(complete)}",
-        "worst R-hat": f"{np.nanmax(d['rhat']):.3f}",
-        "least ESS": f"{np.min(d['ess'][np.isfinite(d['mcmc'][:, 0, :, 0])]):.0f}",
-    }
-    index = {
-        "meta": {
-            "title": f"MCMC reference {pid}: validation",
-            "subtitle": subtitle,
-            "links": links,
-            "facts": facts,
-        },
-        "calibration": calibration_data(d, "eval injections") if "draws" in d else None,
-        "scorecard": None,
-        "mcmc": None,
-    }
-    pages.append(write_validation(validation, index))
-    return pages
+    return write_corner(stem.with_name(f"{stem.name}-corner.html"), index, blob)
 
 
 def main() -> int:
@@ -2458,13 +2414,14 @@ def main() -> int:
     pages = []
     for target in map(Path, sys.argv[1:]):
         if target.suffix == ".npz":
-            pages += mcmc_pages(target)
+            pages.append(mcmc_page(target))
         elif (target / "config.yaml").exists():
             pages += [run_report(target)] if (target / "history.npz").exists() else []
-            for eval_dir in sorted((target / "eval").glob("*/eval.yaml")):
-                pages += eval_pages(eval_dir.parent)
+            for band_dir in sorted((target / "eval").glob("*/band*")):
+                pages += eval_pages(band_dir)
         elif (target / "eval.yaml").exists():
-            pages += eval_pages(target)
+            for band_dir in sorted(target.glob("band*")):
+                pages += eval_pages(band_dir)
     if not pages:
         print(
             "nothing to draw: give a run dir, an eval dir or an MCMC reference",

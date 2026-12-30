@@ -1,7 +1,8 @@
 # Sourced by the GPU jobs, after slurm/run-src.sh when there is one (it sets the run's LISA_BF16).
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
-# CUDA-graph capture of the cuDNN attention kernel fails on these nodes (cudaGraphAddMemsetNode)
-export XLA_FLAGS="--xla_gpu_enable_command_buffer="
+# without preallocation the pool stops at 75% of the card, 30 GiB of 40: about what XL's step peaks at
+export XLA_PYTHON_CLIENT_MEM_FRACTION=0.95
+export XLA_FLAGS=""
 # a float32 backbone compiles wrong under XLA's GEMM autotuning, and TF32 is not float32 (F20, F22, F23)
 if [[ "${LISA_BF16:-backbone}" != backbone ]]; then
     XLA_FLAGS+=" --xla_gpu_autotune_level=0"

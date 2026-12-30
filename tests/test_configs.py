@@ -23,17 +23,14 @@ class PointSample(NamedTuple):
 
 def configs():
     for package in PACKAGES:
-        # lisa is a namespace package whose configs are a band and a size, composed at load
+        # lisa's configs are the sizes in its config.py
         if package == "lisa":
-            config_dir = importlib.import_module("canna.lisa.config").CONFIG_ROOT
-            paths = sorted(config_dir.glob("band/*.yaml")) + sorted(
-                config_dir.glob("size/*.yaml")
-            )
+            sizes = importlib.import_module("canna.lisa.config").SIZES
+            yield from ((package, Path(size)) for size in sizes)
         else:
             module = importlib.import_module(f"canna.{package}")
-            paths = sorted((Path(module.__file__).parent / "configs").glob("*.yaml"))
-        for path in paths:
-            yield package, path
+            paths = (Path(module.__file__).parent / "configs").glob("*.yaml")
+            yield from ((package, path) for path in sorted(paths))
 
 
 CONFIGS = list(configs())
@@ -41,11 +38,10 @@ IDS = [f"{package}-{path.stem}" for package, path in CONFIGS]
 
 
 def args(package: str, path: Path):
-    # lisa's run configs only set what differs from its Config defaults: each band at B, each size on narrow
+    # lisa's run configs only set what differs from its Config defaults
     if package == "lisa":
         lisa_config = importlib.import_module("canna.lisa.config")
-        name = f"{path.stem}-B" if path.parent.name == "band" else f"narrow-{path.stem}"
-        return lisa_config.load(name, root=path.parent.parent, bf16="none")
+        return lisa_config.load(path.stem, bf16="none")
     with open(path) as f:
         config = yaml.safe_load(f)
     # dtype and muon are argparse-only defaults, never set by a run config
@@ -58,18 +54,14 @@ def test_every_package_ships_at_least_one_config():
     assert {package for package, _ in CONFIGS} == set(PACKAGES)
 
 
-@pytest.mark.parametrize("package,path", CONFIGS, ids=IDS)
-def test_config_holds_only_a_problem_and_a_network_dict_plus_scalars(package, path):
+YAMLS = [path for package, path in CONFIGS if package != "lisa"]
+
+
+@pytest.mark.parametrize("path", YAMLS, ids=str)
+def test_config_holds_only_a_problem_and_a_network_dict_plus_scalars(path):
     with open(path) as f:
         config = yaml.safe_load(f)
-    # a lisa band holds the problem (and maybe network flags), a lisa size only the network
-    required, allowed = {
-        "band": (("problem",), ("problem", "network")),
-        "size": (("network",), ("network",)),
-    }.get(path.parent.name, (("problem", "network"),) * 2)
-    assert all(isinstance(config[key], dict) for key in required)
-    assert all(isinstance(config[key], dict) for key in allowed if key in config)
-    assert not ({"problem", "network"} - set(allowed)) & set(config)
+    assert isinstance(config["problem"], dict) and isinstance(config["network"], dict)
     # flat schema: no class: key, no init_args: nesting, no cross-package composition
     assert not any(key in config for key in ("class", "init_args"))
     scalars = {k: v for k, v in config.items() if k not in ("problem", "network")}
@@ -106,7 +98,7 @@ def build(package: str, path: Path):
 
     # lisa's flow and sample stay abstract (XL's flow alone takes GBs); its problem needs concrete values to build
     if package == "lisa":
-        problem = train.LisaGB(**config.problem)
+        problem = train.subband_problems(config.n_sources, **config.problem)[3]
         flow = eqx.filter_eval_shape(
             lambda: train.LisaFlow(
                 problem,
@@ -116,7 +108,9 @@ def build(package: str, path: Path):
                 key=jr.key(config.seed),
             )
         )
-        sample = eqx.filter_eval_shape(train.train_sample, problem, jr.key(config.seed))
+        sample = eqx.filter_eval_shape(
+            train.train_sample, problem, jr.key(config.seed), jnp.array([0.5])
+        )
         return problem, flow, sample
 
     state = train.TrainState.from_config(config)
@@ -136,20 +130,14 @@ def test_config_problem_and_network_agree_on_the_conditioning_shape(package, pat
     # shape error the first time the flow is actually called
     problem, flow, sample = build(package, path)
 
-    # point has no reconstruction head and lisa's one output is z1's mean and log std per coordinate: both return one array
+    # point has no reconstruction head and lisa's second output is the target's mean: both check one array
     if package == "point":
         assert flow(sample.xt, sample.t, sample.y).shape == sample.dx.shape
     elif package == "lisa":
-        from canna.lisa.network import reference_frame
-
-        def call(net, s):
-            delta, cache = net.encode(s.y, s.f)
-            frame = reference_frame(problem, delta, s.f)
-            return net(s.z0[0], s.t[0], frame, s.f, cache)
-
-        out = eqx.filter_eval_shape(call, flow, sample)
+        call = lambda net, s: net(problem, s.z0[0], s.t[0], s.y, s.f)
+        _, out = eqx.filter_eval_shape(call, flow, sample)
         assert sample.z0.shape[1:] == sample.x1.shape
-        assert out.shape == (*sample.x1.shape[:-1], 2 * sample.x1.shape[-1])
+        assert out.shape == sample.x1.shape
     else:
         outs = flow(*(sample.xt, sample.t, sample.y, *sample[6:]))
         dx, x_target, y_target = outs

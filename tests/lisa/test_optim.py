@@ -1,6 +1,5 @@
 """canna.lisa.optim: the warmup-constant-cooldown schedule, the Muon/AdamW split and the optimizer."""
 
-from functools import partial
 
 import equinox as eqx
 import jax
@@ -10,13 +9,27 @@ import numpy as np
 import optax
 
 from canna.lisa import config
-from canna.lisa.optim import is_muon, routing_report, schedule
-from canna.lisa.train import setup, train_epoch, train_sample, train_step
+from canna.lisa.problem import WINDOW_F0
+from canna.lisa.optim import group, is_muon, leaf_names, routing_report, schedule
+from canna.lisa.train import (
+    compare_average,
+    diagnostics,
+    losses,
+    setup,
+    train_epoch,
+    train_sample,
+    train_times,
+    update,
+)
 
 
-def small_config(**overrides):
-    network = dict(hidden_dim=32, num_blocks=2, num_heads=2, patch=16)
-    return config.load("narrow-B", bf16="none", network=network, **overrides)
+# windows around 2.2 mHz: only subband 3 is ever drawn
+SLICE = dict(window_f0=[2.2e-3, 0.01, 0.01])
+
+
+def small_config(hidden_dim=32, **overrides):
+    network = dict(hidden_dim=hidden_dim, num_blocks=2, num_heads=2, patch=16)
+    return config.load("B", bf16="none", problem=SLICE, network=network, **overrides)
 
 
 def test_the_schedule_warms_up_holds_and_cools_to_zero():
@@ -41,19 +54,19 @@ def test_weight_decay_shrinks_the_muon_matrices_only():
         p = optax.apply_updates(p, u)
 
     leaves = jax.tree_util.tree_leaves_with_path(params)
-    name = lambda path: ".".join(
-        k.name for k in path if isinstance(k, jax.tree_util.GetAttrKey)
-    )
+    name = lambda path: ".".join(leaf_names(path))
     muon = {name(path): is_muon(path, leaf) for path, leaf in leaves}
-    assert muon["backbone.blocks.mlp_y.linear2.weight"]
-    assert muon["x_unembed.linear1.weight"]
+    assert muon["backbone.blocks.data.mlp.linear2.weight"]
     assert muon["frame_modulation.linear.weight"]
     # the 2-D AdamW leaves are what a bare ndim >= 2 rule would wrongly decay
     adamw = (
-        "backbone.blocks.attention.qk_gain",
+        "backbone.blocks.qk_gain",
         "x_embed.weight",
         "frame_slot",
+        "sink_slot",
         "frame_unembed.weight",
+        "c_mlp.linear2.weight",
+        "x_unembed.linear1.weight",
         "x_unembed.linear2.weight",
         "x_unembed.linear2.bias",
     )
@@ -66,6 +79,57 @@ def test_weight_decay_shrinks_the_muon_matrices_only():
             assert norm(after) < 0.99 * norm(before), name(path)
 
 
+def second_updates(hidden_dim):
+    """Each leaf's group and update RMS at full lr, by name, for a constant random gradient."""
+    cfg = small_config(hidden_dim, warmup_steps=1, weight_decay=0.0)
+    _, tx, state = setup(cfg)
+    params = eqx.filter(state.flow, eqx.is_inexact_array)
+    leaves, treedef = jax.tree.flatten(params)
+    keys = jr.split(jr.key(0), len(leaves))
+    grads = jax.tree.unflatten(
+        treedef, [jr.normal(k, p.shape, p.dtype) for p, k in zip(leaves, keys)]
+    )
+    update = eqx.filter_jit(tx.update)
+    _, opt_state = update(grads, state.opt_state, params)
+    updates, _ = update(grads, opt_state, params)
+    rms = lambda u: float(jnp.sqrt(jnp.mean(jnp.square(u.astype(jnp.float32)))))
+    return {
+        ".".join(leaf_names(path)): (group(path, u), rms(u))
+        for path, u in jax.tree_util.tree_leaves_with_path(updates)
+    }
+
+
+def test_only_the_weights_that_read_the_width_slow_down_with_it():
+    """muP: doubling the width halves the updates of the hidden and output weights, not the input layers'."""
+    narrow, wide = second_updates(32), second_updates(64)
+    assert {name for name, (kind, _) in narrow.items() if kind == "adam"} == {
+        "c_mlp.linear2.weight",
+        "f0_mlp.linear2.weight",
+        "band_mlp.linear2.weight",
+        "x_unembed.linear1.weight",
+        "x_unembed.linear2.weight",
+        "frame_unembed.weight",
+    }
+    for name, (kind, before) in narrow.items():
+        ratio = 1.0 if kind == "adam_input" else 0.5
+        np.testing.assert_allclose(wide[name][1] / before, ratio, rtol=0.1, err_msg=name)
+
+
+def test_the_decay_per_step_is_the_same_at_every_width():
+    def shrink(hidden_dim):
+        cfg = small_config(hidden_dim, warmup_steps=1, weight_decay=500.0)
+        _, tx, state = setup(cfg)
+        params = eqx.filter(state.flow, eqx.is_inexact_array)
+        zeros = jax.tree.map(jnp.zeros_like, params)
+        _, opt_state = tx.update(zeros, state.opt_state, params)
+        weight = lambda tree: tree.backbone.blocks.data.mlp.linear2.weight
+        return weight(tx.update(zeros, opt_state, params)[0]) / weight(params)
+
+    decay = 2e-4 * 500.0
+    np.testing.assert_allclose(shrink(32), -decay, rtol=1e-3)
+    np.testing.assert_allclose(shrink(64), -decay, rtol=1e-3)
+
+
 def muon_decay_by_step(cfg, steps):
     """How much decay shrinks a Muon matrix at each of `steps` zero-gradient steps."""
     _, tx, state = setup(cfg)
@@ -75,7 +139,7 @@ def muon_decay_by_step(cfg, steps):
     for _ in range(steps):
         u, opt_state = update(zeros, opt_state, p)
         p = optax.apply_updates(p, u)
-        norms.append(float(jnp.linalg.norm(p.backbone.blocks.mlp_y.linear2.weight)))
+        norms.append(float(jnp.linalg.norm(p.backbone.blocks.data.mlp.linear2.weight)))
     return np.diff(norms)
 
 
@@ -88,58 +152,28 @@ def test_no_cooldown_keeps_the_lr_past_total_steps_and_a_cooldown_stops_it():
 
 
 def test_muon_and_adamw_moments_take_their_dtypes():
-    for momentum_dtype in ("bfloat16", "float32"):
-        _, _, state = setup(small_config(momentum_dtype=momentum_dtype))
-        muon = [
-            s for s in jax.tree.leaves(
-                state.opt_state, is_leaf=lambda s: isinstance(s, optax.contrib.MuonState)
-            )
-            if isinstance(s, optax.contrib.MuonState)
-        ]
-        adam = [
-            s for s in jax.tree.leaves(
-                state.opt_state, is_leaf=lambda s: isinstance(s, optax.ScaleByAdamState)
-            )
-            if isinstance(s, optax.ScaleByAdamState)
-        ]
-        assert {a.dtype for s in muon for a in jax.tree.leaves(s.mu)} == {
-            jnp.dtype(momentum_dtype)
-        }
-        assert {a.dtype for s in adam for a in jax.tree.leaves(s.mu)} == {
-            jnp.dtype(jnp.float32)
-        }
-
-
-def test_float32_momentum_keeps_the_gradient_unrounded():
-    cfg = small_config(momentum_dtype="float32")
-    _, tx, state = setup(cfg)
-    params = eqx.filter(state.flow, eqx.is_inexact_array)
-    leaves, treedef = jax.tree.flatten(params)
-    # small enough that the global clip leaves it alone
-    grads = jax.tree.unflatten(
-        treedef,
-        [1e-4 * jr.normal(k, p.shape, p.dtype) / np.sqrt(p.size) for p, k in zip(leaves, jr.split(jr.key(0), len(leaves)))],
-    )
-    _, opt_state = tx.update(grads, state.opt_state, params)
-    muon = next(
+    _, _, state = setup(small_config())
+    muon = [
         s for s in jax.tree.leaves(
-            opt_state, is_leaf=lambda s: isinstance(s, optax.contrib.MuonState)
+            state.opt_state, is_leaf=lambda s: isinstance(s, optax.contrib.MuonState)
         )
         if isinstance(s, optax.contrib.MuonState)
-    )
-    g = grads.backbone.blocks.mlp_y.linear2.weight
-    np.testing.assert_allclose(
-        muon.mu.backbone.blocks.mlp_y.linear2.weight,
-        (1 - cfg.muon_momentum) * g,
-        rtol=1e-6,
-    )
+    ]
+    adam = [
+        s for s in jax.tree.leaves(
+            state.opt_state, is_leaf=lambda s: isinstance(s, optax.ScaleByAdamState)
+        )
+        if isinstance(s, optax.ScaleByAdamState)
+    ]
+    assert {a.dtype for s in muon for a in jax.tree.leaves(s.mu)} == {jnp.dtype(jnp.bfloat16)}
+    assert {a.dtype for s in adam for a in jax.tree.leaves(s.mu)} == {jnp.dtype(jnp.float32)}
 
 
 def test_muon_orthogonalises_each_stacked_block_on_its_own():
     """Turning one block's gradient leaves another block's update alone: the leading axis is a batch axis."""
     network = dict(hidden_dim=32, num_blocks=3, num_heads=2, patch=16)
     _, tx, state = setup(
-        config.load("narrow-B", bf16="none", network=network, warmup_steps=1)
+        config.load("B", bf16="none", problem=SLICE, network=network, warmup_steps=1)
     )
     params = eqx.filter(state.flow, eqx.is_inexact_array)
     leaves, treedef = jax.tree.flatten(params)
@@ -147,9 +181,9 @@ def test_muon_orthogonalises_each_stacked_block_on_its_own():
         treedef,
         [1e-4 * jr.normal(k, p.shape, p.dtype) / np.sqrt(p.size) for p, k in zip(leaves, jr.split(jr.key(0), len(leaves)))],
     )
-    weight = grads.backbone.blocks.mlp_y.linear2.weight
+    weight = grads.backbone.blocks.data.mlp.linear2.weight
     turned = eqx.tree_at(
-        lambda g: g.backbone.blocks.mlp_y.linear2.weight,
+        lambda g: g.backbone.blocks.data.mlp.linear2.weight,
         grads,
         weight.at[1].set(jr.permutation(jr.key(1), weight[1].ravel()).reshape(weight[1].shape)),
     )
@@ -158,7 +192,7 @@ def test_muon_orthogonalises_each_stacked_block_on_its_own():
     def update(g):
         # the first step's lr is 0 under warmup: take the second
         opt_state = tx.update(g, state.opt_state, params)[1]
-        return tx.update(g, opt_state, params)[0].backbone.blocks.mlp_y.linear2.weight
+        return tx.update(g, opt_state, params)[0].backbone.blocks.data.mlp.linear2.weight
 
     before, after = update(grads), update(turned)
     np.testing.assert_allclose(after[0], before[0], rtol=1e-5, atol=1e-9)
@@ -174,22 +208,75 @@ def test_routing_report_counts_every_parameter_once():
 
 def test_the_optimizer_builds_and_steps():
 
-    problem, tx, state = setup(small_config())
-    state, losses = train_epoch(
-        problem, tx, state, 4, 3, draws=2
-    )
+    problems, tx, state = setup(small_config())
+    state, losses = train_epoch(problems, {3: None}, tx, state, 4, 3, draws=2)
+    assert losses.shape == (3, 3)
     assert np.all(np.isfinite(np.asarray(losses)))
 
 
-def test_micro_batches_take_the_full_batch_step():
-    problem, tx, state = setup(small_config())
-    keys = jr.split(jr.key(0), 4)
-    batch = eqx.filter_jit(jax.vmap(partial(train_sample, problem)))(
-        keys, jr.uniform(jr.key(1), (4, 2))
+def test_a_run_keeps_only_the_subbands_its_windows_reach():
+    network = dict(hidden_dim=32, num_blocks=2, num_heads=2, patch=16)
+    reached = lambda *window_f0: list(
+        setup(config.load("B", network=network, problem=dict(window_f0=window_f0)))[0]
     )
-    whole, whole_losses = train_step(problem, tx, state, batch)
-    split, split_losses = train_step(problem, tx, state, batch, micro_batches=2)
-    np.testing.assert_allclose(split_losses, whole_losses, rtol=1e-6)
-    leaves = lambda s: jax.tree.leaves(eqx.filter(s.flow, eqx.is_inexact_array))
-    for a, b in zip(leaves(split), leaves(whole)):
-        np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-8)
+    assert reached(2.2e-3, 0.01, 0.01) == [3]
+    assert reached(3.1e-3, 0.01, 0.01) == [3, 4]
+    assert reached(*WINDOW_F0) == [1, 2, 3, 4, 5]
+
+
+def test_an_epoch_draws_its_subbands_each_with_its_own_number_of_sources():
+    network = dict(hidden_dim=32, num_blocks=2, num_heads=2, patch=16)
+    cfg = config.load("B", bf16="none", network=network, n_sources={1: 1, 2: 2, 3: 4, 4: 3, 5: 1})
+    problems, tx, state = setup(cfg)
+    assert [p.window_bins for p in problems.values()] == [32, 64, 128, 256, 512]
+    assert [p.n_sources for p in problems.values()] == [1, 2, 4, 3, 1]
+    assert state.flow.frame_slot.shape[0] == 4
+    _, losses = train_epoch(
+        problems, dict.fromkeys(problems), tx, state, 4, 6, draws=2
+    )
+    assert losses.shape == (6, 3) and np.all(np.isfinite(np.asarray(losses)))
+
+
+def catalogs_of(problems):
+    """One small batch per subband, two observations at two times."""
+    times = jnp.array([[0.2, 0.9], [0.5, 0.99]])
+    return {
+        b: jax.vmap(lambda key, t: train_sample(problem, key, t))(jr.split(jr.key(b), 2), times)
+        for b, problem in problems.items()
+    }
+
+
+def test_the_average_is_compared_with_the_weights_on_one_batch_and_on_the_catalog():
+    problems, tx, state = setup(small_config())
+    catalog = catalogs_of(problems)[3]
+    t = train_times(jr.key(1), 2, 2)
+    compare = lambda state: compare_average(problems[3], state, jr.key(0), t, None, catalog)
+    same = compare(state)
+    np.testing.assert_allclose(same[:2], same[2:4], rtol=1e-4, atol=1e-5)
+    on_catalog = losses(state.average, problems[3], catalog)[0][1:]
+    np.testing.assert_allclose(same[4:], on_catalog, rtol=1e-4, atol=1e-5)
+
+
+def test_the_averages_age_is_a_fixed_share_of_the_run():
+    _, _, state = setup(small_config())
+    tx = optax.sgd(1.0)
+    ones = jax.tree.map(jnp.ones_like, eqx.filter(state.flow, eqx.is_inexact_array))
+    state = state._replace(opt_state=tx.init(ones))
+
+    # a constant gradient moves the weights by 1 per step, so their distance is the average's age
+    @eqx.filter_jit
+    def run(state, n):
+        arrays, static = eqx.partition(state, eqx.is_array)
+        step = lambda _, s: eqx.filter(update(tx, eqx.combine(s, static), ones), eqx.is_array)
+        return eqx.combine(jax.lax.fori_loop(0, n, step, arrays), static)
+
+    state = run(state, 1000)
+    age = state.average.sink_slot - state.flow.sink_slot
+    np.testing.assert_allclose(age, 1000 * 0.05, rtol=0.1)
+
+
+def test_diagnostics_report_every_streams_largest_activation():
+    problems, _, state = setup(small_config())
+    batch = catalogs_of(problems)[3]
+    parts, _ = diagnostics(problems[3], state.flow, batch, jnp.ones(batch.x1.shape[:2]))
+    assert parts.shape == (7,) and np.all(np.asarray(parts[3:]) > 0)

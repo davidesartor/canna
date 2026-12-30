@@ -1,15 +1,12 @@
 """fdot is a drawn column: clean_signal chirps by it, and the prior keeps it positive."""
 
-from functools import partial
-
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-from canna.lisa.physics import log10_fdot_mean
-from canna.lisa.problem import LisaGB, f0_window
-from canna.lisa.simulator import clean_signal, sample_physical
+from canna.lisa.physics import log10_fdot_mean, sample_catalogue
+from canna.lisa.problem import F0_BAND, LisaGB, f0_window
+from canna.lisa.simulator import clean_signal
 from ._helpers import window
 
 
@@ -50,10 +47,9 @@ def test_the_fdot_column_drifts_the_waveform_by_the_predicted_amount():
 
 
 def test_drawn_chirps_span_decades_across_the_band():
-    problem = LisaGB(n_sources=1)
-    draw = eqx.filter_jit(jax.vmap(partial(sample_physical, problem), in_axes=(0, None)))
-    p = draw(jr.split(jr.key(1), 256), window(problem)).reshape(-1, 8)
+    f0 = jnp.geomspace(*F0_BAND, 256)
+    p = sample_catalogue(jr.key(1), f0, jnp.ones(256), loud=True)
     assert jnp.all(p[:, 1] > 0)
     # radiation reaction is many orders of magnitude weaker at the bottom of the band
-    lo, hi = (10.0 ** float(log10_fdot_mean(f0)) for f0 in problem.f0_range)
+    lo, hi = (10.0 ** float(log10_fdot_mean(f0)) for f0 in F0_BAND)
     assert lo < 1e-20 < 1e-15 < hi

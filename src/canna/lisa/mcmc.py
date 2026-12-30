@@ -1,6 +1,7 @@
-"""Joint MCMC of the eval injections: one jexplore ensemble per injection over all its sources, on the window's likelihood."""
+"""Joint MCMC of the eval injections a likelihood can describe, those whose few loud sources are all the window holds."""
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -21,12 +22,15 @@ from jaxtyping import Array, Float
 from . import config as run_config
 from .injections import (
     N_INJECTIONS,
+    Injections,
     eval_injections,
     fisher_samples,
-    sort_by_f0,
+    prior_precision,
+    sort_by_snr,
 )
 from .physics import (
     FDOT_STD,
+    SKY_CATALOGUE_SOURCES,
     SOURCE_COVARIANCE,
     SOURCE_INTERCEPT,
     SOURCE_MEAN,
@@ -39,48 +43,35 @@ from .physics import (
 from .plots import fold_orientation
 from .samples import load as load_samples
 from .samples import pack as pack_samples
-from .problem import LisaGB, f0_window, window_power
-from .simulator import sample_observation, snr, source_segments
+from .problem import LisaGB, f0_window, subband_problems, window_power
+from .simulator import RESOLVED_SNR, add_noise, clean_signal, log_likelihood, source_snrs
 
 N_PARAMS = 8
-NAMES = ["log f0", "log fdot", "log A", "lon", "lat", "psi", "sin iota", "phi0"]
 ANGLES = [3, 5, 7]
 MCMC_ROOT = Path("outputs/mcmc")
 # the box's log fdot and log A reach this many conditional stds past the prior's mean across the window
 BOX_SIGMAS = 8.0
-# the chains keep the prior's old 5-sigma fdot cut, and with it their cache ids, until the forward model is final
+# the chains' own cut on fdot, which the simulated prior does not have
 FDOT_SIGMAS = 5.0
 # joint draws per injection in the eval catalog's reference, reports/mcmc/data/eval-<problem id>.npz
 N_KEEP = 1024
+# a chain infers the slots up to the last source above SOURCE_SNR over the instrument and ignores the rest. An
+# injection gets one if those are at most MAX_SOURCES and if everything in its data outside the S slots stays under
+# REST_SNR.
+SOURCE_SNR, MAX_SOURCES, REST_SNR = 3.0, 4, 1.0
 REFERENCE_ROOT = Path("reports/mcmc/data")
 COLUMNS = ["f0 [bins]", "log fdot", "log A", "lon", "lat", "psi", "sin iota", "phi0"]
 
 
 def problem_id(problem: LisaGB, seed: int) -> str:
-    """A short hash of everything the eval injections depend on: the problem and the seed."""
+    """A short hash of everything the eval injections depend on: the problem, the prior, the slots' order and the seed."""
     fields = {
-        k: getattr(problem, k)
-        for k in (
-            "n_sources",
-            "t_obs",
-            "response_points",
-            "oms_noise",
-            "acceleration_noise",
-            "f0_range",
-        )
+        field.name: getattr(problem, field.name)
+        for field in dataclasses.fields(problem)
+        if field.name != "response"
     }
-    # fields the problem has since dropped, at their only values: keeps existing chain caches' ids
-    fields["sampling_step"], fields["order_sources"], fields["orbit"] = (
-        0.25,
-        True,
-        "EqualArmlengthOrbits",
-    )
     fields["source_prior"] = [SOURCE_MEAN.tolist(), SOURCE_COVARIANCE.tolist(), FDOT_SIGMAS]
-    fields["sky_prior"] = "galactic"
-    fields["seed"] = seed
-    fields["eval_catalog"] = ["log-uniform", N_INJECTIONS]
-    if problem.visible_snr:
-        fields["visible_snr"] = problem.visible_snr
+    fields["catalogue"] = [SKY_CATALOGUE_SOURCES, N_INJECTIONS, seed, RESOLVED_SNR]
     text = json.dumps(fields, sort_keys=True, default=str)
     return hashlib.sha1(text.encode()).hexdigest()[:10]
 
@@ -162,26 +153,40 @@ def to_sampler(p: np.ndarray, centres: np.ndarray) -> np.ndarray:
     return t
 
 
+def chained_sources(problem: LisaGB, injections: Injections) -> np.ndarray:
+    """How many of each injection's slots, the first ones, its chain infers; 0 where it gets no chain."""
+
+    def rest_snr(p: Array, signal: Array, f: Array) -> Array:
+        rest = signal - clean_signal(problem, p, f)
+        return jnp.sqrt(jnp.sum(2 * jnp.abs(rest) ** 2 / window_power(problem, f)))
+
+    rest = np.asarray(jax.vmap(rest_snr)(injections.p, injections.signal, injections.f))
+    above = np.asarray(jax.vmap(partial(source_snrs, problem))(injections.p, injections.f)) > SOURCE_SNR
+    # the slot past the last source above the cut, 0 if none is
+    n = np.max(above * np.arange(1, above.shape[1] + 1), axis=-1)
+    return np.where((n <= MAX_SOURCES) & (rest < REST_SNR), n, 0)
+
+
 class Window(NamedTuple):
-    """Eval injection j with every source free: its data, the sources' prior boxes [S, 8] and Fisher draws."""
+    """Eval injection j with its loud sources free: its data, their prior boxes [S, 8] and Fisher draws."""
 
     j: int
     f: Array
     truth: np.ndarray
     snr: np.ndarray
-    window_snr: float
     obs: Array
-    power: Array
     centres: np.ndarray
     lower: np.ndarray
     upper: np.ndarray
     fisher: np.ndarray
 
 
-def make_window(problem: LisaGB, injections, j: int) -> Window:
-    latents, windows, snrs, noise_keys, prior_prec = injections
-    f = windows[j]
-    truth = np.asarray(latents[j], np.float64)
+def make_window(
+    problem: LisaGB, injections: Injections, j: int, n_sources: int, prior_prec: Array
+) -> Window:
+    f, key_n = injections.f[j], injections.noise_key[j]
+    truth = np.asarray(injections.p[j, :n_sources], np.float64)
+    fisher = fisher_samples(problem, injections.p[j], f, key_n, prior_prec)
 
     centres = np.zeros_like(truth)
     centres[:, ANGLES] = truth[:, ANGLES]
@@ -200,14 +205,12 @@ def make_window(problem: LisaGB, injections, j: int) -> Window:
         j=j,
         f=f,
         truth=truth,
-        snr=np.asarray(snr(problem, latents[j][:, None, :], f)),
-        window_snr=float(snrs[j]),
-        obs=sample_observation(problem, noise_keys[j], latents[j], f),
-        power=window_power(problem, f),
+        snr=np.asarray(injections.snr[j, :n_sources]),
+        obs=add_noise(problem, key_n, injections.signal[j], f),
         centres=centres,
         lower=lower,
         upper=upper,
-        fisher=fisher_samples(problem, latents[j], f, noise_keys[j], prior_prec),
+        fisher=fisher[:, :n_sources],
     )
 
 
@@ -224,18 +227,11 @@ def log_prior(window: Window, theta: Float[Array, "D"]) -> Float[Array, ""]:
     return jnp.where(inside, jnp.sum(lp), -jnp.inf)
 
 
-def log_likelihood(
+def window_log_likelihood(
     problem: LisaGB, window: Window, theta: Float[Array, "D"]
 ) -> Float[Array, ""]:
-    """-sum |o - h|^2 / P over the window, one jaxgb call."""
     p = to_physical(rearrange(theta, "(s k) -> s k", k=N_PARAMS))
-    idx, seg = source_segments(problem, p, window.f)
-    # the bins outside the window are dropped, as in clean_signal
-    inside = (idx >= 0) & (idx < problem.window_bins)
-    k = jnp.clip(idx, 0, problem.window_bins - 1)
-    seg = jnp.where(inside[..., None], seg, 0.0)
-    signal = jnp.zeros((problem.window_bins, 3), seg.dtype).at[k].add(seg)
-    return -jnp.sum(jnp.abs(window.obs - signal) ** 2 / window.power)
+    return log_likelihood(problem, p, window.obs, window.f)
 
 
 def initial_points(window: Window, n: int, key: jax.Array) -> Float[np.ndarray, "N D"]:
@@ -304,7 +300,7 @@ def sample_chains(problem: LisaGB, window: Window, args, seed: int) -> dict:
         dim=dim,
         nwalker=args.nwalker,
         temps=jnp.asarray(args.temps),
-        loglik=partial(log_likelihood, problem, window),
+        loglik=partial(window_log_likelihood, problem, window),
         logprior=partial(log_prior, window),
     )
     steps = [
@@ -351,24 +347,27 @@ def sample_chains(problem: LisaGB, window: Window, args, seed: int) -> dict:
 
 def run(config: run_config.Config, problem: LisaGB, args) -> None:
     injections = eval_injections(problem, config.seed)
+    n_sources = chained_sources(problem, injections)
+    prior_prec = prior_precision(problem, config.seed)
     directory = cache_dir(problem, config.seed, args.root)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "problem.yaml").write_text(
         yaml.safe_dump(
             {
-                "config": config.name,
+                "band": args.band,
                 "seed": config.seed,
+                "injections": np.flatnonzero(n_sources).tolist(),
                 "problem_id": problem_id(problem, config.seed),
             }
         )
     )
     # (injection, seed) jobs, split over --shard i/n (a Slurm array: lisa-mcmc.sbatch)
-    n_injections = len(injections[1])
-    jobs = [(j, k) for j in range(n_injections) for k in args.seeds]
+    jobs = [(j, k) for j in range(N_INJECTIONS) for k in args.seeds]
     i, n = (int(v) for v in args.shard.split("/"))
-    jobs = jobs[i::n]
+    jobs = [(j, k) for j, k in jobs[i::n] if n_sources[j]]
     print(
-        f"{config.name}: {n_injections} injections, shard {args.shard}: {len(jobs)} chains -> {directory},"
+        f"subband {args.band}: {np.count_nonzero(n_sources)} of {N_INJECTIONS} injections, shard {args.shard}:"
+        f" {len(jobs)} chains -> {directory},"
         f" backend {jax.default_backend()}",
         flush=True,
     )
@@ -377,9 +376,9 @@ def run(config: run_config.Config, problem: LisaGB, args) -> None:
         if path.exists() and not args.force:
             print(f"  {path.name}: cached", flush=True)
             continue
-        window = make_window(problem, injections, j)
+        window = make_window(problem, injections, j, n_sources[j], prior_prec)
         print(
-            f"  {path.name}: window SNR {window.window_snr:.1f}, sources SNR {np.round(window.snr, 1)}",
+            f"  {path.name}: sources SNR {np.round(window.snr, 1)}",
             flush=True,
         )
         out = sample_chains(problem, window, args, k)
@@ -390,7 +389,6 @@ def run(config: run_config.Config, problem: LisaGB, args) -> None:
             **out,
             truth=window.truth,
             snr=window.snr,
-            window_snr=window.window_snr,
             injection=j,
             f=float(window.f),
             centres=window.centres,
@@ -400,7 +398,7 @@ def run(config: run_config.Config, problem: LisaGB, args) -> None:
             keep=args.keep,
             thin=args.thin,
             chain_seed=k,
-            config=config.name,
+            band=args.band,
         )
         pending.replace(path)
         print(
@@ -411,21 +409,25 @@ def run(config: run_config.Config, problem: LisaGB, args) -> None:
 
 
 def status(config: run_config.Config, problem: LisaGB, args) -> int:
-    n_injections = N_INJECTIONS
     directory = cache_dir(problem, config.seed, args.root)
+    # the first run records which injections get chains
+    record = directory / "problem.yaml"
+    injections = (
+        yaml.safe_load(record.read_text())["injections"] if record.exists() else range(N_INJECTIONS)
+    )
     missing = [
         chain_file(directory, j, k).name
-        for j in range(n_injections)
+        for j in injections
         for k in args.seeds
         if not chain_file(directory, j, k).exists()
     ]
-    if args.count:  # the chains in all, for the array size
-        print(n_injections * len(args.seeds))
+    if args.count:  # the array size: an injection without a chain is a task that ends at once
+        print(N_INJECTIONS * len(args.seeds))
     elif args.dir:
         print(directory)
     else:
         print(
-            f"{config.name}: {directory}, {'complete' if not missing else 'missing ' + ' '.join(missing)}"
+            f"subband {args.band}: {directory}, {'complete' if not missing else 'missing ' + ' '.join(missing)}"
         )
     return 1 if missing else 0
 
@@ -450,76 +452,48 @@ def fold(p: np.ndarray, truth: np.ndarray, t_obs: float) -> np.ndarray:
 
 
 def pack(config: run_config.Config, problem: LisaGB, args) -> None:
-    """The eval catalog's reference: N_KEEP joint MCMC draws per injection, Fisher draws and the MCMC's SBC scores, into
-    reports/mcmc/data/eval-<problem id>.npz; then its corner and validation pages beside it."""
-    from . import plots, validate
-    from .chart import sample_flow
+    """The subband's reference: N_KEEP joint MCMC draws per chained injection and Fisher draws, NaN where no chain ran, into
+    reports/mcmc/data/eval-<problem id>.npz; then its corner page beside it."""
+    from . import plots
 
     seed = config.seed
-    latents, windows, snrs, noise_keys, prior_prec_p = eval_injections(problem, seed)
-    truth = np.asarray(latents, np.float64)
+    injections = eval_injections(problem, seed)
+    prior_prec = prior_precision(problem, seed)
+    truth = np.asarray(injections.p, np.float64)
     n_injections, n_sources = truth.shape[:2]
     directory = cache_dir(problem, seed, args.root)
     chains = load_chains(problem, seed, args.root, n=N_KEEP)
-    assert chains, f"no MCMC for {config.name} in {directory}: run it first"
+    assert chains, f"no MCMC for subband {args.band} in {directory}: run it first"
 
-    # each draw's sources by f0, as the truth's, angles back on the truth-centred box; NaN for an injection without chains
+    # each draw's sources in their slots' order, as the truth's, angles back on the truth-centred box
     mcmc = np.full((n_injections, N_KEEP, n_sources, N_PARAMS), np.nan)
     for j, draws in chains.items():
         if len(draws) < N_KEEP:
             print(f"[mcmc] injection {j}: {len(draws)} draws, skipped", file=sys.stderr)
             continue
-        draws = np.array(sort_by_f0(draws))
-        t = truth[j][:, ANGLES]
+        draws = np.array(sort_by_snr(problem, jnp.asarray(draws), injections.f[j]))
+        n = draws.shape[1]
+        t = truth[j, :n][:, ANGLES]
         draws[..., ANGLES] = t + (draws[..., ANGLES] - t + np.pi) % (2 * np.pi) - np.pi
-        mcmc[j] = draws
+        mcmc[j, :, :n] = draws
 
-    # per source: the worst R-hat over its injection's chains, their summed least ESS; and how many seeds
+    # per source: the worst R-hat over its injection's chains, their summed least ESS
     rhat = np.full((n_injections, n_sources), np.nan)
     ess = np.zeros((n_injections, n_sources))
-    n_seeds = np.zeros(n_injections, int)
     for path in directory.glob("inj*_seed*.npz"):
         try:
             with np.load(path) as c:
-                j = int(c["injection"])
-                rhat[j] = np.fmax(rhat[j], c["rhat"].max(-1))
-                ess[j] += c["ess"].min(-1)
-                n_seeds[j] += 1
+                j, n = int(c["injection"]), len(c["rhat"])
+                rhat[j, :n] = np.fmax(rhat[j, :n], c["rhat"].max(-1))
+                ess[j, :n] += c["ess"].min(-1)
         except (OSError, ValueError, KeyError):
             continue
 
-    fisher, source_snr = [], []
-    for j in range(n_injections):
-        draws = fisher_samples(problem, latents[j], windows[j], noise_keys[j], prior_prec_p)
-        fisher.append(draws[: plots.PAGE_DRAWS["fisher"]])
-        source_snr.append(np.asarray(snr(problem, latents[j][:, None, :], windows[j])))
-
-    # SBC of the MCMC on the injections with every source run: the truth, then validate's draw count of draws
-    validated = np.flatnonzero(np.isfinite(mcmc).all(axis=(1, 2, 3)))
-    tarp_keys = jr.split(jr.fold_in(jr.key(seed), 5), n_injections)
-    rows = []
-    for j in validated:
-        f = windows[j]
-        o = sample_observation(problem, noise_keys[j], latents[j], f)
-        theta = jnp.concat([latents[j][None], jnp.asarray(mcmc[j, : validate.N_DRAWS])])
-        rows.append(
-            jax.tree.map(
-                np.asarray,
-                dict(
-                    f=f,
-                    tarp_ref=sample_flow(problem, tarp_keys[j], f),
-                    **validate.quantities(problem, theta, o, f),
-                ),
-            )
-        )
-    scores = {}
-    if len(validated) >= 10:
-        scores = validate.summarise(
-            {k: np.stack([r[k] for r in rows]) for k in rows[0]},
-            seed,
-            f"joint MCMC on {len(validated)} eval injections",
-        )
-
+    n_fisher = plots.PAGE_DRAWS["fisher"]
+    fisher = [
+        fisher_samples(problem, p, f, key_n, prior_prec)[:n_fisher]
+        for p, f, key_n in zip(injections.p, injections.f, injections.noise_key)
+    ]
     path = reference_file(problem, seed)
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(
@@ -527,22 +501,19 @@ def pack(config: run_config.Config, problem: LisaGB, args) -> None:
         **pack_samples("mcmc", mcmc, truth, axis=1),
         **pack_samples("fisher", np.stack(fisher), truth, axis=1),
         truth=truth,
-        f=np.asarray(windows),
-        snr=snrs,
-        source_snr=np.stack(source_snr),
+        f=np.asarray(injections.f),
+        snr=np.asarray(injections.snr[:, 0]),
+        source_snr=np.asarray(injections.snr),
         rhat=rhat,
         ess=ess,
-        n_seeds=n_seeds,
-        validated=validated,
         problem_id=problem_id(problem, seed),
-        config=config.name,
+        band=args.band,
         seed=seed,
         fdot_sigmas=FDOT_SIGMAS,
-        **scores,
     )
-    print(f"saved {path}: {len(validated)} of {n_injections} injections", flush=True)
-    for page in plots.mcmc_pages(path, problem):
-        print(page, flush=True)
+    n_chained = np.isfinite(mcmc[:, 0, 0, 0]).sum()
+    print(f"saved {path}: {n_chained} of {n_injections} injections", flush=True)
+    print(plots.mcmc_page(path, problem), flush=True)
 
 
 def main() -> int:
@@ -551,6 +522,7 @@ def main() -> int:
     for name in ("run", "status", "pack"):
         p = sub.add_parser(name)
         p.add_argument("--root", type=Path, default=MCMC_ROOT)
+        p.add_argument("--band", type=int, default=5, help="the subband; only 5 is sparse enough for many chains")
         p.add_argument("--seeds", type=int, nargs="+", default=[0, 1])
     r = sub.choices["run"]
     r.add_argument("--nwalker", type=int, default=64)
@@ -574,7 +546,7 @@ def main() -> int:
 
     # a run's config.yaml when LISA_RUN names one, else a bare config: the chains depend on the problem alone
     config = run_config.load_run() if os.environ.get("LISA_RUN") else run_config.load()
-    problem = LisaGB(**config.problem)
+    problem = subband_problems(config.n_sources, **config.problem)[args.band]
     if args.command == "run":
         run(config, problem, args)
     elif args.command == "status":

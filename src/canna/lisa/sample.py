@@ -1,15 +1,13 @@
-"""Posterior sampling: the data's frame, then base draws transported toward the flow's z1 in it."""
+"""Posterior sampling: the data's frame, then base draws transported to x1 along the probability flow."""
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from einops import rearrange
 from jaxtyping import Array
 
-from .network import LisaFlow, reference_frame
+from .network import TIME_DECADES, LisaFlow, path_angle, reference_frame
 from .problem import LisaGB
 
-# the field is stiff near t=1: the narrow band's loudest f0 width stops shrinking by 32 steps
 ODE_STEPS = 32
 # draws pushed through the network at once: all 1024 on B need a 27 GiB buffer
 CHUNK = 256
@@ -25,35 +23,26 @@ def sample_posterior(
     ode_steps: int = ODE_STEPS,
     chunk: int = CHUNK,
 ) -> Array:
-    """Midpoint steps of standard normal draws z along (m - z) / (1 - t) toward the flow's mean z1 m, then x = mu + sigma z."""
-    # the data stream sees only (y, f): one encoding serves every draw and every step
-    delta, cache = flow.encode(y, f)
-    frame = reference_frame(problem, delta, f)
+    """Heun steps of standard normal draws z along dw = m dtheta (path_angle), 1 - t falling geometrically and then to 0."""
+    # the frame is a function of (y, f) alone: any noisy point gives it
+    delta, _ = flow(problem, z[0], jnp.zeros(()), y, f)
+    mu, log_sigma = reference_frame(problem, delta, f)
+    remaining = 10.0 ** (-TIME_DECADES * jnp.arange(ode_steps) / (ode_steps - 1))
+    times = jnp.append(1 - remaining, 1.0)
 
-    @eqx.filter_vmap(in_axes=(None, 0))
-    def push(flow: LisaFlow, u: Array) -> Array:
-        dt = jnp.asarray(1.0 / ode_steps, u.dtype)
+    def slope(w: Array, t: Array) -> Array:
+        xt = t * mu + jnp.hypot(jnp.exp(log_sigma) * t, 1 - t) * w
+        _, m = flow(problem, xt, t, y, f)
+        return m
 
-        def velocity(u: Array, t: Array) -> Array:
-            m, _ = jnp.split(flow(u, t, frame, f, cache), 2, axis=-1)
-            return (m - u) / (1 - t)
+    def push(w: Array) -> Array:
+        def step(w: Array, interval: tuple[Array, Array]) -> tuple[Array, None]:
+            t, t_next = interval
+            dtheta = path_angle(log_sigma, t_next) - path_angle(log_sigma, t)
+            m = slope(w, t)
+            return w + dtheta * (m + slope(w + dtheta * m, t_next)) / 2, None
 
-        def step(i: Array, u: Array) -> Array:
-            t = i * dt
-            return u + dt * velocity(u + dt / 2 * velocity(u, t), t + dt / 2)
+        # scanned, not a python loop: unrolled, compile time grows with ode_steps
+        return jax.lax.scan(step, w, (times[:-1], times[1:]))[0]
 
-        # fori_loop, not a python loop: unrolled, compile time grows with ode_steps
-        return jax.lax.fori_loop(0, ode_steps, step, u)
-
-    n = z.shape[0]
-    if n <= chunk:
-        z1 = push(flow, z)
-    else:
-        # each draw's path is its own, so chunking changes only the memory
-        assert n % chunk == 0, f"{n} draws do not split into chunks of {chunk}"
-        chunks = jax.lax.map(
-            lambda c: push(flow, c), rearrange(z, "(c n) ... -> c n ...", n=chunk)
-        )
-        z1 = rearrange(chunks, "c n ... -> (c n) ...")
-    mu, log_sigma = frame
-    return mu + jnp.exp(log_sigma) * z1
+    return mu + jnp.exp(log_sigma) * jax.lax.map(push, z, batch_size=chunk)

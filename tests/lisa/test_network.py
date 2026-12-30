@@ -1,7 +1,6 @@
-"""LisaFlow: shapes, permutation equivariance, the conditioning, the frame head, the cached data stream and the attention sinks."""
+"""LisaFlow: shapes, permutation equivariance, the conditioning, the frame head, the draws that share their data and the attention sinks."""
 
 from functools import partial
-from types import SimpleNamespace
 
 import equinox as eqx
 import jax
@@ -10,6 +9,7 @@ import numpy as np
 import pytest
 
 from canna.lisa.network import LisaFlow
+from canna.lisa.problem import WINDOW_RESPONSES, LisaGB
 
 S, X, BINS, C, HIDDEN, HEADS = 4, 8, 64, 6, 16, 2
 F, F_RANGE = 3.0e-3, (1.0e-4, 1.2e-2)
@@ -27,6 +27,13 @@ def differs(a, b, atol=1e-5):
     assert not np.allclose(np.asarray(a), np.asarray(b), atol=atol)
 
 
+def layout(sources=S, bins=BINS):
+    return LisaGB(n_sources=sources, response_points=bins // WINDOW_RESPONSES, f0_range=F_RANGE)
+
+
+PROBLEM = layout()
+
+
 def flow(
     sources=S,
     bins=BINS,
@@ -35,22 +42,12 @@ def flow(
     blocks=2,
     seed=0,
     dtype=jnp.float32,
-    sinks=4,
 ):
-    # LisaFlow reads only the window's layout off the problem
-    problem = SimpleNamespace(
-        n_sources=sources,
-        window_bins=bins,
-        t_obs=63115200.0,
-        response_points=16,
-        f0_range=F_RANGE,
-    )
     return LisaFlow(
-        problem,
+        layout(sources, bins),
         hidden,
         heads,
         blocks,
-        sinks=sinks,
         dtype=dtype,
         key=jax.random.key(seed),
     )
@@ -68,9 +65,13 @@ def perturbed(module, seed: int = 7, scale: float = 0.3):
 
 
 def run(net, z, t, y, f):
-    """The flow's (m, s) at z, in the frame its own encoding of (y, f) reads off delta."""
-    delta, cache = net.encode(y, f)
-    return net(z, t, (delta[:, :X], delta[:, X:]), f, cache)
+    """The flow's mean m at z."""
+    return net(PROBLEM, z, t, y, f)[1]
+
+
+def frame(net, y, f, problem=PROBLEM):
+    """The frame's delta, which no noisy point changes."""
+    return net(problem, jnp.zeros((problem.n_sources, X)), jnp.zeros(()), y, f)[0]
 
 
 def inputs(seed=1):
@@ -83,8 +84,19 @@ def inputs(seed=1):
 
 
 def test_output_shapes():
-    assert run(flow(), *inputs()).shape == (S, 2 * X)
-    assert flow().encode(*inputs()[2:])[0].shape == (S, 2 * X)
+    assert [out.shape for out in flow()(PROBLEM, *inputs())] == [(S, 2 * X), (S, X)]
+
+
+def test_a_subband_with_fewer_sources_takes_the_first_slots():
+    net, few = perturbed(flow()), layout(sources=2)
+    x, t, y, f = inputs()
+    first = eqx.tree_at(lambda n: n.frame_slot, net, net.frame_slot[:2])
+    outs = net(few, x[:2], t, y, f)
+    assert [out.shape for out in outs] == [(2, 2 * X), (2, X)]
+    for out, expected in zip(outs, first(few, x[:2], t, y, f)):
+        close(out, expected)
+    with pytest.raises(AssertionError, match="trained slots"):
+        frame(net, y, f, layout(sources=S + 1))
 
 
 def test_takes_one_example_and_vmaps():
@@ -94,7 +106,7 @@ def test_takes_one_example_and_vmaps():
         rand((3, BINS, C), 2),
         rand((3,), 4) * 1e-4 + F,
     )
-    assert out.shape == (3, S, 2 * X)
+    assert out.shape == (3, S, X)
 
 
 def test_batch_rows_are_independent():
@@ -112,43 +124,37 @@ def test_finite_at_the_time_endpoints(t):
     assert bool(jnp.all(jnp.isfinite(run(flow(), x, jnp.asarray(t), y, f))))
 
 
-def test_one_encoding_serves_every_draw():
-    net, (_, t, y, f) = perturbed(flow()), inputs()
-    (delta, cache), zs = net.encode(y, f), rand((3, S, X), 5)
-    frame = (delta[:, :X], delta[:, X:])
-    shared = jax.vmap(lambda z: net(z, t, frame, f, cache))(zs)
-    close(shared, jnp.stack([run(net, z, t, y, f) for z in zs]), atol=2e-3)
+def test_draws_share_their_data_and_their_frame():
+    net, (_, _, y, f) = perturbed(flow()), inputs()
+    zs, ts = rand((3, S, X), 5), jnp.array([0.1, 0.5, 0.9])
+    draws = jax.vmap(partial(net, PROBLEM), in_axes=(0, 0, None, None), out_axes=(None, 0))
+    delta, out = draws(zs, ts, y, f)
+    close(delta, frame(net, y, f), atol=2e-3)
+    close(out, jnp.stack([run(net, z, t, y, f) for z, t in zip(zs, ts)]), atol=2e-3)
 
 
-def test_sinks_run_per_draw_and_change_the_flow_once_perturbed():
-    plain, sunk = perturbed(flow(sinks=0)), perturbed(flow(sinks=3))
-    x, t, y, f = inputs()
-    # the sinks are not part of the data stream's cache
-    assert sunk.encode(y, f)[1][0].shape == plain.encode(y, f)[1][0].shape
-    out = run(sunk, x, t, y, f)
-    assert out.shape == (S, 2 * X) and bool(jnp.all(jnp.isfinite(out)))
-    differs(out, run(plain, x, t, y, f))
+def test_sinks_change_the_flow_once_perturbed():
+    net = perturbed(flow())
+    moved = eqx.tree_at(lambda n: n.sink_slot, net, net.sink_slot + rand(net.sink_slot.shape, 5))
+    differs(run(net, *inputs()), run(moved, *inputs()))
 
 
-def test_ignores_t_and_y_at_init():
-    # zero-init gates: a fresh network's outputs are a function of the sources (and, through f0's bin, f) alone
-    net, x = flow(), rand((S, X), 1)
-    a = run(net, x, jnp.asarray(0.1), rand((BINS, C), 2), jnp.asarray(F))
-    b = run(net, x, jnp.asarray(0.9), 10.0 * rand((BINS, C), 9), jnp.asarray(F))
-    close(a, b, atol=0.0)
+def test_the_flow_starts_at_mean_zero():
+    """The head's last layer is zero-init: m is 0 at init, whatever the data and the point."""
+    close(run(flow(), *inputs()), jnp.zeros((S, X)), atol=0.0)
 
 
 def test_the_frame_starts_at_the_prior():
     """No bias on the frame head and a zero-init modulation: delta is 0 at init, whatever the data."""
     net = flow()
     assert net.frame_unembed.bias is None
-    delta, _ = net.encode(10.0 * rand((BINS, C), 2), jnp.asarray(F))
+    delta = frame(net, 10.0 * rand((BINS, C), 2), jnp.asarray(F))
     close(delta, jnp.zeros((S, 2 * X)), atol=0.0)
 
 
 def test_the_frame_depends_on_y_once_perturbed():
     net, (_, _, y, f) = perturbed(flow()), inputs()
-    differs(net.encode(y, f)[0], net.encode(rand((BINS, C), 12), f)[0])
+    differs(frame(net, y, f), frame(net, rand((BINS, C), 12), f))
 
 
 def test_the_late_time_embedding_resolves_the_last_decades_once_perturbed():
@@ -175,12 +181,10 @@ def test_velocity_depends_on_where_the_signal_sits_once_perturbed():
 
 
 def test_data_tokens_know_their_frequency():
-    """Identical tokens at different frequencies enter the data stream as different values."""
-    net = flow()
-    values = net.encode(jnp.zeros((BINS, C)), jnp.asarray(F))[1][1][0]
-    differs(values[0], values[1])
-    moved = net.encode(jnp.zeros((BINS, C)), jnp.asarray(2 * F))[1][1][0]
-    differs(values, moved)
+    """Identical tokens at different frequencies are different."""
+    data = lambda f: flow().embed_data(PROBLEM, jnp.zeros((BINS, C)), jnp.asarray(f))[0]
+    differs(data(F)[0], data(F)[1])
+    differs(data(F), data(2 * F))
 
 
 def test_velocity_depends_on_f_once_perturbed():
@@ -190,26 +194,20 @@ def test_velocity_depends_on_f_once_perturbed():
 
 
 def test_permutation_equivariant_once_perturbed():
-    """Under a fixed encoding, reordering the slots' z and frame together reorders the output, and nothing else."""
+    """Reordering the sources with their slots reorders the output and nothing else; without their slots it changes it."""
     net = perturbed(flow())
     z, t, y, f = inputs()
-    _, cache = net.encode(y, f)
-    mu, log_sigma = rand((S, X), 21), 0.1 * rand((S, X), 22)
     perm = jnp.array([2, 0, 3, 1])
-    permuted = net(z[perm], t, (mu[perm], log_sigma[perm]), f, cache)
-    close(permuted, net(z, t, (mu, log_sigma), f, cache)[perm], atol=2e-3)
+    out = run(net, z, t, y, f)[perm]
+    reordered = eqx.tree_at(lambda n: n.frame_slot, net, net.frame_slot[perm])
+    close(run(reordered, z[perm], t, y, f), out, atol=2e-3)
+    differs(run(net, z[perm], t, y, f), out, atol=1e-2)
 
 
 def test_output_is_differentiable_in_z():
     net, (x, t, y, f) = perturbed(flow()), inputs()
     g = jax.jacobian(lambda z: run(net, z, t, y, f))(x)
-    assert g.shape == (S, 2 * X, S, X) and bool(jnp.all(jnp.isfinite(g)))
-
-
-def test_one_block_is_the_least_a_one_way_backbone_takes():
-    assert run(flow(blocks=1), *inputs()).shape == (S, 2 * X)
-    with pytest.raises(AssertionError, match="needs a block"):
-        flow(blocks=0)
+    assert g.shape == (S, X, S, X) and bool(jnp.all(jnp.isfinite(g)))
 
 
 def test_bf16_backbone_keeps_float32_params_and_output():
@@ -221,11 +219,11 @@ def test_bf16_backbone_keeps_float32_params_and_output():
 
 
 def test_no_biases_inside_the_blocks():
-    assert flow().backbone.blocks.mlp_x.linear1.bias is None
-    assert flow().backbone.blocks.mod_x_attn.linear.bias is None
+    assert flow().backbone.blocks.sources.mlp.linear1.bias is None
+    assert flow().backbone.blocks.sources.modulation.bias is None
 
 
 def test_rejects_a_window_the_patch_does_not_divide():
     with pytest.raises(AssertionError, match="not divisible by 16"):
-        flow(bins=56)
+        flow(bins=8)
 

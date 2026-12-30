@@ -1,4 +1,4 @@
-"""The run config: dataclass defaults, then LISA_CONFIG=<band>-<size>'s two .yamls, then LISA_<FIELD> env vars."""
+"""The run config: dataclass defaults, then LISA_CONFIG=<size>, then LISA_<FIELD> env vars."""
 
 import dataclasses
 import datetime
@@ -9,15 +9,15 @@ from pathlib import Path
 
 import yaml
 
-CONFIG_ROOT = Path(__file__).parent / "configs"
+# the heads and blocks of the network, 64 wide per head, by the config's name
+SIZES = dict(XS=4, S=6, B=8, L=12, XL=16)
 CHOICES = dict(
-    momentum_dtype=("bfloat16", "float32"),
     weights=("last", "best"),
-    bf16=("none", "attention", "backbone"),
+    bf16=("none", "backbone"),
 )
-# what a finished run's config.yaml lets eval, scorecard and validation change; a resume, also the chunking
-EVAL_FIELDS = ("ode_steps", "n_random", "n_validation", "weights", "bf16")
-RESUME_FIELDS = ("micro_batches", "total_steps", "snapshot_every", "ode_steps", "n_random", "n_validation", "weights")
+# what a finished run's config.yaml lets an eval change; a resume, also the length
+EVAL_FIELDS = ("ode_steps", "n_validation", "weights", "bf16")
+RESUME_FIELDS = ("total_steps", "snapshot_every", "ode_steps", "n_validation", "weights")
 LOCATION_FIELDS = ("output_dir", "run")
 ADJECTIVES = """
 agile airy amber ancient arctic azure balmy bold brave breezy bright brisk calm cheery clever cosmic
@@ -43,7 +43,12 @@ valley vortex walrus willow wolf wren yak zephyr
 class Config:
     """Everything a run reads: the problem and network kwargs and the training/eval settings."""
 
-    name: str = "full-B"
+    name: str = "B"
+    # the loudest sources inferred in a window, by subband
+    n_sources: dict = dataclasses.field(
+        default_factory=lambda: {1: 4, 2: 32, 3: 64, 4: 32, 5: 4}
+    )
+    # LisaGB's other fields, shared by the subbands; window_f0 decides how often each is drawn
     problem: dict = dataclasses.field(default_factory=dict)
     network: dict = dataclasses.field(default_factory=dict)
     output_dir: Path = Path("outputs")
@@ -51,57 +56,45 @@ class Config:
     run: str = ""
     commit: str = ""
     seed: int = 0
-    # optimizer: Muon's lr and decoupled decay (per unit lr), AdamW's lr, the warmup and the 1 - sqrt cooldown
+    # optimizer: Muon's lr and decoupled decay (per unit lr) and AdamW's lr, all at XS's width (optim.py scales
+    # them to the network's), the warmup and the 1 - sqrt cooldown
     batch_size: int = 1024
-    # the batch's gradient accumulated over this many equal chunks, to fit a smaller GPU
-    micro_batches: int = 1
-    learning_rate: float = 1e-4
-    adam_learning_rate: float = 1e-4
+    learning_rate: float = 2e-4
+    adam_learning_rate: float = 2e-4
     weight_decay: float = 0.1
-    warmup_steps: int = 10_000
+    warmup_steps: int = 5_000
     cooldown_frac: float = 0.2
-    muon_momentum: float = 0.95
-    momentum_dtype: str = "bfloat16"
-    adam_b1: float = 0.9
-    # objective: batch_size (x0, t) samples, `draws` per observation, t uniform
+    # batch_size counts the (z0, t) draws, `draws` of them per observation
     draws: int = 16
-    total_steps: int = 500_000
-    log_interval: int = 1000
-    # eval, scorecard and validation
+    total_steps: int = 240_000
+    # steps per epoch
+    log_interval: int = 600
+    # steps between the weight average's losses, on a fresh training batch and the eval catalog of each subband
+    eval_interval: int = 120
+    # the eval's sampler steps, and its validation's prior injections per subband
     ode_steps: int = 32
-    n_random: int = 200
     n_validation: int = 1000
-    # the latest checkpoint, or the one with the lowest catalog frame + flow NLL
+    # the latest checkpoint, or the one with the lowest catalog frame + flow
     weights: str = "last"
-    # what runs in bfloat16: nothing, the attention scores and weighted sums, or the whole backbone
+    # what runs in bfloat16: nothing, or the whole backbone
     bf16: str = "backbone"
-    # a new run's starting weights: this run's at its latest checkpoint (train.warm_start)
-    init_from: str = ""
-    # epochs between kept snapshots, 0 for none; a fork <run>/<epoch> resumes one and cools down from it
-    snapshot_every: int = 0
-    fork_from: str = ""
-    # <run>/<epoch>: a new run, on the current commit, that starts from <run>'s snapshot at <epoch> and keeps its schedule
-    # (train.continue_config); LISA_<FIELD> env vars may change any field, e.g. frame_nu
+    # epochs between kept snapshots, 0 for none: 24k steps
+    snapshot_every: int = 40
+    # <run>/<epoch>: a new run, on the current commit, that starts from <run>'s snapshot at <epoch>
+    # (train.continue_config); LISA_<FIELD> env vars may change any field, e.g. total_steps to cool down from there
     continue_from: str = ""
-    # the frame NLL's Student-t degrees of freedom, 0 for the Gaussian: with nu > 0 each entry's gradient on
-    # (delta_mu, delta_s) is bounded, so no single frame entry can set a clipped step (full-4's divergence, F67)
-    frame_nu: float = 0.0
-    # False trains the frame alone: the flow's NLL is still computed and logged, but sends no gradient
-    train_flow: bool = True
-    # True writes the frame (mu, log sigma) on the eval catalog every epoch, to run_dir/frames/
-    catalog_frames: bool = False
 
     def __post_init__(self):
         for field, choices in CHOICES.items():
             assert getattr(self, field) in choices, f"{field} must be one of {choices}"
-        assert self.batch_size % self.draws == 0, "draws must divide batch_size"
-        assert self.frame_nu >= 0, "frame_nu must be 0 (Gaussian) or positive"
-        assert not (
-            self.fork_from and self.continue_from
-        ), "a run forks or continues, not both"
+        assert set(self.n_sources) == {1, 2, 3, 4, 5}, f"n_sources {self.n_sources} is not one number per subband"
+        assert all(
+            isinstance(n, int) and n > 0 for n in self.n_sources.values()
+        ), f"n_sources {self.n_sources} must be positive integers"
         assert (
-            self.batch_size // self.draws % self.micro_batches == 0
-        ), "micro_batches must divide batch_size // draws, the observations"
+            self.log_interval % self.eval_interval == 0
+        ), "eval_interval must divide log_interval"
+        assert self.batch_size % self.draws == 0, "draws must divide batch_size"
 
     @property
     def run_dir(self) -> Path:
@@ -131,13 +124,13 @@ def env_layer() -> dict:
         var.removeprefix("LISA_").lower(): yaml.safe_load(text)
         for var, text in os.environ.items()
         if var.startswith("LISA_")
-        and var not in ("LISA_CONFIG", "LISA_CONFIG_ROOT")
+        and var != "LISA_CONFIG"
         and text.strip()
     }
 
 
 def merge(layers: list[dict], values: dict | None = None) -> dict:
-    """Fold config layers into one field -> value dict, each value coerced to its field's type; dicts merge."""
+    """Fold config layers into one field -> value dict, each value coerced to its field's type; dicts merge over the defaults."""
     defaults = Config()
     fields = {f.name for f in dataclasses.fields(Config)} - {"name"}
     values = dict(values or {})
@@ -147,25 +140,18 @@ def merge(layers: list[dict], values: dict | None = None) -> dict:
         for field, value in layer.items():
             value = coerce(getattr(defaults, field), value)
             if isinstance(value, dict):
-                value = {**values.get(field, {}), **value}
+                value = {**values.get(field, getattr(defaults, field)), **value}
             values[field] = value
     return values
 
 
-def load(
-    name: str | None = None, root: Path | str | None = None, **overrides
-) -> Config:
-    """Read band/<band>.yaml and size/<size>.yaml over the defaults, then LISA_<FIELD> env vars, then `overrides`; dicts merge."""
-    name = name or os.environ.get("LISA_CONFIG", "full-B")
-    root = Path(root or os.environ.get("LISA_CONFIG_ROOT", CONFIG_ROOT))
-
-    assert name.count("-") == 1, f"config {name!r} is not <band>-<size>, e.g. narrow-B"
-    band, size = name.split("-")
-    layers = []
-    for path in (root / "band" / f"{band}.yaml", root / "size" / f"{size}.yaml"):
-        with open(path) as file:
-            layers.append(yaml.safe_load(file) or {})
-    return Config(name=name, **merge(layers + [env_layer(), overrides]))
+def load(name: str | None = None, **overrides) -> Config:
+    """Take the network of SIZES[<name>] over the defaults, then LISA_<FIELD> env vars, then `overrides`; dicts merge."""
+    name = name or os.environ.get("LISA_CONFIG", Config.name)
+    assert name in SIZES, f"config {name!r} is not one of {list(SIZES)}"
+    n = SIZES[name]
+    network = dict(hidden_dim=64 * n, num_heads=n, num_blocks=n)
+    return Config(name=name, **merge([dict(network=network), env_layer(), overrides]))
 
 
 def load_run(
@@ -214,15 +200,13 @@ def run_name(name: str, output_dir: Path | str = Config.output_dir) -> str:
             continue
 
 
-def eval_tag(config: Config, epoch: int | str) -> str:
-    """<epoch>-<weights>-<ode_steps>, then -<bf16> when the eval's precision is not the default backbone one."""
-    tag = f"{epoch}-{config.weights}-{config.ode_steps}"
-    return tag if config.bf16 == Config.bf16 else f"{tag}-{config.bf16}"
-
-
 def eval_dir(config: Config, epoch: int, **stage: object) -> Path:
-    """<run>/eval/<eval_tag>/, its eval.yaml recording the settings and `stage`'s."""
-    path = config.run_dir / "eval" / eval_tag(config, epoch)
+    """<run>/eval/<epoch>-<weights>-<ode_steps>[-<bf16>]/, its eval.yaml recording the settings and `stage`'s."""
+    # the eval's precision is named only when it is not the default backbone one
+    tag = f"{epoch}-{config.weights}-{config.ode_steps}"
+    if config.bf16 != Config.bf16:
+        tag += f"-{config.bf16}"
+    path = config.run_dir / "eval" / tag
     path.mkdir(parents=True, exist_ok=True)
     settings = dict(
         epoch=int(epoch),
@@ -240,6 +224,13 @@ def eval_dir(config: Config, epoch: int, **stage: object) -> Path:
         settings = stored | settings
     with open(record, "w") as file:
         yaml.safe_dump(settings, file, sort_keys=False)
+    return path
+
+
+def band_dir(out_dir: Path, band: int) -> Path:
+    """An eval's folder for one subband."""
+    path = out_dir / f"band{band}"
+    path.mkdir(exist_ok=True)
     return path
 
 

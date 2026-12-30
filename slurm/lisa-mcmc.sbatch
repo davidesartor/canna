@@ -1,8 +1,8 @@
 #!/bin/bash
 # The joint MCMC of a problem's eval injections on CPU nodes, one array task per (injection, seed) chain,
 # cached in outputs/mcmc/joint-<problem id>/, which `mcmc pack` turns into reports/mcmc/data/eval-<id>.npz:
-#     sbatch $CANNA_SBATCH_CPU --array=0-$(( $(LISA_CONFIG=narrow-B uv run --frozen python -m canna.lisa.mcmc status --count) - 1 )) \
-#         slurm/lisa-mcmc.sbatch narrow-B
+#     sbatch $CANNA_SBATCH_CPU --array=0-$(( $(uv run --frozen python -m canna.lisa.mcmc status --count) - 1 )) \
+#         slurm/lisa-mcmc.sbatch B
 
 #SBATCH --job-name=canna-mcmc
 #SBATCH --output=.slurm-logs/%x-%A_%a.out

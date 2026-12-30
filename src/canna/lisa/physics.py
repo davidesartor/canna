@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 from jaxtyping import Array, Float, Key
+from scipy.special import ndtr
 
 SPEED_OF_LIGHT = 299792458.0  # [m/s]
 SUN_MASS = 1.98892e30  # [kg]
@@ -35,6 +36,9 @@ SOURCE_RESIDUAL = SOURCE_COVARIANCE[1:, 1:] - np.outer(
 )
 FDOT_STD = float(np.sqrt(SOURCE_RESIDUAL[0, 0]))
 AMP_STD = float(np.sqrt(SOURCE_RESIDUAL[1, 1]))
+RESIDUAL_CORRELATION = float(SOURCE_RESIDUAL[0, 1]) / (FDOT_STD * AMP_STD)
+# cells of |sin iota| when it is drawn beside an amplitude cut
+INCLINATION_GRID = 129
 
 # galactic-binary sky, fitted to the sky of a WD-WD catalogue of this many sources: bulge, thick disk, thin disk, isotropic floor
 SKY_CATALOGUE_SOURCES = 9_000_000
@@ -70,24 +74,90 @@ def response_span(f0: float, fdot: float, t_obs: float) -> int:
     return 2 * math.ceil((doppler + drift) * t_obs + ANTENNA_HARMONICS * t_obs / YEAR)
 
 
-def sample_sources(
-    key: Key[Array, ""], f_lo: Float[Array, ""], f_hi: Float[Array, ""], n: int
-) -> Float[Array, "n 3"]:
-    """n (f0, fdot, A) from the source prior, f0 truncated to [f_lo, f_hi]."""
-    key_f, key_fdot, key_amp = jr.split(key, 3)
-    mean, std = SOURCE_MEAN[0], np.sqrt(SOURCE_COVARIANCE[0, 0])
-    bounds = (jnp.log10(jnp.stack([f_lo, f_hi])) - mean) / std
-    log_f0 = mean + std * jr.truncated_normal(key_f, bounds[0], bounds[1], (n,))
+def log10_inclination_gain(sin_iota: Float[Array, "..."]) -> Float[Array, "..."]:
+    """log10 of the sky-averaged snr per unit A over inclination: 0.15 face-on, -0.30 edge-on."""
+    square = jnp.square(sin_iota)
+    return 0.5 * jnp.log10(jnp.square((1 + square) / 2) + square)
 
-    # fdot's residual, then A's given it: the conditional Gaussian
-    residual_fdot = FDOT_STD * jr.normal(key_fdot, (n,))
-    slope = SOURCE_RESIDUAL[0, 1] / SOURCE_RESIDUAL[0, 0]
-    amp_std = np.sqrt(SOURCE_RESIDUAL[1, 1] - slope * SOURCE_RESIDUAL[0, 1])
-    residual_amp = slope * residual_fdot + amp_std * jr.normal(key_amp, (n,))
 
-    log_rest = SOURCE_INTERCEPT + SOURCE_SLOPE * log_f0[:, None]
-    log_rest = log_rest + jnp.stack([residual_fdot, residual_amp], axis=-1)
-    return 10.0 ** jnp.concat([log_f0[:, None], log_rest], axis=-1)
+def log10_f0_density(f0: Float[Array, "..."]) -> Float[Array, "..."]:
+    """The parent Gaussian's density per dex of f0, untruncated."""
+    std = np.sqrt(SOURCE_COVARIANCE[0, 0])
+    return jnp.exp(-0.5 * ((jnp.log10(f0) - SOURCE_MEAN[0]) / std) ** 2) / (
+        std * math.sqrt(2 * math.pi)
+    )
+
+
+def loud_share_table() -> tuple[np.ndarray, np.ndarray]:
+    """Increasing log shares of the prior above a cut in log10(A gain), and the cuts from the mean log10 A at f0."""
+    cut = np.linspace(7 * AMP_STD, -9 * AMP_STD, 4096)
+    sin_iota = (np.arange(512) + 0.5) / 512
+    square = sin_iota**2
+    gain = 0.5 * np.log10(((1 + square) / 2) ** 2 + square)
+    share = ndtr((gain - cut[:, None]) / AMP_STD).mean(axis=1)
+    return np.log(share), cut
+
+
+LOG_LOUD_SHARE, LOUD_CUT = loud_share_table()
+
+
+def loud_cut(share: Float[Array, "..."]) -> Float[Array, "..."]:
+    """The cut in log10(A gain), from the mean log10 A at f0, that this share of the sources exceeds; share 1 cuts nothing."""
+    return jnp.interp(jnp.log(share), LOG_LOUD_SHARE, LOUD_CUT)
+
+
+def sample_catalogue(
+    key: Key[Array, ""],
+    f0: Float[Array, " n"],
+    share: Float[Array, " n"],
+    loud: bool,
+) -> Float[Array, "n 8"]:
+    """A source at each f0 from the prior, among the loudest `share` in A gain(iota) or, loud=False, the rest."""
+    keys = jr.split(key, 7)
+    n = f0.shape
+    cut, side = loud_cut(share), 1.0 if loud else -1.0
+
+    # |sin iota| by its inverse cdf on a grid, uniform times the chance to be on this side of the cut
+    grid = jnp.linspace(0.0, 1.0, INCLINATION_GRID)
+    middle = (grid[1:] + grid[:-1]) / 2
+    chance = jax.scipy.special.ndtr(
+        side * (log10_inclination_gain(middle) - cut[:, None]) / AMP_STD
+    )
+    sin_iota = jax.vmap(inverse_cdf, in_axes=(0, None, 0))(
+        jr.uniform(keys[0], n), grid, chance
+    )
+
+    # log10 A's residual in stds, the Gaussian's tail on this side, then fdot's given it
+    cut_std = (cut - log10_inclination_gain(sin_iota)) / AMP_STD
+    tail = jax.scipy.special.ndtr(-side * cut_std)
+    u = 1.0 - jr.uniform(keys[1], n)
+    residual_amp = -side * jax.scipy.special.ndtri(u * tail)
+    residual_fdot = RESIDUAL_CORRELATION * residual_amp + math.sqrt(
+        1 - RESIDUAL_CORRELATION**2
+    ) * jr.normal(keys[2], n)
+
+    sky = jax.vmap(sample_sky)(jr.split(keys[3], n[0]))
+    return jnp.stack(
+        [
+            f0,
+            10.0 ** (log10_fdot_mean(f0) + FDOT_STD * residual_fdot),
+            10.0 ** (log10_amplitude_mean(f0) + AMP_STD * residual_amp),
+            sky[:, 0],
+            sky[:, 1],
+            jr.uniform(keys[4], n, maxval=2 * jnp.pi),
+            jnp.arcsin(sin_iota) * jr.rademacher(keys[5], n),
+            jr.uniform(keys[6], n, maxval=2 * jnp.pi),
+        ],
+        axis=-1,
+    )
+
+
+def inverse_cdf(
+    u: Float[Array, "..."], edges: Float[Array, " E"], density: Float[Array, " E-1"]
+) -> Float[Array, "..."]:
+    """The point below which a share u of a density constant between edges lies."""
+    mass = jnp.concat([jnp.zeros(1), jnp.cumsum(density * jnp.diff(edges))])
+    return jnp.interp(u * mass[-1], mass, edges)
 
 
 def source_log_density(log10_source: Float[Array, "... 3"]) -> Float[Array, "..."]:

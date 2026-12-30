@@ -4,11 +4,8 @@ A packed array `name` is stored as `name.half` (float16 offsets / scale), `name.
 `name.axis` (the draw axis, absent from centre and scale). Offsets keep ~5e-4 of their value, so a draw a
 few widths out is good to ~1e-3 of a width: f0 in Hz as float32 would step by ~1e-3 bins at 1 mHz, wider than
 a loud source's posterior. `load` reads packed and plain files alike, as float64.
-
-    python -m canna.lisa.samples <eval dir>...   # pack an eval's draws.npz and scorecard.npz in place
 """
 
-import sys
 import warnings
 from pathlib import Path
 
@@ -83,29 +80,3 @@ def pack_validation(d: dict) -> dict:
         else:
             out[k] = v
     return out
-
-
-def pack_eval_dir(eval_dir: Path) -> list[Path]:
-    """Pack an eval dir's draws.npz and scorecard.npz in place (a packed file is left as it is)."""
-    done = []
-    for name, packer in (
-        ("draws.npz", pack_draws),
-        ("scorecard.npz", pack_validation),
-    ):
-        path = eval_dir / name
-        if not path.exists():
-            continue
-        with np.load(path) as d:
-            if any(k.endswith(".half") for k in d.files):
-                continue
-            raw = {k: d[k] for k in d.files}
-        np.savez(path.with_suffix(".tmp.npz"), **packer(raw))
-        path.with_suffix(".tmp.npz").replace(path)
-        done.append(path)
-    return done
-
-
-if __name__ == "__main__":
-    for target in map(Path, sys.argv[1:]):
-        for path in pack_eval_dir(target):
-            print(path, flush=True)

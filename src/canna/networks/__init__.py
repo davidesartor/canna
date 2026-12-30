@@ -3,6 +3,7 @@ from .utils import (
     Modulation,
     stacked_linear,
     apply_stacked,
+    project,
     SinusoidalEmbed,
     PositionalEmbed,
     Fold2d,
@@ -12,12 +13,14 @@ from .utils import (
 )
 from .mlp import MLPBlock, MLP
 from .mmdit import MultiStreamAttention, MMDiTBlock, MMDiT
+from .one_way import OneWayMMDiT
 
 __all__ = [
     "FeedForward",
     "Modulation",
     "stacked_linear",
     "apply_stacked",
+    "project",
     "SinusoidalEmbed",
     "PositionalEmbed",
     "Fold2d",
@@ -29,4 +32,5 @@ __all__ = [
     "MultiStreamAttention",
     "MMDiTBlock",
     "MMDiT",
+    "OneWayMMDiT",
 ]

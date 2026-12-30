@@ -9,11 +9,10 @@ import jax.random as jr
 import numpy as np
 import yaml
 
-from canna.lisa import config
 from canna.lisa.chart import physical_to_flow
 from canna.lisa.plots import OBLIQUITY, corner_report, equatorial_to_ecliptic
-from canna.lisa.problem import LisaGB, sample_f
-from canna.lisa.simulator import sample_physical
+from canna.lisa.problem import subband_problems
+from canna.lisa.simulator import sample_physical, sample_window
 
 
 def test_the_ecliptic_is_the_equator_tilted_by_the_obliquity():
@@ -23,16 +22,15 @@ def test_the_ecliptic_is_the_equator_tilted_by_the_obliquity():
 
 
 def test_a_synthetic_eval_round_trips_through_the_page(tmp_path):
-    name = "narrow-B"
-    problem_args = config.load(name).problem
-    problem = LisaGB(**problem_args)
-    run_dir, eval_dir = tmp_path / "run", tmp_path / "run" / "eval" / "1-last-32"
+    n_sources = dict.fromkeys(range(1, 6), 5)
+    problem = subband_problems(n_sources)[3]
+    run_dir, eval_dir = tmp_path / "run", tmp_path / "run" / "eval" / "1-last-32" / "band3"
     eval_dir.mkdir(parents=True)
-    (run_dir / "config.yaml").write_text(yaml.safe_dump({"name": name, "commit": "abc1234", "seed": 0, "problem": problem_args}))
-    (eval_dir / "eval.yaml").write_text(yaml.safe_dump({"ode_steps": 32, "weights": "last"}))
+    (run_dir / "config.yaml").write_text(yaml.safe_dump({"name": "B", "commit": "abc1234", "seed": 0, "n_sources": n_sources, "problem": {}}))
+    (eval_dir.parent / "eval.yaml").write_text(yaml.safe_dump({"ode_steps": 32, "weights": "last"}))
 
     n_injections, n_draws, rng = 2, 64, np.random.default_rng(0)
-    f = np.array([float(sample_f(problem, jr.key(j))) for j in range(n_injections)])
+    f = np.array([float(sample_window(problem, jr.key(j))) for j in range(n_injections)])
     truth = np.stack([np.asarray(sample_physical(problem, jr.key(10 + j), f[j])) for j in range(n_injections)])
     # draws a hair off the truth in every coordinate, f0 by ~0.01 bins, fdot and A by 1e-3 of themselves
     spread = np.array([0.01 / problem.t_obs, 0.0, 0.0, 1e-3, 1e-3, 1e-2, 1e-2, 1e-2])

@@ -1,4 +1,4 @@
-"""LisaFlow: a one-way MMDiT over source tokens, STFT data tokens and frame registers, with RoPE on a shared frequency axis."""
+"""LisaFlow: a one-way MMDiT over source tokens, STFT data tokens, frame registers and attention sinks, with RoPE on a shared frequency axis."""
 
 import math
 
@@ -9,10 +9,11 @@ import jax.random as jr
 from einops import rearrange
 from jaxtyping import Array, Float, Key
 
-from ..networks import MMDiT, FeedForward, Modulation
-from ..networks.utils import DType
+from ..networks import FeedForward, Modulation, OneWayMMDiT
+from ..networks.one_way import Rope, Tokens
+from ..networks.utils import DType, project
 from .chart import SKY, prior_moments
-from .problem import WINDOW_STRIDE, LisaGB
+from .problem import F0_BAND, SUBBANDS, WINDOW_RESPONSES, LisaGB, f0_window, window_start
 
 # channels per window: re A, E, T, im A, E, T
 STFT_GROUP = 6
@@ -25,14 +26,36 @@ SINUSOID_FREQS, SINUSOID_DECADES = 64, 4.0
 # |z| cos k phi and |z| sin k phi of both helicity amplitudes for k = 2..HARMONICS (k = 1 is the coordinate itself)
 HARMONICS = 6
 HELICITY = (slice(4, 6), slice(6, 8))
+# the width the learning rates are tuned at, XS: the init and the optimizer scale from it (muP)
+BASE_WIDTH = 256
+# the standard normal's 90% quantile: the frame's half-width reaches from the center to the 90% quantile
+Z90 = 1.2816
 # the finest period of the frequency features (f0, a data token's lowest and highest bin), in bins
 FREQ_FINEST_PERIOD = 1 / 64
-# the training diagnostics, per coordinate group: the frame per (log10 window f0 bin over the band, log10 true snr bin
+# the widest window of the subbands, in bins
+WIDEST_WINDOW = WINDOW_RESPONSES * max(points for _, points in SUBBANDS.values())
+# the training diagnostics, per coordinate group: the frame per (log10 window f0 bin over the subband, log10 true snr bin
 # on LOSS_LOG10_SNR), the flow per (log10(1 - t) bin on [-LOSS_TIME_DECADES, 0], snr or f0 bin)
 LOSS_SNR_BINS, LOSS_LOG10_SNR = 4, (-1.0, 3.0)
-LOSS_F0_BINS = 8
+LOSS_F0_BINS = 4
 LOSS_TIME_BINS, LOSS_TIME_DECADES = 16, 6.0
 LOSS_GROUPS = (slice(0, 1), slice(1, 2), SKY) + HELICITY
+
+
+def phases(
+    x: Float[Array, "..."], periods: tuple | Float[Array, "... P"]
+) -> Float[Array, "... P"]:
+    """x as an angle over each period: turned in x's own precision, then float32."""
+    turns = jnp.mod(x[..., None] / jnp.asarray(periods), 1.0)
+    return 2 * jnp.pi * turns.astype(jnp.float32)
+
+
+def sinusoids(
+    x: Float[Array, "..."], periods: tuple | Float[Array, "... P"]
+) -> Float[Array, "... 2*P"]:
+    """cos and sin of the phases."""
+    angles = phases(x, periods)
+    return jnp.concat([jnp.cos(angles), jnp.sin(angles)], axis=-1)
 
 
 def stft_tokens(y: Float[Array, "F 6"], patch: int) -> Float[Array, "N P"]:
@@ -46,22 +69,32 @@ def stft_tokens(y: Float[Array, "F 6"], patch: int) -> Float[Array, "N P"]:
     ).astype(y.dtype)
 
 
-Cache = tuple[Float[Array, "L M+S H K"], Float[Array, "L M+S H K"]]
-
-
 def reference_frame(
     problem: LisaGB, delta: Float[Array, "S 16"], f: Float[Array, ""]
 ) -> tuple[Float[Array, "S 8"], Float[Array, "S 8"]]:
-    """The frame's mean mu and log std of x1 per f0-ordered slot: the prior's moments, shifted and scaled by delta."""
+    """The frame per slot, the center and log half-width of x1's 10-90% interval: the prior's, moved by delta."""
     prior_mean, prior_std = prior_moments(problem, f)
     delta_mu, delta_s = jnp.split(delta, 2, axis=-1)
-    return prior_mean + prior_std * delta_mu, jnp.log(prior_std) + delta_s
+    prior_half_width = Z90 * prior_std
+    return prior_mean + prior_half_width * delta_mu, jnp.log(prior_half_width) + delta_s
+
+
+def path_angle(log_sigma: Float[Array, "*S"], t: Float[Array, "..."]) -> Float[Array, "*S"]:
+    """theta = atan2(sigma t, 1 - t), from 0 at the base draw z0 to pi/2 at x1.
+
+    With k = (x1 - mu) / sigma, the noisy point in the frame is w = k sin(theta) + z0 cos(theta), and it moves along
+    dw/dtheta = k cos(theta) - z0 sin(theta), the flow's target: 0 on average when the posterior is the frame's normal.
+    """
+    return jnp.arctan2(jnp.exp(log_sigma) * t, 1 - t)
 
 
 class LisaFlow(eqx.Module):
-    """A frame per source from the data alone (encode), then the mean m and log std s of z1, x1 in that frame.
+    """A frame per source from the data alone, and the mean m of the flow's target in it (path_angle).
 
-    The sources are slots in f0 order: the frame registers carry one slot embedding each.
+    The source tokens see the noisy point in the chart's own coordinates, never the frame, which only scales the output.
+    The sources are slots by falling snr over the unresolved sources: a source token and its frame register carry the same slot embedding. One
+    network serves every subband: the window's size comes from the problem and y, its place from f. A subband with fewer
+    sources than the network was built for takes the first slots, the loudest.
     """
 
     dtype: DType = eqx.field(static=True)
@@ -69,20 +102,15 @@ class LisaFlow(eqx.Module):
     rope_periods: tuple[float, ...] = eqx.field(static=True)
     freq_periods: tuple[float, ...] = eqx.field(static=True)
     c_periods: tuple[tuple[float, ...], ...] = eqx.field(static=True)
-    t_obs: float = eqx.field(static=True)
-    window_bins: int = eqx.field(static=True)
-    guard: int = eqx.field(static=True)
-    f0_range: tuple[float, float] = eqx.field(static=True)
     x_embed: eqx.nn.Linear
     f0_mlp: FeedForward
     y_embed: eqx.nn.Linear
-    y_mlp: FeedForward
+    band_mlp: FeedForward
     c_mlp: FeedForward
-    f_mlp: FeedForward
-    backbone: MMDiT
+    sink_slot: Float[Array, "N D"]
+    backbone: OneWayMMDiT
     x_modulation: Modulation
     x_unembed: FeedForward
-    s_slot: Float[Array, "N D"] | None
     frame_slot: Float[Array, "S D"]
     frame_modulation: Modulation
     frame_unembed: eqx.nn.Linear
@@ -96,15 +124,13 @@ class LisaFlow(eqx.Module):
         patch: int = 16,
         sinks: int = 4,
         dtype: DType = jnp.float32,
-        attention_dtype: DType | None = None,
         param_dtype: jnp.dtype = jnp.float32,
         *,
         key: Key[Array, ""],
     ):
-        n_bins = problem.window_bins
         assert (
-            n_bins % patch == 0
-        ), f"window of {n_bins} bins is not divisible by {patch}"
+            problem.window_bins % patch == 0
+        ), f"window of {problem.window_bins} bins is not divisible by {patch}"
         assert (
             hidden_dim // num_heads % 2 == 0
         ), "RoPE pairs a head's dims: head_dim must be even"
@@ -113,19 +139,14 @@ class LisaFlow(eqx.Module):
             dtype is not None and param_dtype is not None
         ), "dtype and param_dtype must be explicit"
         self.dtype, self.patch = dtype, patch
-        self.t_obs, self.window_bins = problem.t_obs, n_bins
-        self.guard, self.f0_range = (
-            problem.response_points // 2,
-            tuple(problem.f0_range),
-        )
-        # RoPE periods in Hz, log-spaced from 2 bins to twice the window, one per head-dim pair
+        # RoPE periods in Hz, log-spaced from 2 bins to twice the widest window, one per head-dim pair
         pairs = hidden_dim // num_heads // 2
         self.rope_periods = tuple(
-            float(2.0 * n_bins ** (k / max(pairs - 1, 1))) / problem.t_obs
+            float(2.0 * WIDEST_WINDOW ** (k / max(pairs - 1, 1))) / problem.t_obs
             for k in range(pairs)
         )
         # the frequency features' periods in Hz: octaves from FREQ_FINEST_PERIOD bins to past twice the band's top
-        top_bin = problem.f0_range[1] * problem.t_obs
+        top_bin = F0_BAND[1] * problem.t_obs
         self.freq_periods = tuple(
             FREQ_FINEST_PERIOD * 2.0**k / problem.t_obs
             for k in range(math.ceil(math.log2(2 * top_bin / FREQ_FINEST_PERIOD)) + 1)
@@ -143,11 +164,11 @@ class LisaFlow(eqx.Module):
         # eqx.nn's dtype is the parameter dtype; the compute dtype is applied in __call__
         kwargs = dict(dtype=param_dtype)
         keys = iter(jr.split(key, 12))
-        # z, x, x's helicity harmonics, and the frame's mu and log std
+        # the noisy point, the guess of x1 from it and the guess's helicity harmonics
         self.x_embed = eqx.nn.Linear(
-            4 * COORDS + 4 * (HARMONICS - 1), hidden_dim, key=next(keys), **kwargs
+            2 * COORDS + 4 * (HARMONICS - 1), hidden_dim, key=next(keys), **kwargs
         )
-        # f0, a data token's and the window's lowest and highest frequency: the same features, separate MLPs
+        # f0; and the lowest and highest frequency of a data token or of the window, whose c_f conditions the data stream
         n_freq = 2 * len(self.freq_periods)
         self.f0_mlp = FeedForward(
             n_freq, hidden_dim, hidden_dim, key=next(keys), **kwargs
@@ -155,10 +176,10 @@ class LisaFlow(eqx.Module):
         self.y_embed = eqx.nn.Linear(
             3 * patch * 3, hidden_dim, key=next(keys), **kwargs
         )
-        self.y_mlp = FeedForward(
+        self.band_mlp = FeedForward(
             2 * n_freq, hidden_dim, hidden_dim, key=next(keys), **kwargs
         )
-        # one MLP per conditioning vector: c over (t, log10(1 - t)), the data stream's c_f over the window
+        # the conditioning scalars (t, log10(1 - t))
         self.c_mlp = FeedForward(
             2 * SINUSOID_FREQS * len(spans),
             hidden_dim,
@@ -166,189 +187,152 @@ class LisaFlow(eqx.Module):
             key=next(keys),
             **kwargs,
         )
-        self.f_mlp = FeedForward(
-            2 * n_freq, hidden_dim, hidden_dim, key=next(keys), **kwargs
-        )
 
-        # no biases inside the blocks: every parameter there but the qk gain is a matrix Muon can take
-        self.backbone = MMDiT(
-            hidden_dim,
-            num_heads,
-            num_blocks,
-            2,
-            qk_gain=True,
-            sinks=sinks > 0,
-            registers=problem.n_sources,
-            attention_dtype=attention_dtype,
-            one_way=True,
-            key=next(keys),
-            use_bias=False,
-            **kwargs,
+        # attention sinks: per-draw tokens that start from c, each with its own embedding
+        self.sink_slot = 0.02 * jr.normal(next(keys), (sinks, hidden_dim), param_dtype)
+        self.backbone = OneWayMMDiT(
+            hidden_dim, num_heads, num_blocks, key=next(keys), **kwargs
         )
         self.x_modulation = Modulation(hidden_dim, key=next(keys), **kwargs)
-        # the mean and log std of z1 per coordinate
-        self.x_unembed = FeedForward(
-            hidden_dim, hidden_dim, 2 * COORDS, key=next(keys), **kwargs
+        # the mean of the target per coordinate, zero at init
+        x_unembed = FeedForward(
+            hidden_dim, hidden_dim, COORDS, key=next(keys), **kwargs
+        )
+        self.x_unembed = eqx.tree_at(
+            lambda head: (head.linear2.weight, head.linear2.bias),
+            x_unembed,
+            replace_fn=jnp.zeros_like,
         )
         # the frame's (delta_mu, delta_s) per slot: no bias, so the zero-init modulation starts it at the prior
         self.frame_slot = 0.02 * jr.normal(
             next(keys), (problem.n_sources, hidden_dim), param_dtype
         )
         self.frame_modulation = Modulation(hidden_dim, key=next(keys), **kwargs)
-        self.frame_unembed = eqx.nn.Linear(
+        frame_unembed = eqx.nn.Linear(
             hidden_dim, 2 * COORDS, use_bias=False, key=next(keys), **kwargs
         )
-
-        # the opt-in sinks draw from their own key, past split(key, 12)'s, so the modules above stay as they were
-        # attention sinks: per-draw tokens that start from c, each with its own embedding
-        self.s_slot = (
-            0.02 * jr.normal(jr.fold_in(key, 12), (sinks, hidden_dim), param_dtype)
-            if sinks
-            else None
+        # an output layer's init std falls as 1 / width, not 1 / sqrt(width) (muP)
+        self.frame_unembed = eqx.tree_at(
+            lambda linear: linear.weight,
+            frame_unembed,
+            replace_fn=lambda w: w * math.sqrt(BASE_WIDTH / hidden_dim),
         )
 
-    def frequency_features(self, freq: Float[Array, "..."]) -> Float[Array, "... P"]:
-        """cos and sin of a frequency in Hz over freq_periods, turned in the input's precision, then cast."""
-        turns = jnp.mod(freq[..., None] / jnp.asarray(self.freq_periods), 1.0)
-        turns = turns.astype(jnp.float32)
-        return jnp.concat(
-            [jnp.cos(2 * jnp.pi * turns), jnp.sin(2 * jnp.pi * turns)], axis=-1
-        )
-
-    def window(
-        self, f: Float[Array, ""]
-    ) -> tuple[Float[Array, ""], Float[Array, ""], Float[Array, ""]]:
-        """The window's first bin, and f0's lowest and highest bin from there."""
-        start = (
-            jnp.round((f * self.t_obs - self.window_bins / 2) / WINDOW_STRIDE)
-            * WINDOW_STRIDE
-        )
-        low = jnp.maximum(self.guard, self.f0_range[0] * self.t_obs - start)
-        high = jnp.minimum(
-            self.window_bins - self.guard, self.f0_range[1] * self.t_obs - start
-        )
-        return start, low, high
+    def embed_band(self, band: Float[Array, "... 2"]) -> Float[Array, "... D"]:
+        """The embedding of a band's lowest and highest frequency in Hz, a data token's or the window's."""
+        features = sinusoids(band, self.freq_periods)
+        return self.band_mlp(rearrange(features, "... e p -> ... (e p)"))
 
     def source_bins(
-        self, x_f: Float[Array, "..."], f: Float[Array, ""]
+        self, problem: LisaGB, x_f: Float[Array, "..."], f: Float[Array, ""]
     ) -> Float[Array, "..."]:
         """The bin of f0, from the window start, for the flow coordinate x_f (log f0 mapped onto [-1, 1])."""
-        start, low, high = self.window(f)
+        start, (low, high) = window_start(problem, f), problem.f0_bins
         # f0 = c exp(x_f h): c the geometric centre, h half the log span; c - start cancels start exactly
         half_log_span = 0.5 * jnp.log1p((high - low) / (start + low))
         centre = jnp.sqrt((start + low) * (start + high))
         centre_offset = (start * (low + high) + low * high) / (centre + start)
         return centre_offset + centre * jnp.expm1(x_f * half_log_span)
 
-    def condition(self, f: Float[Array, ""]) -> Float[Array, " D"]:
-        """c_f: the window's f0 range, its lowest and highest frequency in Hz."""
-        start, low, high = self.window(f)
-        edges = jnp.stack([start + low, start + high]) / self.t_obs
-        return self.f_mlp(rearrange(self.frequency_features(edges), "e p -> (e p)"))
-
-    def rope_angles(self, freq: Float[Array, "N"]) -> Float[Array, "N P"]:
-        """RoPE angles of frequencies in Hz, from 0 Hz: turned in the input's precision (float64), then cast."""
-        turns = jnp.mod(freq[:, None] / jnp.asarray(self.rope_periods), 1.0)
-        return 2 * jnp.pi * turns.astype(jnp.float32)
-
-    def cast_backbone(self) -> MMDiT:
-        """The backbone in the compute dtype; the stored params keep param_dtype."""
-        params, static = eqx.partition(self.backbone, eqx.is_inexact_array)
+    def cast(self, module: eqx.Module) -> eqx.Module:
+        """A module in the compute dtype; the stored params keep param_dtype."""
+        params, static = eqx.partition(module, eqx.is_inexact_array)
         return eqx.combine(jax.tree.map(lambda p: p.astype(self.dtype), params), static)
 
-    def encode(
-        self, y: Float[Array, "F 6"], f: Float[Array, ""]
-    ) -> tuple[Float[Array, "S 16"], Cache]:
-        """The frame's (delta_mu, delta_s) per slot, and every block's data and register keys and values.
-
-        A function of (y, f) alone, so one per observation.
-        """
+    def embed_data(
+        self, problem: LisaGB, y: Float[Array, "F 6"], f: Float[Array, ""]
+    ) -> tuple[Float[Array, "N D"], Float[Array, "N P"]]:
+        """The data tokens and their RoPE angles."""
         assert (
             y.shape[-1] == STFT_GROUP
         ), f"expected {STFT_GROUP} data channels, got {y.shape[-1]}"
-        f32 = jnp.float32
-        c_f = self.condition(f)
-        tokens_y = jax.vmap(self.y_embed)(stft_tokens(y.astype(f32), self.patch))
+        y = y.astype(jnp.float32)
+        tokens_y = project(self.y_embed, stft_tokens(y, self.patch))
 
         # each data token's lowest and highest frequency in Hz for its embedding, their mean for RoPE
-        start, _, _ = self.window(f)
-        lowest = self.patch * jnp.arange(tokens_y.shape[0], dtype=f32)
+        start = window_start(problem, f)
+        lowest = self.patch * jnp.arange(tokens_y.shape[0], dtype=jnp.float64)
         band = (
             jnp.stack([start + lowest, start + lowest + self.patch - 1], -1)
-            / self.t_obs
+            / problem.t_obs
         )
-        features = self.frequency_features(band)
-        tokens_y = tokens_y + jax.vmap(self.y_mlp)(
-            rearrange(features, "n e p -> n (e p)")
-        )
-        angles = self.rope_angles(band.mean(-1))
+        return tokens_y + self.embed_band(band), phases(band.mean(-1), self.rope_periods)
 
-        frames = c_f + self.frame_slot
-        cache, frames = self.cast_backbone().encode(
-            tokens_y.astype(self.dtype),
-            c_f.astype(self.dtype),
-            (jnp.cos(angles), jnp.sin(angles)),
-            frames.astype(self.dtype),
-        )
-        h, gate = self.frame_modulation(frames.astype(f32), c_f)
-        return jax.vmap(self.frame_unembed)(h * gate), cache
-
-    def __call__(
+    def embed_sources(
         self,
-        z: Float[Array, "S X"],
+        problem: LisaGB,
+        xt: Float[Array, "S X"],
         t: Float[Array, ""],
-        frame: tuple[Float[Array, "S X"], Float[Array, "S X"]],
         f: Float[Array, ""],
-        cache: Cache,
-    ) -> Float[Array, "S O"]:
-        """The mean m and log std s of z1 per coordinate, z in the frame (mu, log std) the flow does not train."""
-        f32 = jnp.float32
-        mu, log_sigma = jax.lax.stop_gradient(frame)
-        x = mu + jnp.exp(log_sigma) * z
+    ) -> tuple[Float[Array, "S D"], Float[Array, " D"], Float[Array, "S P"]]:
+        """The source tokens, the embedding of t and the tokens' RoPE angles."""
+        # x1's mean given xt under a standard normal prior: 0 at t = 0, xt at t = 1
+        x = t * xt / (jnp.square(t) + jnp.square(1 - t))
         # t on its own and as log10(1 - t), resolving the last decades before the data
         late = jnp.log10(jnp.maximum(1 - t, 10.0**-TIME_DECADES))
         scalars = jnp.stack([t, late + TIME_DECADES])
-        turns_c = jnp.mod(scalars[:, None] / jnp.asarray(self.c_periods), 1.0).astype(
-            f32
-        )
-        c = self.c_mlp(
-            rearrange(
-                jnp.concat(
-                    [jnp.cos(2 * jnp.pi * turns_c), jnp.sin(2 * jnp.pi * turns_c)],
-                    axis=-1,
-                ),
-                "s k -> (s k)",
-            )
-        ) + self.condition(f)
+        c = self.c_mlp(rearrange(sinusoids(scalars, self.c_periods), "s k -> (s k)"))
 
-        # each helicity amplitude's higher harmonics at its radius beside the coordinates, so they vanish with it
-        # (hypot and arctan2 have no gradient at z = 0: fine while nothing differentiates the flow in x)
-        radius = jnp.stack(
-            [jnp.hypot(x[:, b.start], x[:, b.start + 1]) for b in HELICITY], -1
-        )
-        phi = jnp.stack(
-            [jnp.arctan2(x[:, b.start + 1], x[:, b.start]) for b in HELICITY], -1
-        )
-        k_phi = phi[:, :, None] * jnp.arange(2, HARMONICS + 1)
-        flat = lambda a: rearrange(radius[:, :, None] * a, "s c k -> s (c k)")
-        features = jnp.concat(
-            [z, x, flat(jnp.cos(k_phi)), flat(jnp.sin(k_phi)), mu, log_sigma], axis=-1
-        )
-        tokens_x = jax.vmap(self.x_embed)(features.astype(f32))
+        # each helicity amplitude z = |z| e^{i phi} with its harmonics |z| e^{i k phi} beside it, which vanish with it
+        # (no gradient at z = 0: fine while nothing differentiates the flow in x)
+        first = HELICITY[0].start
+        z = x[:, first::2] + 1j * x[:, first + 1 :: 2]
+        k_phi = jnp.angle(z)[..., None] * jnp.arange(2, HARMONICS + 1)
+        harmonics = rearrange(jnp.abs(z)[..., None] * jnp.exp(1j * k_phi), "s c k -> s (c k)")
+        features = jnp.concat([xt, x, harmonics.real, harmonics.imag], axis=-1)
+        tokens_x = project(self.x_embed, features.astype(jnp.float32))
 
         # f0 in Hz, before any cast, for its embedding and RoPE
-        start, _, _ = self.window(f)
-        f0 = (start + self.source_bins(x[:, 0], f)) / self.t_obs
-        tokens_x = tokens_x + jax.vmap(self.f0_mlp)(self.frequency_features(f0))
-        angles = self.rope_angles(f0)
+        f0 = (
+            window_start(problem, f) + self.source_bins(problem, x[:, 0], f)
+        ) / problem.t_obs
+        tokens_x = tokens_x + self.f0_mlp(sinusoids(f0, self.freq_periods))
+        return tokens_x, c, phases(f0, self.rope_periods)
 
-        tokens_s = None if self.s_slot is None else c + self.s_slot
-        h = self.cast_backbone().decode(
-            tokens_x.astype(self.dtype),
-            c.astype(self.dtype),
-            cache,
-            (jnp.cos(angles), jnp.sin(angles)),
-            None if tokens_s is None else tokens_s.astype(self.dtype),
-        )
-        h, _ = self.x_modulation(h.astype(f32), c)
-        return jax.vmap(self.x_unembed)(h)
+    def embed(
+        self,
+        problem: LisaGB,
+        xt: Float[Array, "S X"],
+        t: Float[Array, ""],
+        y: Float[Array, "F 6"],
+        f: Float[Array, ""],
+    ) -> tuple[Tokens, Float[Array, " D"], Float[Array, " D"], Rope, Rope]:
+        """The backbone's inputs in the compute dtype: the four streams, the data's and the sources' conditioning and RoPEs."""
+        assert (
+            problem.n_sources <= self.frame_slot.shape[0]
+        ), f"{problem.n_sources} sources, but only {self.frame_slot.shape[0]} trained slots"
+        slots = self.frame_slot[: problem.n_sources]
+        c_f = self.embed_band(jnp.stack(f0_window(problem, f)))
+        tokens_y, angles_y = self.embed_data(problem, y, f)
+        tokens_x, c_t, angles_x = self.embed_sources(problem, xt, t, f)
+        c = c_t + c_f
+
+        tokens = (tokens_y, c_f + slots, tokens_x + slots, c + self.sink_slot)
+        tokens, c_f, c = jax.tree.map(lambda a: a.astype(self.dtype), (tokens, c_f, c))
+        rope = lambda angles: (jnp.cos(angles), jnp.sin(angles))
+        return tokens, c_f, c, rope(angles_y), rope(angles_x)
+
+    def largest_activations(self, *inputs) -> Float[Array, "4"]:
+        """The largest absolute activation of the data, registers, sources and sinks over the blocks, at __call__'s inputs."""
+        _, largest = self.cast(self.backbone).run(*self.embed(*inputs))
+        return jnp.max(largest, axis=0).astype(jnp.float32)
+
+    def __call__(
+        self,
+        problem: LisaGB,
+        xt: Float[Array, "S X"],
+        t: Float[Array, ""],
+        y: Float[Array, "F 6"],
+        f: Float[Array, ""],
+    ) -> tuple[Float[Array, "S 16"], Float[Array, "S 8"]]:
+        """The frame's (delta_mu, delta_s) per slot, and the mean m of the target at xt = (1 - t) z0 + t x1.
+
+        The frame is a function of (y, f) alone: vmap over (xt, t) with out_axes (None, 0) and the data is processed once.
+        """
+        tokens, c_f, c, rope_y, rope_x = self.embed(problem, xt, t, y, f)
+        # the network computes in self.dtype up to the frame's and the target's last projections
+        frames, h = self.cast(self.backbone)(tokens, c_f, c, rope_y, rope_x)
+        frames, gate = self.cast(self.frame_modulation)(frames, c_f)
+        h, _ = self.cast(self.x_modulation)(h, c)
+        delta = project(self.frame_unembed, (frames * gate).astype(jnp.float32))
+        return delta, self.cast(self.x_unembed)(h).astype(jnp.float32)

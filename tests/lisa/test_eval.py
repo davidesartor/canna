@@ -65,9 +65,9 @@ def test_an_unconstrained_direction_is_held_at_the_prior():
 def test_chunking_the_draws_changes_nothing(small_flow):
     """sample_posterior pushes the draws through in chunks; each draw's path is its own."""
     problem, flow, z0, y, f = small_flow
-    whole = sample_posterior(problem, flow, z0, y, f, 1, chunk=len(z0))
-    chunked = sample_posterior(problem, flow, z0, y, f, 1, chunk=2)
-    # one step: the random flow amplifies the batch size's float32 summation order ~1e3 per step
+    whole = sample_posterior(problem, flow, z0, y, f, 2, chunk=len(z0))
+    chunked = sample_posterior(problem, flow, z0, y, f, 2, chunk=2)
+    # two steps: the random flow amplifies the batch size's float32 summation order ~1e3 per step
     np.testing.assert_allclose(whole, chunked, atol=1e-3)
 
 

@@ -21,9 +21,18 @@ def stacked_linear(
     return eqx.filter_vmap(make)(jr.split(key, copies))
 
 
-def apply_stacked(linear: eqx.nn.Linear, x: Float[Array, " I"]) -> Float[Array, "K O"]:
-    """Every map of a `stacked_linear` applied to the same input."""
-    return eqx.filter_vmap(lambda linear: linear(x))(linear)
+def project(linear: eqx.nn.Linear, x: Float[Array, "... I"]) -> Float[Array, "... O"]:
+    """linear on the last axis, as a row product: a vmapped linear(x) writes the features before the batch, and transposes."""
+    y = x @ linear.weight.T
+    return y if linear.bias is None else y + linear.bias
+
+
+def apply_stacked(
+    linear: eqx.nn.Linear, x: Float[Array, "... I"]
+) -> tuple[Float[Array, "... O"], ...]:
+    """Every map of a `stacked_linear` applied to the same input, one product each."""
+    maps = (jax.tree.map(lambda a: a[i], linear) for i in range(linear.weight.shape[0]))
+    return tuple(project(one, x) for one in maps)
 
 
 class FeedForward(eqx.Module):
@@ -45,9 +54,9 @@ class FeedForward(eqx.Module):
         self.linear1 = stacked_linear(2, in_dim, hidden_dim, key=key1, **kwargs)
         self.linear2 = eqx.nn.Linear(hidden_dim, out_dim, key=key2, **kwargs)
 
-    def __call__(self, x: Float[Array, " I"]) -> Float[Array, " O"]:
+    def __call__(self, x: Float[Array, "... I"]) -> Float[Array, "... O"]:
         x, gate = apply_stacked(self.linear1, x)
-        return self.linear2(x * jax.nn.silu(gate))
+        return project(self.linear2, x * jax.nn.silu(gate))
 
 
 class Modulation(eqx.Module):

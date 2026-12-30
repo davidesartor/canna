@@ -1,8 +1,6 @@
 #!/bin/bash
-# Run one post-training module of canna.lisa (scorecard, eval) on a run, on the commit it trained at.
-# Words after the run go to `python -m canna.lisa.<...>`; LISA_<FIELD>=value pairs are exported (eval fields only):
-#     sbatch $CANNA_SBATCH_GPU slurm/lisa-post.sbatch <run> scorecard
-#     sbatch $CANNA_SBATCH_GPU --time=02:00:00 slurm/lisa-post.sbatch <run> eval LISA_WEIGHTS=best
+# Evaluate a LISA run on the commit it trained at; LISA_<FIELD>=value pairs are exported (eval fields only):
+#     sbatch $CANNA_SBATCH_GPU slurm/lisa-post.sbatch <run> [LISA_WEIGHTS=best ...]
 # It reads the latest checkpoint, which a live training job can replace mid-read: if the restore fails, resubmit.
 
 #SBATCH --job-name=canna-lisa-post
@@ -18,10 +16,7 @@
 set -euo pipefail
 export LISA_RUN="$1"
 shift
-ARGS=()
-for ARG in "$@"; do
-    if [[ "$ARG" == LISA_*=* ]]; then export "$ARG"; else ARGS+=("$ARG"); fi
-done
+if (($#)); then export "$@"; fi
 source slurm/run-src.sh
 source slurm/gpu.sh
-srun uv run --extra cuda --frozen python -m "canna.lisa.${ARGS[0]}" "${ARGS[@]:1}"
+srun uv run --extra cuda --frozen python -m canna.lisa.eval

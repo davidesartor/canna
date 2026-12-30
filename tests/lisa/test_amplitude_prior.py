@@ -1,4 +1,4 @@
-"""The amplitude comes from the (f0, fdot, A) prior; the chart's amplitude unit."""
+"""The chart's amplitude unit."""
 
 from functools import partial
 
@@ -7,7 +7,6 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-from canna.lisa.physics import SOURCE_COVARIANCE, SOURCE_MEAN, SOURCE_RESIDUAL
 from canna.lisa.problem import (
     LisaGB,
     amplitude_unit,
@@ -20,19 +19,6 @@ from ._helpers import window
 jax.config.update("jax_enable_x64", True)
 
 YEAR = 31557600.0
-
-
-def test_drawn_amplitudes_follow_the_catalogue_not_the_snr():
-    # log10 A given f0 is the prior's conditional: about -22.9 +- 0.25 at 1.4 mHz, whatever the noise
-    problem = LisaGB(n_sources=1, f0_range=(1.2e-3, 1.6e-3))
-    f = window(problem)
-    draw = eqx.filter_jit(jax.vmap(partial(sample_physical, problem), in_axes=(0, None)))
-    p = draw(jr.split(jr.key(1), 2048), f)[:, 0]
-    slope = SOURCE_COVARIANCE[0, 2] / SOURCE_COVARIANCE[0, 0]
-    mean = SOURCE_MEAN[2] + slope * (jnp.log10(p[:, 0]) - SOURCE_MEAN[0])
-    residual = jnp.log10(p[:, 2]) - mean
-    assert abs(float(residual.mean())) < 0.02
-    assert jnp.allclose(residual.std(), jnp.sqrt(SOURCE_RESIDUAL[1, 1]), rtol=0.05)
 
 
 def test_amplitude_unit_tracks_the_sensitivity_across_the_band():

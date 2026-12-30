@@ -6,30 +6,36 @@ import jax.numpy as jnp
 import optax
 
 from .config import Config
-from .network import LisaFlow
+from .network import BASE_WIDTH, LisaFlow
 
 CLIP_NORM = 1.0
 # Muon's update RMS per unit lr, the AdamW-matching scale
 MUON_RMS = 0.2
-ADAM_B2 = 0.95
+MUON_MOMENTUM = 0.95
+ADAM_B1, ADAM_B2 = 0.9, 0.95
 
-# Muon takes the matrices of these fields (and the head's first layer), AdamW the rest
-MUON_FIELDS = (
-    "backbone",
-    "c_mlp",
-    "f_mlp",
-    "f0_mlp",
-    "y_mlp",
-    "x_modulation",
-    "frame_modulation",
-)
+# Muon takes the matrices of these fields, AdamW the embeddings, the conditioning MLPs and the heads
+MUON_FIELDS = ("backbone", "x_modulation", "frame_modulation")
+
+
+def leaf_names(path) -> list[str]:
+    """The field names along a parameter's path."""
+    return [k.name for k in path if isinstance(k, jax.tree_util.GetAttrKey)]
 
 
 def is_muon(path, leaf) -> bool:
-    """Whether Muon takes this parameter: a Linear weight of a MUON_FIELDS module or of the head's hidden layer."""
-    names = [k.name for k in path if isinstance(k, jax.tree_util.GetAttrKey)]
-    hidden = names[0] in MUON_FIELDS or names[:2] == ["x_unembed", "linear1"]
-    return names[-1] == "weight" and hidden
+    """Whether Muon takes this parameter: a Linear weight of a MUON_FIELDS module."""
+    names = leaf_names(path)
+    return names[-1] == "weight" and names[0] in MUON_FIELDS
+
+
+def group(path, leaf) -> str:
+    """The leaf's optimizer: muon, or adam on a weight that reads the hidden width, or adam_input on the rest."""
+    names = leaf_names(path)
+    if is_muon(path, leaf):
+        return "muon"
+    reads_width = names[0] in ("x_unembed", "frame_unembed") or names[-2:-1] == ["linear2"]
+    return "adam" if names[-1] == "weight" and reads_width else "adam_input"
 
 
 def schedule(config: Config, peak: float) -> optax.Schedule:
@@ -51,27 +57,37 @@ def schedule(config: Config, peak: float) -> optax.Schedule:
 
 
 def optimizer(config: Config) -> optax.GradientTransformation:
-    """Muon with decoupled decay on its matrices (Moonlight), AdamW without decay on the rest (F48), on clipped gradients."""
+    """Muon with decoupled decay on its matrices (Moonlight), AdamW without decay on the rest (F48), on clipped gradients.
+
+    muP: the lr of a weight that reads the hidden width falls as 1 / width, so XS's best lrs hold at every size.
+    """
+    width = config.network["hidden_dim"] / BASE_WIDTH
+    # a float32 first moment: bf16 drops a smooth gradient's small increments
+    adam = lambda peak: optax.adamw(
+        schedule(config, peak),
+        b1=ADAM_B1,
+        b2=ADAM_B2,
+        eps=1e-8,
+        weight_decay=0.0,
+        mu_dtype=jnp.float32,
+    )
     return optax.chain(
         optax.clip_by_global_norm(CLIP_NORM),
-        # Muon's gradients in its momentum dtype: with bf16, Newton-Schulz runs in bf16 as in the reference Muon
+        # Muon's gradients and momentum in bf16, so Newton-Schulz runs in it as in the reference Muon
         optax.stateless(
             lambda updates, params: jax.tree_util.tree_map_with_path(
-                lambda path, u: (
-                    u.astype(jnp.dtype(config.momentum_dtype))
-                    if is_muon(path, u)
-                    else u
-                ),
+                lambda path, u: u.astype(jnp.bfloat16) if is_muon(path, u) else u,
                 updates,
             )
         ),
         optax.partition(
             dict(
                 muon=optax.contrib.muon(
-                    schedule(config, config.learning_rate),
-                    beta=config.muon_momentum,
-                    weight_decay=config.weight_decay,
-                    mu_dtype=jnp.dtype(config.momentum_dtype),
+                    schedule(config, config.learning_rate / width),
+                    beta=MUON_MOMENTUM,
+                    # the decay per step, lr * weight_decay, is the same at every width
+                    weight_decay=config.weight_decay * width,
+                    mu_dtype=jnp.bfloat16,
                     nesterov=True,
                     consistent_rms=MUON_RMS,
                     # Muon's matrix axes, (out, in) last; leading axes are batch axes
@@ -82,19 +98,10 @@ def optimizer(config: Config) -> optax.GradientTransformation:
                         params,
                     ),
                 ),
-                # a float32 first moment whatever Muon's: bf16 drops a smooth gradient's small increments
-                adam=optax.adamw(
-                    schedule(config, config.adam_learning_rate),
-                    b1=config.adam_b1,
-                    b2=ADAM_B2,
-                    eps=1e-8,
-                    weight_decay=0.0,
-                    mu_dtype=jnp.float32,
-                ),
+                adam=adam(config.adam_learning_rate / width),
+                adam_input=adam(config.adam_learning_rate),
             ),
-            lambda params: jax.tree_util.tree_map_with_path(
-                lambda path, leaf: "muon" if is_muon(path, leaf) else "adam", params
-            ),
+            lambda params: jax.tree_util.tree_map_with_path(group, params),
         ),
     )
 

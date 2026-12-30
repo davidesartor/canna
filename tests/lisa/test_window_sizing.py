@@ -4,21 +4,19 @@ of six channels per rfft bin."""
 import jax.random as jr
 import pytest
 
-from canna.lisa import config
-from canna.lisa.problem import WINDOW_RESPONSES, LisaGB, window_freqs
+from canna.lisa.problem import (
+    SUBBANDS,
+    WINDOW_RESPONSES,
+    LisaGB,
+    subband_problems,
+    window_freqs,
+)
 from canna.lisa.simulator import clean_signal, preprocess, sample_physical
 from ._helpers import window
 
 # the bottom of the f0 prior is what limits how short a baseline can be: the response
 # has to fit above DC (kmin >= 0), which a 1e-4 Hz source cannot do over a day
 BAND = (3.0e-3, 12.0e-3)
-
-# LisaGB-MMDiT-B.yaml's problem block, minus n_sources
-SHIPPED = dict(
-    n_sources=1,
-    t_obs=63115200.0,
-    f0_range=(1.0e-4, 12.0e-3),
-)
 
 
 def test_clean_signal_f_axis_is_the_window_width():
@@ -56,21 +54,12 @@ def test_stream_shape_invariants_hold_across_a_range_of_observation_baselines():
         assert stream.shape == (problem.window_bins, 6)
 
 
-def test_conditioning_shape_at_the_shipped_two_year_config():
-    # regression pin for B.yaml: t_obs=2yr, response_points 128, so the window is 512
-    # bins, and LisaFlow's 16-bin tokens make 32 of them
-    problem = LisaGB(**SHIPPED)
+@pytest.mark.parametrize("band", SUBBANDS)
+def test_each_subband_window_is_two_responses_of_a_source(band):
+    f0_range, response_points = SUBBANDS[band]
+    problem = subband_problems(dict.fromkeys(SUBBANDS, 1))[band]
     p = sample_physical(problem, jr.key(60), window(problem))
     o = clean_signal(problem, p, window(problem))
-    stream = preprocess(problem, o, window(problem))
-    assert problem.response_points == 128
-    assert o.shape == (512, 3)
-    assert stream.shape == (512, 6)
-
-
-@pytest.mark.parametrize("band, response_points", [("narrow", 64), ("full", 128)])
-def test_each_band_sets_its_response_points_and_keeps_f0(band, response_points):
-    problem_config = config.load(f"{band}-B").problem
-    problem = LisaGB(**problem_config)
-    assert problem.response_points == response_points
-    assert problem.f0_range == tuple(problem_config["f0_range"])
+    assert problem.f0_range == f0_range
+    assert o.shape == (2 * response_points, 3)
+    assert preprocess(problem, o, window(problem)).shape == (2 * response_points, 6)

@@ -1,9 +1,6 @@
 """Whitening round trip and the flat per-source chart: the sky as galactic (l, b) whitened by the prior, its moments."""
 
-from functools import partial
-
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import jax.random as jr
 
@@ -14,8 +11,9 @@ from canna.lisa.chart import (
     prior_moments,
     sample_flow,
 )
-from canna.lisa.problem import LisaGB
-from canna.lisa.simulator import sample_physical
+from canna.lisa.physics import sample_catalogue
+from canna.lisa.problem import LisaGB, f0_window
+from canna.lisa.simulator import loud_share, sample_physical
 from canna.lisa.train import train_sample
 from ._helpers import window
 
@@ -51,34 +49,29 @@ def test_physical_to_flow_equivariant_to_source_permutation():
 
 
 def test_flow_draws_whiten_the_sky():
-    # the sky is drawn and whitened independently of the band, so a narrow one will do
-    problem = LisaGB(n_sources=2, t_obs=1.0e6, f0_range=(3.0e-3, 3.2e-3))
+    # the whole catalogue: keeping a window's loudest sources favours the sky the antenna sees best
+    problem = LisaGB()
     f = window(problem)
-    x = jax.lax.map(
-        lambda key: sample_flow(problem, key, f),
-        jr.split(jr.key(0), 8192),
-        batch_size=512,
-    )[..., SKY].reshape(-1, 2)
+    p = sample_catalogue(jr.key(0), jnp.full(16384, f), jnp.ones(16384), loud=True)
+    x = physical_to_flow(problem, p, f)[:, SKY]
     assert jnp.allclose(jnp.mean(x, axis=0), 0.0, atol=0.1)
     assert jnp.allclose(jnp.std(x, axis=0), 1.0, atol=0.1)
 
 
 def test_train_sample_is_finite():
     problem = LisaGB(n_sources=2)
-    sample = eqx.filter_jit(partial(train_sample, problem))(jr.key(0))
+    sample = eqx.filter_jit(train_sample)(problem, jr.key(0), jnp.array([0.5]))
     assert all(bool(jnp.all(jnp.isfinite(a))) for a in sample)
 
 
-def test_prior_moments_match_f0_sorted_prior_draws():
-    """The frame starts at these: each f0-ordered slot's mean and std, against 8192 draws."""
-    problem = LisaGB(n_sources=3)
+def test_prior_moments_match_the_loud_sources():
+    """The frame starts at these: the mean and std of a source above the window's cut, against 8192 draws."""
+    problem = LisaGB()
     f = window(problem)
-    x = jax.lax.map(
-        lambda key: sample_flow(problem, key, f),
-        jr.split(jr.key(1), 8192),
-        batch_size=512,
-    )
-    x = jnp.take_along_axis(x, jnp.argsort(x[..., :1], axis=1), axis=1)
+    lo, hi = f0_window(problem, f)
+    f0 = jr.uniform(jr.key(1), (8192,), minval=lo, maxval=hi)
+    p = sample_catalogue(jr.key(2), f0, loud_share(problem, f0), loud=True)
+    x = physical_to_flow(problem, p, f)
     mean, std = prior_moments(problem, f)
     # within 0.1 std and 10%: f0 is only near flat in x_f, z± from quadrature at the window centre
     assert jnp.allclose(jnp.mean(x, axis=0), mean, atol=0.1 * std)

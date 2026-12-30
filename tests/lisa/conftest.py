@@ -1,14 +1,11 @@
 """Fixtures shared by the lisa tests."""
 
-from functools import partial
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import pytest
 
-from canna.lisa import config
 from canna.lisa.network import LisaFlow
 from canna.lisa.problem import LisaGB
 from canna.lisa.train import train_sample
@@ -16,9 +13,9 @@ from canna.lisa.train import train_sample
 
 @pytest.fixture(scope="session")
 def small_flow():
-    """The narrow-band problem with a deliberately tiny network: the sampler is under test."""
-    problem = LisaGB(**config.load("narrow-B").problem)
-    sample = eqx.filter_jit(partial(train_sample, problem))(jr.key(0))
+    """A subband problem with a deliberately tiny network: the sampler is under test."""
+    problem = LisaGB(n_sources=5)
+    sample = eqx.filter_jit(train_sample)(problem, jr.key(0), jnp.array([0.5]))
     flow = LisaFlow(
         problem,
         hidden_dim=32,

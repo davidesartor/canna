@@ -123,7 +123,7 @@ def test_preprocess_preserves_leading_batch_axis():
 def test_train_sample_shapes_line_up():
     problem = LisaGB(n_sources=3)
     width = 8
-    sample = train_sample(problem, jr.key(50))
+    sample = train_sample(problem, jr.key(50), jnp.array([0.5]))
     assert sample.z0.shape == (1, 3, width)
     assert sample.t.shape == (1,)
     assert sample.y.shape == (problem.window_bins, 6)
@@ -143,14 +143,14 @@ def test_train_sample_draws_k_points_for_one_observation():
 
 def test_train_sample_is_finite():
     problem = LisaGB(n_sources=2)
-    sample = eqx.filter_jit(partial(train_sample, problem))(jr.key(51))
+    sample = eqx.filter_jit(train_sample)(problem, jr.key(51), jnp.array([0.5]))
     assert all(bool(jnp.all(jnp.isfinite(a))) for a in sample)
 
 
 def test_train_sample_same_key_gives_same_sample():
     problem = LisaGB(n_sources=2)
-    a = train_sample(problem, jr.key(52))
-    b = train_sample(problem, jr.key(52))
+    a = train_sample(problem, jr.key(52), jnp.array([0.5]))
+    b = train_sample(problem, jr.key(52), jnp.array([0.5]))
     assert all(jnp.array_equal(u, v) for u, v in zip(a, b))
 
 

@@ -6,10 +6,15 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 import pytest
+import yaml
 
-from canna.lisa import config
-from canna.lisa.problem import LisaGB, sample_f
-from canna.lisa.simulator import clean_signal, sample_observation, sample_physical
+from canna.lisa.problem import LisaGB
+from canna.lisa.simulator import (
+    clean_signal,
+    sample_observation,
+    sample_physical,
+    sample_window,
+)
 from canna.lisa.validate import (
     analyse,
     binomial_cdf,
@@ -120,19 +125,20 @@ def test_the_report_prints_every_stratum(capsys):
 
 @pytest.fixture(scope="module")
 def narrow():
-    problem = LisaGB(**config.load("narrow-B").problem)
-    f = sample_f(problem, jr.key(0))
+    problem = LisaGB(n_sources=4)
+    f = sample_window(problem, jr.key(0))
     truth = sample_physical(problem, jr.key(1), f)
     return problem, f, truth, sample_observation(problem, jr.key(2), truth, f)
 
 
-def test_quantities_do_not_depend_on_the_input_source_order(narrow):
+def test_quantities_follow_the_slots_they_are_given(narrow):
     problem, f, truth, o = narrow
-    theta = jnp.stack([truth, truth[::-1], truth[jnp.array([2, 0, 3, 1])]])
-    q = quantities(problem, theta, o, f)
-    for v in q.values():
-        assert np.allclose(v[0], v[1:], rtol=1e-10, atol=1e-10)
-    assert np.all(np.diff(np.asarray(q["source_snr"]), axis=-1) <= 0)
+    order = np.array([2, 0, 3, 1])
+    q = quantities(problem, jnp.stack([truth, truth[order]]), o, f)
+    for name, (straight, permuted) in q.items():
+        # the whole window's quantities have no slots
+        expected = straight if name in ("log_likelihood", "snr") else straight[order]
+        assert np.allclose(permuted, expected, rtol=1e-10, atol=1e-10)
 
 
 def test_the_overlaps_add_up_to_the_snr_on_noiseless_data(narrow):
@@ -151,7 +157,7 @@ def test_a_whole_validation_runs_end_to_end(small_flow, tmp_path, capsys):
 
     problem, flow, _, _, _ = small_flow
     rows = [
-        validate_injection(problem, flow, jr.key(i), n_draws=8, ode_steps=2)
+        validate_injection(problem, flow, None, jr.key(i), n_draws=8, ode_steps=2)
         for i in range(12)
     ]
     samples = {k: np.stack([np.asarray(r[k]) for r in rows]) for k in rows[0]}
@@ -164,8 +170,13 @@ def test_a_whole_validation_runs_end_to_end(small_flow, tmp_path, capsys):
         "joint_rank_log_likelihood",
         "joint_rank_tarp",
     } <= set(scores)
-    np.savez(tmp_path / "scorecard.npz", epoch=1, ode_steps=2, **pack_validation(samples), **scores)
-    assert eval_pages(tmp_path) == [tmp_path / "validation.html"]
+    band_dir = tmp_path / "eval" / "1-last-2" / "band3"
+    band_dir.mkdir(parents=True)
+    run_config = dict(n_sources=dict.fromkeys(range(1, 6), problem.n_sources), problem={}, seed=0)
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(run_config))
+    (band_dir.parent / "eval.yaml").write_text(yaml.safe_dump(dict(ode_steps=2)))
+    np.savez(band_dir / "scorecard.npz", epoch=1, ode_steps=2, **pack_validation(samples), **scores)
+    assert eval_pages(band_dir) == [band_dir / "validation.html"]
     assert (
-        "slot 0" in capsys.readouterr().out and (tmp_path / "validation.html").exists()
+        "slot 0" in capsys.readouterr().out and (band_dir / "validation.html").exists()
     )

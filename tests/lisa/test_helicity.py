@@ -9,14 +9,10 @@ import jax.random as jr
 import numpy as np
 
 from canna.lisa.chart import flow_to_physical, physical_to_flow, sample_flow
-from canna.lisa.problem import LisaGB, sample_f
-from canna.lisa.simulator import clean_signal, sample_physical
+from canna.lisa.physics import sample_catalogue
+from canna.lisa.problem import LisaGB
+from canna.lisa.simulator import clean_signal, sample_physical, sample_window
 from canna.lisa.train import train_sample
-
-NARROW = dict(
-    n_sources=4, t_obs=63115200.0, response_points=64, f0_range=(1.0e-4, 3.0e-3)
-)
-
 
 def mismatch(a, b):
     return float(jnp.linalg.norm(a - b) / jnp.linalg.norm(a))
@@ -29,8 +25,8 @@ def rescaled_helicity(x, scale):
 
 
 def test_round_trip_keeps_the_signal():
-    problem = LisaGB(**NARROW)
-    f = sample_f(problem, jr.key(0))
+    problem = LisaGB(n_sources=4)
+    f = sample_window(problem, jr.key(0))
     p = sample_physical(problem, jr.key(1), f)
     x = physical_to_flow(problem, p, f)
     assert x.shape == (4, 8)
@@ -43,8 +39,8 @@ def test_round_trip_keeps_the_signal():
 
 
 def test_the_symmetric_images_are_one_flow_point():
-    problem = LisaGB(**NARROW)
-    f = sample_f(problem, jr.key(2))
+    problem = LisaGB(n_sources=4)
+    f = sample_window(problem, jr.key(2))
     p = sample_physical(problem, jr.key(3), f)
     x = physical_to_flow(problem, p, f)
     for dpsi, dphi in [(np.pi, 0.0), (np.pi / 2, np.pi), (3 * np.pi / 2, np.pi)]:
@@ -53,8 +49,8 @@ def test_the_symmetric_images_are_one_flow_point():
 
 
 def test_the_signal_is_linear_in_the_unwarped_helicity_amplitudes():
-    problem = LisaGB(**NARROW)
-    f = sample_f(problem, jr.key(4))
+    problem = LisaGB(n_sources=4)
+    f = sample_window(problem, jr.key(4))
     a = sample_flow(problem, jr.key(5), f)
     b = sample_flow(problem, jr.key(6), f).at[:, :4].set(a[:, :4])
     za, zb = rescaled_helicity(a, jnp.sinh), rescaled_helicity(b, jnp.sinh)
@@ -65,8 +61,8 @@ def test_the_signal_is_linear_in_the_unwarped_helicity_amplitudes():
 
 def test_face_on_is_one_helicity_alone():
     """z+ = 0 is sin iota = +1, where the data see phi0 - 2 psi alone; z- = 0 is sin iota = -1."""
-    problem = LisaGB(**NARROW)
-    f = sample_f(problem, jr.key(7))
+    problem = LisaGB(n_sources=4)
+    f = sample_window(problem, jr.key(7))
     x = sample_flow(problem, jr.key(8), f)
     for sign, off in [(1.0, slice(4, 6)), (-1.0, slice(6, 8))]:
         p = flow_to_physical(problem, x.at[:, off].set(0.0), f)
@@ -76,8 +72,8 @@ def test_face_on_is_one_helicity_alone():
 
 def test_face_on_signal_sees_one_phase_combination():
     """At sin iota = +1 the data see phi0 - 2 psi alone, at -1 phi0 + 2 psi alone."""
-    problem = LisaGB(**NARROW)
-    f = sample_f(problem, jr.key(12))
+    problem = LisaGB(n_sources=4)
+    f = sample_window(problem, jr.key(12))
     p = sample_physical(problem, jr.key(13), f)
     signal = lambda q: clean_signal(problem, q, f)
     turn = np.pi / 2
@@ -91,10 +87,8 @@ def test_face_on_signal_sees_one_phase_combination():
 
 
 def test_prior_sin_iota_is_uniform():
-    problem = LisaGB(**NARROW)
-    f = sample_f(problem, jr.key(14))
-    draw = eqx.filter_jit(jax.vmap(partial(sample_physical, problem), in_axes=(0, None)))
-    p = draw(jr.split(jr.key(15), 1000), f)
+    # the whole catalogue: a window's loudest sources lean face-on
+    p = sample_catalogue(jr.key(15), jnp.full(4000, 3e-3), jnp.ones(4000), loud=True)
     sin_iota = jnp.sin(p[..., 6]).ravel()
     n = sin_iota.size
     # four standard errors of U[-1, 1]'s sample mean (Var x = 1/3) and variance (Var x² = 4/45)
@@ -103,8 +97,8 @@ def test_prior_sin_iota_is_uniform():
 
 
 def test_prior_helicity_is_phase_uniform():
-    problem = LisaGB(**NARROW)
-    f = sample_f(problem, jr.key(9))
+    problem = LisaGB(n_sources=4)
+    f = sample_window(problem, jr.key(9))
     draw = eqx.filter_jit(jax.vmap(partial(sample_flow, problem), in_axes=(0, None)))
     x = draw(jr.split(jr.key(10), 2000), f).reshape(-1, 8)
     z = x[:, 4::2] + 1j * x[:, 5::2]
@@ -115,8 +109,8 @@ def test_prior_helicity_is_phase_uniform():
 
 
 def test_training_sample_is_finite():
-    problem = LisaGB(**NARROW)
-    sample = eqx.filter_jit(partial(train_sample, problem))(jr.key(11))
+    problem = LisaGB(n_sources=4)
+    sample = eqx.filter_jit(train_sample)(problem, jr.key(11), jnp.array([0.5]))
     assert sample.x1.shape == (4, 8) and all(
         bool(jnp.all(jnp.isfinite(a))) for a in sample
     )

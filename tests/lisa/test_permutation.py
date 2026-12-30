@@ -1,16 +1,18 @@
-"""Reordering sources must not change the physics; training puts the sources in f0 order."""
+"""Reordering sources must not change the physics; training puts the sources in snr order."""
 
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-from canna.lisa.injections import sort_by_f0
+from canna.lisa.chart import physical_to_flow
+from canna.lisa.injections import sort_by_snr
 from canna.lisa.problem import LisaGB, window_start
 from canna.lisa.simulator import (
     clean_signal,
     preprocess,
     sample_observation,
     sample_physical,
+    sample_scene,
     snr,
 )
 from canna.lisa.train import train_sample
@@ -61,37 +63,40 @@ def test_preprocess_invariant_to_source_permutation():
 
 def test_iota_change_on_one_source_leaves_a_siblings_band_untouched():
     # the p[...,6] iota colatitude flip must not leak across summed per-source segments.
-    # the short baseline is what lets one window hold two sources a decade apart in f0
+    # the two sources sit one response apart, at the two ends of the window's f0 range
     problem = LisaGB(n_sources=2, t_obs=5.0e5, f0_range=(1.0e-3, 6.0e-3))
+    f = jnp.asarray(1.0e-3)
     p = jnp.array(
         [
-            [1e-3, 1e-18, 4e-23, 0.3, 0.2, 0.7, 0.2, 1.1],
-            [6e-3, 1e-16, 6e-23, 0.3, 0.2, 0.7, 0.2, 1.1],
+            [0.936e-3, 1e-18, 4e-23, 0.3, 0.2, 0.7, 0.2, 1.1],
+            [1.066e-3, 1e-18, 6e-23, 0.3, 0.2, 0.7, 0.2, 1.1],
         ]
     )
     p_pert = p.at[1, 6].set(-0.4)
-    o = clean_signal(problem, p, window(problem))
-    o_pert = clean_signal(problem, p_pert, window(problem))
-    kmin0 = int(
-        problem.response.get_kmin(p[:1, 0])[0] - window_start(problem, window(problem))
-    )
+    o = clean_signal(problem, p, f)
+    o_pert = clean_signal(problem, p_pert, f)
+    kmin0 = int(problem.response.get_kmin(p[:1, 0])[0] - window_start(problem, f))
+    assert float(jnp.abs(o - o_pert).max()) > 0.0
     band0 = slice(kmin0, kmin0 + problem.response_points)
     assert float(jnp.abs(o[band0]).max()) > 0.0
     assert jnp.allclose(o[band0], o_pert[band0], atol=1e-30)
 
 
-def test_sort_by_f0_reorders_whole_rows_lowest_f0_first():
+def test_sort_by_snr_reorders_whole_rows_whatever_their_input_order():
     problem = LisaGB(n_sources=4)
-    p = jax.vmap(sample_physical, in_axes=(None, 0, None))(problem, jr.split(jr.key(31), 3), window(problem))
-    shown = sort_by_f0(p)
-    for a, b in zip(shown, p):
-        assert sorted(map(tuple, a.tolist())) == sorted(map(tuple, b.tolist()))
-    assert jnp.all(jnp.diff(shown[..., 0], axis=-1) >= 0)
+    f = window(problem)
+    p = jax.vmap(sample_physical, in_axes=(None, 0, None))(problem, jr.split(jr.key(31), 3), f)
+    shown = sort_by_snr(problem, p[:, ::-1], f)
+    assert jnp.array_equal(shown, sort_by_snr(problem, p, f))
+    assert jnp.array_equal(jnp.sort(shown[..., 0]), jnp.sort(p[..., 0]))
 
 
-def test_train_sample_puts_the_sources_in_f0_order():
-    """The frame's slots are f0-ordered, so x1's rows must be too."""
+def test_train_sample_puts_the_sources_in_snr_order():
+    """The frame's slots are ordered by falling snr, so x1's rows must be the scene's."""
     problem = LisaGB(n_sources=4)
     for seed in range(4):
-        batch = train_sample(problem, jr.key(42 + seed))
-        assert jnp.all(jnp.diff(batch.x1[:, 0]) >= 0)
+        key = jr.key(42 + seed)
+        batch = train_sample(problem, key, jnp.array([0.5]))
+        scene = sample_scene(problem, jr.split(key, 4)[1], batch.f)
+        assert jnp.all(jnp.diff(scene.snr) <= 0)
+        assert jnp.allclose(batch.x1, physical_to_flow(problem, scene.p, batch.f))
