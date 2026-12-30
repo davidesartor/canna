@@ -1,5 +1,7 @@
 # Robustness: how does the flow behave on windows it was not trained on? (2026-11-02)
 
+**2026-12-27:** Numbers from `261101-royal-ferret-narrow-B`, trained on the old narrow band with exactly 4 sources a window; they have to be redone on a trained five-subband run, and the probe does not run on today's src until its cases are redefined for windows that also hold unresolved sources.
+
 Run: `261101-royal-ferret-narrow-B` (epoch 1250, bf16 backbone, 128 draws, 32 ODE steps), 32 injections
 per case (128 sources each; the page's windows tile reads the same). `dusty-island-full-B` was not probed.
 

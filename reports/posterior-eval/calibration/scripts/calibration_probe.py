@@ -3,7 +3,7 @@
 Reads each dir's scorecard.npz (validate.summarise's scores beside the samples) and scores it with validate's own γ test and strata.
 Run from the repo root, as calibration.sbatch does (no arguments: every mock; a run's eval dirs by argument):
     uv run --frozen python reports/posterior-eval/calibration/scripts/calibration_probe.py [<eval dir> ...]
-Each record goes to data/<setting>.json: <run>-<ode_steps> for a run, <band>-<mock> for a mock flow.
+Each record goes to data/<setting>.json: <run>-<ode_steps>-band<b> for a run's outputs/runs/<run>/eval/<tag>/band<b>, <band>-<mock> for a mock flow.
 """
 
 import json
@@ -44,8 +44,9 @@ def cell(ranks: np.ndarray, k: int, bands: dict) -> dict | None:
 
 
 def read_meta(eval_dir: Path) -> dict:
-    """eval.yaml's flat key: value lines."""
-    pairs = (line.split(":", 1) for line in (eval_dir / "eval.yaml").read_text().splitlines() if ":" in line)
+    """eval.yaml's flat key: value lines (a run's sits above its band<b> dirs)."""
+    yaml_dir = eval_dir.parent if eval_dir.name.startswith("band") else eval_dir
+    pairs = (line.split(":", 1) for line in (yaml_dir / "eval.yaml").read_text().splitlines() if ":" in line)
     return {key.strip(): value.strip() for key, value in pairs}
 
 
@@ -55,9 +56,8 @@ def setting_of(eval_dir: Path) -> dict:
     if "mock-flows" in eval_dir.resolve().parts:
         band, mock = eval_dir.parent.name, eval_dir.name
         return dict(setting=f"{band}-{mock}", kind="mock", band=band, mock=mock)
-    run = eval_dir.parents[1].name
-    band = next((b for b in ("narrow", "full") if f"-{b}-" in run), "unknown")
-    return dict(setting=f"{run}-{meta['ode_steps']}", kind="run", band=band, run=run, size=run.rsplit("-", 1)[-1])
+    run, band = eval_dir.parents[2].name, eval_dir.name
+    return dict(setting=f"{run}-{meta['ode_steps']}-{band}", kind="run", band=band, run=run, size=run.rsplit("-", 1)[-1])
 
 
 def analyse(eval_dir: Path) -> dict:

@@ -1,5 +1,7 @@
 # Mock flows: stand-in posteriors with known defects (2026-11-02)
 
+**2026-12-27:** Mocks of the old narrow and full bands, 4 sources sorted by f0; they have to be rebuilt per subband, and `mock_eval.py` does not run on today's src until it is ported.
+
 ## Takeaways
 
 - Seven mock posteriors run through the repo's own eval pipeline (working-tree src, narrow-B config: 1-3 mHz, 4 sources, seed 0), in the exact format of a real run's `eval/<tag>/`, so any eval page can be tested against a known answer. Sources are f0-sorted in draws and truth, as the flow emits them. Narrow band only; no full-band mocks were rebuilt.

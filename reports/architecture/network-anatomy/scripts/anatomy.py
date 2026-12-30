@@ -1,7 +1,7 @@
-"""LisaFlow's anatomy per band x size: stage shapes, parameter leaves and FLOPs per part, all abstract.
+"""LisaFlow's anatomy per subband x size: stage shapes, parameter leaves and FLOPs per part, all abstract.
 
 XLA's cost analysis of each part lowered alone gives the per-block split; a jaxpr walk that multiplies
-scans by their length gives the matmul FLOPs of the whole encode, decode, sampler and training step.
+scans by their length gives the matmul FLOPs of the whole forward, sampler and training step.
 A CPU job (anatomy.sbatch beside this file); from the repo root:
     JAX_PLATFORMS=cpu uv run --frozen python reports/architecture/network-anatomy/scripts/anatomy.py [config ...]
 """
@@ -12,6 +12,7 @@ import math
 import subprocess
 import time
 import warnings
+from functools import partial
 
 warnings.filterwarnings("ignore")
 from pathlib import Path
@@ -22,15 +23,18 @@ import jax.numpy as jnp
 import jax.random as jr
 
 from canna.lisa import config
+from canna.lisa.injections import N_POSTERIOR
 from canna.lisa.network import LisaFlow, reference_frame, stft_tokens
 from canna.lisa.optim import is_muon
-from canna.lisa.problem import LisaGB
-from canna.lisa.sample import ODE_STEPS, sample_posterior
+from canna.lisa.problem import SUBBANDS, LisaGB, subband_problems
+from canna.lisa.sample import CHUNK, ODE_STEPS, sample_posterior
 from canna.lisa.train import losses, train_sample
+from canna.networks.one_way import attention, modulate, rotate
+from canna.networks.utils import project
 
 REPORT = Path(__file__).parents[1]
 OUT = REPORT / "data" / "anatomy.jsonl"
-CONFIGS = [f"{b}-{s}" for b in ("narrow", "full") for s in ("XS", "S", "B", "L", "XL")]
+CONFIGS = [f"band{b}-{s}" for b in SUBBANDS for s in config.SIZES]
 
 
 def is_abstract(a) -> bool:
@@ -100,88 +104,55 @@ def first_block(blocks):
 
 
 def block_parts(block, D: int, H: int, M: int, S: int, Z: int) -> dict:
-    """XLA flops of each part of one block, per stream; the attention core is the block total minus the rest.
+    """XLA flops of each part of one block, per stream; an attention core is what the block holds beside the parts.
 
-    M data tokens, S sources (also the register count), Z sinks.
+    M data tokens, S sources (also the register count), Z sinks. The data and the registers share one softmax,
+    counted under data; the sources and the sinks the other, under sources, with the residual adds.
     """
     K = D // H
-    att = block.attention
     c = sds(D)
     rope = lambda T: (sds(T, K // 2), sds(T, K // 2))
-    per_token = lambda m, n: (
-        0.0 if m is None else xla_flops(lambda m, z: jax.vmap(m)(z), m, sds(n, D))
-    )
-    mod = lambda m, n: (
-        0.0 if m is None else xla_flops(lambda m, z, c: m(z, c), m, sds(n, D), c)
-    )
-    heads = lambda proj, n, r: xla_flops(
-        lambda a, p, z, r: a.heads(p, z, r), att, proj, sds(n, D), r
-    )
-    parts = {
-        "data": dict(
-            modulation=mod(block.mod_y_attn, M) + mod(block.mod_y_mlp, M),
-            qkv=heads(att.qkv_proj_y, M, rope(M)),
-            out=per_token(att.out_proj_y, M),
-            mlp=per_token(block.mlp_y, M),
-        ),
-        "registers": dict(
-            modulation=mod(block.mod_r_attn, S) + mod(block.mod_r_mlp, S),
-            qkv=heads(att.qkv_proj_r, S, None),
-            out=per_token(att.out_proj_r, S),
-            mlp=per_token(block.mlp_r, S),
-        ),
-        "sources": dict(
-            modulation=mod(block.mod_x_attn, S) + mod(block.mod_x_mlp, S),
-            qkv=heads(att.qkv_proj_x, S, rope(S)),
-            out=per_token(att.out_proj_x, S),
-            mlp=per_token(block.mlp_x, S),
-        ),
-        "sinks": dict(
-            modulation=mod(block.mod_s_attn, Z) + mod(block.mod_s_mlp, Z),
-            qkv=heads(att.qkv_proj_s, Z, None),
-            out=per_token(att.out_proj_s, Z),
-            mlp=per_token(block.mlp_s, Z),
-        ),
-    }
-    encode_fn = lambda b, y, c, r, reg: b.encode(y, c, r, reg)
-    decode_fn = lambda b, x, c, k, v, r, s: b.decode(x, c, (k, v), r, s)
-    encode_args = (block, sds(M, D), c, rope(M), sds(S, D))
-    decode_args = (block, sds(S, D), c, sds(M + S, H, K), sds(M + S, H, K), rope(S), sds(Z, D))
-    encode = xla_flops(encode_fn, *encode_args)
-    decode = xla_flops(decode_fn, *decode_args)
-    parts["data"]["core"] = encode - sum(parts["data"].values()) - sum(parts["registers"].values())
-    parts["sources"]["core"] = (
-        decode - sum(parts["sources"].values()) - sum(parts["sinks"].values())
-    )
-    walked = dict(
-        encode=matmul_flops(encode_fn, *encode_args),
-        decode=matmul_flops(decode_fn, *decode_args),
-    )
-    return dict(parts=parts, xla=dict(encode=encode, decode=decode), matmul=walked)
+    counts = dict(data=M, registers=S, sources=S, sinks=Z)
 
-
-def anatomy(name: str, problem: LisaGB) -> dict:
-    cfg = config.load(name)
-    net = cfg.network
-    D, H, L = net["hidden_dim"], net["num_heads"], net["num_blocks"]
-
-    def build(dtype, attention_dtype) -> LisaFlow:
-        return eqx.filter_eval_shape(
-            lambda: LisaFlow(
-                problem,
-                **net,
-                dtype=dtype,
-                attention_dtype=attention_dtype,
-                param_dtype=jnp.float32,
-                key=jr.key(cfg.seed),
-            )
+    def stream_parts(stream, n: int) -> dict:
+        modulation = shape_of(lambda s, c: s.modulate_by(c), stream, c)
+        maps = xla_flops(lambda s, c: s.modulate_by(c), stream, c)
+        shift_scale = xla_flops(modulate, sds(n, D), c, c)
+        heads = xla_flops(
+            lambda s, z, m, g: s.heads(z, m, g), stream, sds(n, D), modulation, sds(H)
+        )
+        return dict(
+            # shift and scale act twice, before the attention and before the MLP
+            modulation=maps + 2 * shift_scale,
+            qkv=heads - shift_scale,
+            out=xla_flops(project, stream.out_proj, sds(n, D)),
+            mlp=xla_flops(lambda m, z: m(z), stream.mlp, sds(n, D)),
         )
 
-    # FLOPs in float32 throughout; the cache's dtype from the trainer's precision
-    flow = build(jnp.float32, None)
-    trained = build(
-        jnp.bfloat16 if cfg.bf16 == "backbone" else jnp.float32,
-        None if cfg.bf16 == "none" else jnp.bfloat16,
+    parts = {name: stream_parts(getattr(block, name), n) for name, n in counts.items()}
+
+    def core(q, k, v, rope):
+        return attention(rotate(q, rope), rotate(k, rope), v)
+
+    call = lambda block, *args: block(*args)
+    tokens = tuple(sds(n, D) for n in counts.values())
+    args = (block, tokens, c, c, rope(M + S), rope(S + Z))
+    whole = xla_flops(call, *args)
+    heads_y = sds(M + S, H, K)
+    core_y = xla_flops(core, heads_y, heads_y, heads_y, rope(M + S))
+    core_x = whole - core_y - sum(sum(part.values()) for part in parts.values())
+    parts["data"]["core"], parts["sources"]["core"] = core_y, core_x
+    return dict(parts=parts, xla=whole, matmul=matmul_flops(call, *args))
+
+
+def anatomy(name: str, problem: LisaGB, slots: LisaGB) -> dict:
+    """The network of `name`'s size, with the slots of the subband `slots`, on one window of `problem`."""
+    cfg = config.load(name.split("-")[1])
+    net = cfg.network
+    D, H, L = net["hidden_dim"], net["num_heads"], net["num_blocks"]
+    # FLOPs in float32 throughout
+    flow = eqx.filter_eval_shape(
+        lambda: LisaFlow(slots, **net, dtype=jnp.float32, param_dtype=jnp.float32, key=jr.key(cfg.seed))
     )
     batch = jax.eval_shape(
         lambda key: jax.vmap(lambda k: train_sample(problem, k, jnp.zeros(cfg.draws)))(
@@ -189,97 +160,43 @@ def anatomy(name: str, problem: LisaGB) -> dict:
         ),
         jr.key(0),
     )
-    one = jax.tree.map(lambda a: sds(*a.shape[1:], dtype=a.dtype), batch)
-    y, f = one.y, one.f
-    z = sds(*one.z0.shape[1:], dtype=one.z0.dtype)
-    t = sds(dtype=one.t.dtype)
+    y, f = (sds(*a.shape[1:], dtype=a.dtype) for a in (batch.y, batch.f))
+    xt = sds(*batch.z0.shape[2:], dtype=batch.z0.dtype)
+    t = sds(dtype=batch.t.dtype)
+    draws_of = lambda a, n: sds(n, *a.shape, dtype=a.dtype)
 
     # shapes along the forward
-    tokens = shape_of(stft_tokens, y, flow.patch)
-    tokens_y = shape_of(lambda m, z: jax.vmap(m)(z), flow.y_embed, tokens)
-    delta, cache = shape_of(lambda m, y, f: m.encode(y, f), flow, y, f)
-    cache_trained = shape_of(lambda m, y, f: m.encode(y, f), trained, y, f)[1]
-    frame = shape_of(lambda d, f: reference_frame(problem, d, f), delta, f)
-    out = shape_of(lambda m, *a: m(*a), flow, z, t, frame, f, cache)
-    N, S = tokens_y.shape[0], z.shape[0]
-    Z = flow.s_slot.shape[0]
-    M = N
-    row = lambda name, shape, what, dtype="float32": dict(
-        name=name, shape=list(shape), what=what, dtype=dtype
-    )
-    stages = [
-        row("y", y.shape, "whitened rfft window: re A, E, T, im A, E, T", str(y.dtype)),
-        row(
-            "stft",
-            tokens.shape,
-            "per token: asinh|z| and gated phase of its band's time samples",
-        ),
-        row(
-            "tokens_y",
-            tokens_y.shape,
-            "data tokens: y_embed (linear) + y_mlp(features of the token's lowest and highest f)",
-        ),
-        row(
-            "c_f",
-            (flow.f_mlp.linear1.in_features,),
-            "cos and sin of the window's lowest and highest f over freq_periods, into f_mlp -> data-stream conditioning [D]",
-        ),
-        row(
-            "registers",
-            flow.frame_slot.shape,
-            "frame registers: c_f + frame_slot, one per f0-ordered source; they join the data tokens in encode",
-        ),
-        row(
-            "cache",
-            cache_trained[0].shape,
-            "keys (and values) of every block's data tokens then registers, per observation",
-            str(cache_trained[0].dtype),
-        ),
-        row(
-            "delta",
-            delta.shape,
-            "frame head: frame_modulation + frame_unembed of the registers, (delta_mu, delta_s) per source",
-            str(delta.dtype),
-        ),
-        row(
-            "frame",
-            (2, *frame[0].shape),
-            "mu and log sigma of x1: the prior's moments shifted and scaled by delta",
-            str(frame[0].dtype),
-        ),
-        row(
-            "z",
-            z.shape,
-            "flow coordinates in the frame, x = mu + sigma z",
-            str(z.dtype),
-        ),
-        row(
-            "features_x",
-            (S, flow.x_embed.in_features),
-            "z, x, radius cos kφ and sin kφ of both helicity amplitudes of x (k = 2..6), mu, log sigma",
-        ),
-        row(
-            "f0_x",
-            (S, flow.f0_mlp.linear1.in_features),
-            "cos and sin features of f0 in Hz, into f0_mlp",
-        ),
-        row(
-            "tokens_x", (S, D), "source tokens: x_embed (linear) + f0_mlp"
-        ),
-        row(
-            "c",
-            (flow.c_mlp.linear1.in_features,),
-            "sinusoids of t and log10(1 - t), into c_mlp, plus the window's f_mlp -> c [D]",
-        ),
-        row("sinks", flow.s_slot.shape, "attention sinks: c + s_slot"),
-        row(
-            "keys",
-            (S + Z + M + S,),
-            "keys each source/sink query attends: own S + Z, cached N data + S registers",
-        ),
-        row("out", out.shape, "mean and log std of z1 per source coordinate", str(out.dtype)),
-    ]
+    embed = lambda m, xt, t, y, f: m.embed(problem, xt, t, y, f)
+    (tokens_y, registers, tokens_x, sinks), c_f, c, rope_y, rope_x = shape_of(embed, flow, xt, t, y, f)
+    stft = shape_of(stft_tokens, y, flow.patch)
+    delta, m = shape_of(lambda m, xt, t, y, f: m(problem, xt, t, y, f), flow, xt, t, y, f)
+    frame = shape_of(partial(reference_frame, problem), delta, f)
+    N, S, Z = tokens_y.shape[0], tokens_x.shape[0], sinks.shape[0]
+    n_band, n_f0 = flow.band_mlp.linear1.in_features, flow.f0_mlp.linear1.in_features
 
+    def row(name, shape, what, dtype="float32"):
+        return dict(name=name, shape=list(shape), what=what, dtype=str(dtype))
+
+    stages = [
+        row("y", y.shape, "whitened rfft window: re A, E, T, im A, E, T", y.dtype),
+        row("stft", stft.shape, "per token: asinh|z| and gated phase of its band's time samples", stft.dtype),
+        row("tokens_y", tokens_y.shape, "data tokens: y_embed (linear) + band_mlp(features of the token's lowest and highest f)"),
+        row("band", (n_band,), "cos and sin of the window's lowest and highest f0 over freq_periods, into band_mlp -> c_f [D]"),
+        row("registers", registers.shape, "frame registers: c_f + the first S slots, one per source by falling SNR"),
+        row("rope_y", rope_y[0].shape, "cos (and sin) of the data tokens' RoPE angles at their centre f; registers don't turn", rope_y[0].dtype),
+        row("xt", xt.shape, "the noisy point (1 - t) z0 + t x1 in the chart's coordinates", xt.dtype),
+        row("features_x", (S, flow.x_embed.in_features), "xt, the guess x of x1 from it, and x's helicity harmonics |z| cos kφ, |z| sin kφ (k = 2..6)"),
+        row("f0_x", (S, n_f0), "cos and sin features of the guess's f0 in Hz, into f0_mlp"),
+        row("tokens_x", tokens_x.shape, "source tokens: x_embed (linear) + f0_mlp + the same slots as the registers"),
+        row("time", (flow.c_mlp.linear1.in_features,), "sinusoids of t and log10(1 - t), into c_mlp; c = c_mlp + c_f [D]"),
+        row("sinks", sinks.shape, "attention sinks: c + sink_slot"),
+        row("rope_x", rope_x[0].shape, "cos (and sin) of the source tokens' RoPE angles at the guess's f0; sinks don't turn", rope_x[0].dtype),
+        row("keys_y", (N + S,), "keys each data or register query attends: data + registers"),
+        row("keys_x", (N + S + S + Z,), "keys each source or sink query attends: all four streams"),
+        row("delta", delta.shape, "frame head on the registers: (delta_mu, delta_s) per source", delta.dtype),
+        row("frame", (2, *frame[0].shape), "centre mu and log half-width of x1's 10-90% interval: the prior's, moved by delta", frame[0].dtype),
+        row("m", m.shape, "mean of the flow's target per source coordinate", m.dtype),
+    ]
     leaves = [
         dict(
             path=jax.tree_util.keystr(path),
@@ -293,63 +210,51 @@ def anatomy(name: str, problem: LisaGB) -> dict:
         )
     ]
 
-    # per-part XLA flops: one middle block, the last block, the embeddings and the head
-    vec = lambda m, n: xla_flops(lambda m, z: jax.vmap(m)(z), m, sds(n[0], n[1]))
-    embed = dict(
+    # per-part XLA flops: the embeddings, the heads and one block
+    linear = lambda layer, n: xla_flops(project, layer, sds(n, layer.in_features))
+    mlp = lambda layer, *n: xla_flops(lambda m, z: m(z), layer, sds(*n, layer.linear1.in_features))
+    modulation = lambda layer: xla_flops(lambda m, z, c: m(z, c), layer, sds(S, D), sds(D))
+    parts = dict(
         stft=xla_flops(stft_tokens, y, flow.patch),
-        y_embed=vec(flow.y_embed, tokens.shape),
-        y_mlp=vec(flow.y_mlp, (N, flow.y_mlp.linear1.in_features)),
-        f_mlp=xla_flops(
-            lambda m, z: m(z), flow.f_mlp, sds(flow.f_mlp.linear1.in_features)
-        ),
-        c_mlp=xla_flops(
-            lambda m, z: m(z), flow.c_mlp, sds(flow.c_mlp.linear1.in_features)
-        ),
-        x_embed=vec(flow.x_embed, (S, flow.x_embed.in_features)),
-        f0_mlp=vec(flow.f0_mlp, (S, flow.f0_mlp.linear1.in_features)),
-        x_modulation=xla_flops(
-            lambda m, z, c: m(z, c), flow.x_modulation, sds(S, D), sds(D)
-        ),
-        x_unembed=vec(flow.x_unembed, (S, D)),
-        frame_modulation=xla_flops(
-            lambda m, z, c: m(z, c), flow.frame_modulation, sds(S, D), sds(D)
-        ),
-        frame_unembed=vec(flow.frame_unembed, (S, D)),
-    )
-    blocks = dict(
-        middle=block_parts(first_block(flow.backbone.blocks), D, H, M, S, Z),
-        last=block_parts(flow.backbone.last, D, H, M, S, Z),
-    )
-    xla_whole = dict(
-        encode=xla_flops(lambda m, y, f: m.encode(y, f), flow, y, f),
-        decode=xla_flops(lambda m, *a: m(*a), flow, z, t, frame, f, cache),
+        y_embed=linear(flow.y_embed, N),
+        band_mlp=mlp(flow.band_mlp, N) + mlp(flow.band_mlp),
+        frame_modulation=modulation(flow.frame_modulation),
+        frame_unembed=linear(flow.frame_unembed, S),
+        x_embed=linear(flow.x_embed, S),
+        f0_mlp=mlp(flow.f0_mlp, S),
+        c_mlp=mlp(flow.c_mlp),
+        x_modulation=modulation(flow.x_modulation),
+        x_unembed=mlp(flow.x_unembed, S),
     )
 
-    # scan-aware matmul flops: whole forward, sampler (1 and 2 draws of one observation), training step
-    sampler = lambda n: matmul_flops(
-        lambda m, u, y, f: sample_posterior(problem, m, u, y, f),
-        flow,
-        sds(n, *z.shape, dtype=z.dtype),
-        y,
-        f,
-    )
-    objective = lambda m, b: losses(m, problem, b)[0]
-    params = lambda m: eqx.filter(m, eqx.is_inexact_array)
-    grad = lambda m, b: jax.grad(
-        lambda p: objective(
-            eqx.combine(p, eqx.filter(m, eqx.is_inexact_array, inverse=True)), b
-        )
-    )(params(m))
+    # scan-aware matmul flops: the forward at 1 and 2 draws of one observation, the sampler, one training step
+    def forward(m, xt, t, y, f):
+        return jax.vmap(lambda xt, t: m(problem, xt, t, y, f), out_axes=(None, 0))(xt, t)
+
+    def sample(m, z, y, f):
+        return sample_posterior(problem, m, z, y, f)
+
+    def objective(m, b):
+        return losses(m, problem, b)[0][0]
+
+    def grad(m, b):
+        trained, fixed = eqx.partition(m, eqx.is_inexact_array)
+        return jax.grad(lambda p: objective(eqx.combine(p, fixed), b))(trained)
+
+    of_forward = lambda n: matmul_flops(forward, flow, draws_of(xt, n), draws_of(t, n), y, f)
+    of_sampler = lambda n: matmul_flops(sample, flow, draws_of(xt, n), y, f)
     matmul = dict(
-        encode=matmul_flops(lambda m, y, f: m.encode(y, f), flow, y, f),
-        decode=matmul_flops(lambda m, *a: m(*a), flow, z, t, frame, f, cache),
-        sampler_1=sampler(1),
-        sampler_2=sampler(2),
+        forward_1=of_forward(1),
+        forward_2=of_forward(2),
+        sampler_1=of_sampler(1),
+        sampler_2=of_sampler(2),
+        sampler_all=of_sampler(N_POSTERIOR),
         train_forward=matmul_flops(objective, flow, batch),
         train_grad=matmul_flops(grad, flow, batch),
     )
     return dict(
         config=name,
+        f0_range=problem.f0_range,
         hidden_dim=D,
         num_heads=H,
         num_blocks=L,
@@ -359,14 +264,19 @@ def anatomy(name: str, problem: LisaGB) -> dict:
         response_points=problem.response_points,
         data_tokens=N,
         sources=S,
+        slots=slots.n_sources,
         sinks=Z,
         draws=cfg.draws,
         ode_steps=ODE_STEPS,
-        bf16=cfg.bf16,
-        cache_bytes=sum(math.prod(a.shape) * a.dtype.itemsize for a in cache_trained),
+        chunk=CHUNK,
+        posterior_draws=N_POSTERIOR,
         stages=stages,
         leaves=leaves,
-        flops=dict(embed=embed, blocks=blocks, xla_whole=xla_whole, matmul=matmul),
+        flops=dict(
+            embed=parts,
+            block=block_parts(first_block(flow.backbone.blocks), D, H, N, S, Z),
+            matmul=matmul,
+        ),
     )
 
 
@@ -385,26 +295,25 @@ def main() -> None:
     commit = subprocess.run(
         ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True
     ).stdout.strip()
-    problems = {}
+    # one network serves every subband: the one with the most sources sizes its slots
+    whole = config.load("B")
+    problems = subband_problems(whole.n_sources, **whole.problem)
+    slots = max(problems.values(), key=lambda problem: problem.n_sources)
     for name in cli.configs:
         if name in done:
             print(f"{name}: already in {cli.out}", flush=True)
             continue
         start = time.perf_counter()
         band = name.split("-")[0]
-        if band not in problems:
-            problems[band] = LisaGB(**config.load(name).problem)
-        record = anatomy(name, problems[band]) | dict(
+        record = anatomy(name, problems[int(band[4:])], slots) | dict(
             commit=commit, seconds=round(time.perf_counter() - start, 1)
         )
-        m, b = record["flops"]["matmul"], record["flops"]["blocks"]["middle"]
+        m, block = record["flops"]["matmul"], record["flops"]["block"]
+        per_draw = m["forward_2"] - m["forward_1"]
         print(
             f"{name}: params {sum(math.prod(l['shape']) for l in record['leaves']):,} "
-            f"encode {m['encode']:.4g} decode {m['decode']:.4g} sampler1 {m['sampler_1']:.4g} "
-            f"block xla/matmul enc {b['xla']['encode'] / max(b['matmul']['encode'], 1):.3f} "
-            f"dec {b['xla']['decode'] / max(b['matmul']['decode'], 1):.3f} "
-            f"whole xla/matmul enc {record['flops']['xla_whole']['encode'] / m['encode']:.3f} "
-            f"dec {record['flops']['xla_whole']['decode'] / m['decode']:.3f} ({record['seconds']} s)",
+            f"per observation {m['forward_1'] - per_draw:.4g} per draw {per_draw:.4g} "
+            f"block xla/matmul {block['xla'] / block['matmul']:.3f} ({record['seconds']} s)",
             flush=True,
         )
         cli.out.parent.mkdir(parents=True, exist_ok=True)

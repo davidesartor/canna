@@ -12,7 +12,7 @@ import numpy as np
 
 FOLDER = Path(__file__).parents[1]
 DATA = FOLDER / "data"
-BANDS = ("narrow", "full")
+BANDS = tuple(f"band{i}" for i in range(1, 6))
 STRIDE = 4
 PAGE = r"""<!doctype html>
 <html lang="en">
@@ -88,6 +88,7 @@ table.t th { color: var(--ink-2); font-weight: 600; }
   <p class="note" id="n-tdi"></p>
   <div class="legend" id="lg-tdi"></div>
   <div id="p-tdi"></div><div class="tip"></div>
+  <div id="t-tdi"></div>
 </div>
 <div class="card">
   <h2>Are the sensitivity's units right?</h2>
@@ -98,9 +99,10 @@ table.t th { color: var(--ink-2); font-weight: 600; }
 <div class="card">
   <h2>What does truncating the response cost?</h2>
   <p class="note" id="n-trunc"></p>
-  <div class="row" style="justify-content:flex-start"><span class="k" style="color:var(--ink-2);font-size:13px">Band</span><span class="seg" id="band"></span></div>
+  <div class="row" style="justify-content:flex-start"><span class="k" style="color:var(--ink-2);font-size:13px">Subband</span><span class="seg" id="band"></span></div>
   <div class="legend" id="lg-trunc"></div>
   <div id="p-trunc"></div><div class="tip"></div>
+  <div id="t-trunc"></div>
 </div>
 <div class="card">
   <h2>Is the noise the Gaussian the likelihood assumes?</h2>
@@ -115,10 +117,20 @@ table.t th { color: var(--ink-2); font-weight: 600; }
 <script>
 const PG = __PAGE__;
 const F = PG.forward;
-const S = {band: "full"};
+const S = {band: "band3"};
+const bandName = k => k.replace("band", "subband ");
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 const sig = (v, n = 3) => Number.isFinite(v) ? (Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0) ? v.toExponential(n - 1) : (+v.toPrecision(n)).toString()) : "–";
 const pct = (v, d = 1) => `${(100 * v).toFixed(d)}%`;
+// a value to the decimal of its standard error's second figure, with the error
+const pm = (v, se, scale = 1, unit = "") => {
+  if (!(se > 0)) return sig(v * scale, 3) + unit;
+  const x = v * scale, e = se * scale;
+  if (Math.abs(x) < 1e-2 || Math.abs(x) >= 1e5) { const p = Math.floor(Math.log10(Math.abs(x) || e)), m = 10 ** p, d = clamp(1 - Math.floor(Math.log10(e / m)), 0, 8); return `(${(x / m).toFixed(d)} ± ${(e / m).toFixed(d)})×10${sup(p)}${unit}`; }
+  const d = clamp(1 - Math.floor(Math.log10(e)), 0, 8);
+  return `${x.toFixed(d)} ± ${e.toFixed(d)}${unit}`;
+};
+const count = n => n >= 1e6 ? `${+(n / 1e6).toFixed(2)} million` : n.toLocaleString("en-US");
 
 const marks = {};
 function seg(id, items, key) {
@@ -128,12 +140,12 @@ function seg(id, items, key) {
   host.querySelectorAll("button").forEach(b => b.addEventListener("click", () => { S[key] = b.dataset.v; marks[key](); schedule(); }));
   marks[key]();
 }
-seg("band", [["narrow", "narrow-B"], ["full", "full-B"]], "band");
+seg("band", Object.keys(PG.bands).map(k => [k, bandName(k)]), "band");
 
-// state in the address bar: #band=full
+// state in the address bar: #band=band3
 function readHash() {
   const q = new URLSearchParams(location.hash.slice(1));
-  if (["narrow", "full"].includes(q.get("band"))) S.band = q.get("band");
+  if (q.get("band") in PG.bands) S.band = q.get("band");
   Object.values(marks).forEach(m => m());
 }
 const writeHash = () => history.replaceState(null, "", "#" + new URLSearchParams(S).toString());
@@ -212,7 +224,7 @@ function nearestPoint(ps, h) {
   ps.forEach((p, i) => { const d = (h.X(p[0]) - h.px) ** 2 + (h.Y(p[1]) - h.py) ** 2; if (d < bd) { bd = d; best = [p, i]; } });
   return best;
 }
-const bandSpans = (opacity, low) => Object.entries(PG.bands).map(([name, b]) => ({span: b.f0_range.map(Math.log10), color: "var(--ink)", opacity: opacity[name], text: `${name} band`, dy: name === "full" ? 14 : 0, low}));
+const bandSpans = low => Object.entries(PG.bands).map(([name, b], i) => ({span: b.f0_range.map(Math.log10), color: "var(--ink)", opacity: i % 2 ? 0.03 : 0.07, text: name.replace("band", ""), low}));
 function table(rows, head) {
   return `<div class="tablewrap"><table class="t"><thead><tr>${head.map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(v => `<td>${v}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
 }
@@ -220,59 +232,66 @@ function table(rows, head) {
 function tdiCard() {
   const host = document.getElementById("p-tdi"), t = PG.tdi, pts = t.f0.map((f, i) => [Math.log10(f), Math.log10(t.rel[i])]);
   const anchor = Math.log10(F.tdi_rel_median_high) - 3 * Math.log10(0.01), cube = [Math.log10(1e-4), Math.log10(0.012)].map(x => [x, anchor + 3 * x]);
+  const mid = t.f_edges.slice(1).map((e, i) => (Math.log10(e) + Math.log10(t.f_edges[i])) / 2), binned = q => mid.map((x, i) => [x, Math.log10(t.rel_q[q][i])]);
   host.innerHTML = "";
   chart(host, {x: pad([pts[0][0], pts.at(-1)[0]], 0.02), y: pad([Math.min(...pts.map(p => p[1])), Math.max(...pts.map(p => p[1]))]), xlog: true, ylog: true, xlabel: "f₀ [Hz]", ylabel: "‖X_Babak − X_jaxgb‖ / ‖X_jaxgb‖", label: "TDI convention check", H: 300,
-    layers: [{dots: pts, color: "var(--muted)", opacity: 0.4}, {line: cube, color: "var(--ink-2)", width: 1.5, dash: "4 3"}],
+    layers: [{dots: pts, color: "var(--muted)", opacity: 0.25}, {area: {lo: binned(0), hi: binned(2)}, color: "var(--ink)"}, {line: binned(1), color: "var(--ink)"}, {line: cube, color: "var(--ink-2)", width: 1.5, dash: "4 3"}],
     hover: h => { const hit = nearestPoint(pts, h); if (!hit) return null; const [[x, y], i] = hit; return {ring: [x, y], html: `<b>f₀ ${sig(10 ** x * 1e3, 4)} mHz</b>` + trow("var(--muted)", `relative difference ${sig(10 ** y)}, power ${sig(t.power_dev[i])}`)}; }});
-  html("lg-tdi", legendDot("var(--muted)", `${t.f0.length.toLocaleString()} of ${F.tdi_sources.toLocaleString()} sources in windows centred across the band`) + legendItem("var(--ink-2)", "∝ f₀³", "4 3"));
-  html("n-tdi", `jaxgb's TDI-1.5 X against the standard equal-arm X of Babak et al. 2021 (eq. 14), on the same link envelopes. They agree to ${sig(F.tdi_rel_max_low, 2)} up to ${sig(F.tdi_low_hz * 1e3, 2)} mHz; the difference grows as f₀<sup>${F.tdi_rel_loglog_slope.toFixed(2)}</sup>, to ${sig(F.tdi_rel_median_high, 2)} (median) at ${sig(F.tdi_high_lo_hz * 1e3, 2)}–${sig(F.tdi_high_hi_hz * 1e3, 2)} mHz and ${sig(F.tdi_rel_max, 2)} at most. Powers agree to ${pct(F.tdi_power_dev_max, 2)}, and the hand-built X equals <code>get_tdi</code>'s to ${sig(F.tdi_jaxgb_reimpl_max, 1)}.`);
+  html("lg-tdi", legendDot("var(--muted)", `${t.f0.length.toLocaleString("en-US")} of ${count(F.tdi_sources)} sources`) + legendItem("var(--ink)", `median over 16–84% of all of them, ${t.rel_q[0].length} f₀ bins`) + legendItem("var(--ink-2)", "∝ f₀³", "4 3"));
+  const rows = [["≤ " + sig(F.tdi_low_hz * 1e3, 2) + " mHz", "low", F.tdi_sources_low], [`${sig(F.tdi_high_lo_hz * 1e3, 2)}–${sig(F.tdi_high_hi_hz * 1e3, 2)} mHz`, "high", F.tdi_sources_high], ["all", "all", F.tdi_sources]];
+  const tail = (q, part) => pm(F[`tdi_rel_${q}_${part}`], F[`tdi_rel_${q}_${part}_se`]);
+  html("t-tdi", table(rows.map(([name, part, n]) => [name, count(n), part === "low" ? pm(F.tdi_rel_median_low, F.tdi_rel_median_low_se) : part === "high" ? pm(F.tdi_rel_median_high, F.tdi_rel_median_high_se) : "–", tail("p99", part), tail("p999", part), tail("p9999", part), sig(part === "all" ? F.tdi_rel_max : F[`tdi_rel_max_${part}`], 3)]), ["f₀", "sources", "median", "99%", "99.9%", "99.99%", "max of these"]));
+  html("n-tdi", `jaxgb's TDI-1.5 X against the standard equal-arm X of Babak et al. 2021 (eq. 14), on the same link envelopes. The difference grows as f₀ to the power ${pm(F.tdi_rel_loglog_slope, F.tdi_rel_loglog_slope_se)}. The maximum grows with the number of sources drawn, so the quantiles are the stable measure of the tail. Powers differ by ${pm(F.tdi_power_dev_p999_all, F.tdi_power_dev_p999_all_se, 100, "%")} at the 99.9% quantile and ${pct(F.tdi_power_dev_max, 2)} at most; the hand-built X equals <code>get_tdi</code>'s to ${sig(F.tdi_jaxgb_reimpl_max, 1)}.`);
 }
 
 function skyCard() {
   const host = document.getElementById("p-sky"), sa = PG.sky_average, xs = sa.f.map(Math.log10);
   host.innerHTML = "";
   chart(host, {x: pad([xs[0], xs.at(-1)], 0.02), y: [0.3, 0.52], xlog: true, xlabel: "f [Hz]", ylabel: "S_sky / S_Robson", label: "sky-averaged sensitivity against Robson", H: 280,
-    layers: [...bandSpans({narrow: 0.07, full: 0.04}, true), {hline: 0.5, color: "var(--ink-2)"}, {line: xs.map((x, i) => [x, sa.ratio[i]]), color: "var(--ink)", marks: true}, {line: xs.map((x, i) => [x, sa.ratio_aet[i]]), color: "var(--muted)", width: 1.5, dash: "5 3"}],
-    hover: ({x}) => { const i = nearest(xs, x); return {cross: xs[i], html: `<b>${sig(sa.f[i] * 1e3, 3)} mHz</b>` + trow("var(--ink)", `A + E: ${sa.ratio[i].toFixed(4)}`) + trow("var(--muted)", `A + E + T: ${sa.ratio_aet[i].toFixed(4)}`)}; }});
+    layers: [...bandSpans(true), {hline: 0.5, color: "var(--ink-2)"}, {line: xs.map((x, i) => [x, sa.ratio[i]]), color: "var(--ink)", marks: true}, {line: xs.map((x, i) => [x, sa.ratio_aet[i]]), color: "var(--muted)", width: 1.5, dash: "5 3"}],
+    hover: ({x}) => { const i = nearest(xs, x); return {cross: xs[i], html: `<b>${sig(sa.f[i] * 1e3, 3)} mHz</b>` + trow("var(--ink)", `A + E: ${pm(sa.ratio[i], sa.ratio_se[i])}`) + trow("var(--muted)", `A + E + T: ${pm(sa.ratio_aet[i], sa.ratio_aet_se[i])}`)}; }});
   html("lg-sky", legendItem("var(--ink)", "A + E") + legendItem("var(--muted)", "A + E + T", "5 3") + legendItem("var(--ink-2)", "1/2", "4 3"));
-  html("n-sky", `The Monte-Carlo sky-averaged sensitivity (${F.sky_draws} sky draws per frequency) over the analytic curve of Robson et al. 2019 is flat at 1/2: between ${F.sky_ratio_min_below_4mHz.toFixed(4)} and ${F.sky_ratio_max_below_4mHz.toFixed(4)} below 4 mHz, log-log slope ${F.sky_slope.toFixed(4)} over ${sig(F.sky_grid_lo_hz * 1e3, 2)}–${sig(F.sky_fit_hi_hz * 1e3, 2)} mHz. Writing the noise as a fractional length instead tilts it to slope ${F.sky_slope_length.toFixed(3)}. It falls above 4 mHz, where Robson's curve has no transfer-function detail. Shaded are the bands' f₀ ranges.`);
+  html("n-sky", `The sky-averaged sensitivity (${count(F.sky_draws)} quasi-random directions per frequency, ψ averaged exactly) over the analytic curve of Robson et al. 2019 is flat at 1/2: between ${pm(F.sky_ratio_min_below_4mHz, F.sky_ratio_min_below_4mHz_se)} and ${pm(F.sky_ratio_max_below_4mHz, F.sky_ratio_max_below_4mHz_se)} below 4 mHz, log-log slope ${pm(F.sky_slope, F.sky_slope_se)} over ${sig(F.sky_grid_lo_hz * 1e3, 2)}–${sig(F.sky_fit_hi_hz * 1e3, 2)} mHz. Errors are the scatter of ${F.sky_replicates} independent scrambles. Writing the noise as a fractional length instead tilts it to slope ${F.sky_slope_length.toFixed(3)}. It falls above 4 mHz, where Robson's curve has no transfer-function detail. Shaded are the five subbands.`);
 }
 
 function truncCard() {
   const host = document.getElementById("p-trunc"), tr = PG.bands[S.band].truncation, R = tr.response_points;
   const pts = tr.bin_offset.map((o, i) => [o, Math.log10(tr.rel[i])]);
+  const binned = q => tr.offset_q[q].map((v, i) => [(i + 0.5) / tr.offset_q[q].length - 0.5, Math.log10(v)]);
   host.innerHTML = `<div class="pair"><div id="tr-a"></div><div id="tr-b"></div></div>`;
   chart(document.getElementById("tr-a"), {x: [-0.5, 0.5], y: pad([Math.min(...pts.map(p => p[1])), Math.max(...pts.map(p => p[1]))]), ylog: true, xlabel: "f₀T − rint(f₀T) [bins]", ylabel: "relative L2 error of the response", label: "truncation error against bin offset", tipHost: host,
-    layers: [{dots: pts, color: "var(--muted)", opacity: 0.35}],
+    layers: [{dots: pts, color: "var(--muted)", opacity: 0.3}, {area: {lo: binned(0), hi: binned(2)}, color: "var(--ink)"}, {line: binned(1), color: "var(--ink)"}],
     hover: h => { const hit = nearestPoint(pts, h); if (!hit) return null; const [[x, y], i] = hit; return {ring: [x, y], html: trow("var(--muted)", `offset ${x.toFixed(3)}, error ${sig(10 ** y)}, f₀ ${sig(tr.f0[i] * 1e3, 4)} mHz`)}; }});
   const lx = tr.ladder_points.map(Math.log10), q = tr.ladder_q.map(row => row.map(Math.log10));
   chart(document.getElementById("tr-b"), {x: pad([lx[0], lx.at(-1)], 0.04), y: pad([Math.min(...q[0]), Math.max(...q[2])]), xlog: true, ylog: true, xlabel: "response points R", ylabel: "relative L2 error, median and 16–84%", label: "truncation ladder", tipHost: host,
-    layers: [{area: {lo: lx.map((x, i) => [x, q[0][i]]), hi: lx.map((x, i) => [x, q[2][i]])}, color: "var(--ink)"}, {line: lx.map((x, i) => [x, q[1][i]]), color: "var(--ink)", marks: true}, {vline: Math.log10(R), color: "var(--ink-2)", dash: "4 3"}, {text: `this band, R = ${R}`, at: [Math.log10(R), Math.min(...q[0])], dx: 6}],
+    layers: [{area: {lo: lx.map((x, i) => [x, q[0][i]]), hi: lx.map((x, i) => [x, q[2][i]])}, color: "var(--ink)"}, {line: lx.map((x, i) => [x, q[1][i]]), color: "var(--ink)", marks: true}, {vline: Math.log10(R), color: "var(--ink-2)", dash: "4 3"}, {text: `this subband, R = ${R}`, at: [Math.log10(R), Math.min(...q[0])], dx: 6}],
     hover: ({x}) => { const i = nearest(lx, x); return {cross: lx[i], html: `<b>R = ${tr.ladder_points[i]}</b>` + trow("var(--ink)", `median ${sig(10 ** q[1][i])}, 16–84% ${sig(10 ** q[0][i])}–${sig(10 ** q[2][i])}`)}; }});
-  html("lg-trunc", legendDot("var(--muted)", `${tr.f0.length.toLocaleString()} of ${tr.sources.toLocaleString()} ${S.band}-band prior sources`) + legendItem("var(--ink)", "median over 16–84%"));
-  html("n-trunc", `A source's ${R}-point response against a ${PG.reference_points}-point jaxgb reference. The boxcar's 1/k leakage tails fold back onto the R bins, so the error is set by f₀'s offset from its bin (left): median ${pct(tr.rel_median_on_bin, 2)} on a bin, ${pct(tr.rel_median_off_bin, 1)} halfway, ${pct(tr.rel_median, 2)} overall. It falls as R<sup>${tr.ladder_slope.toFixed(2)}</sup> (right). The SNR is kept to ${sig(tr.rho_ratio_max_dev, 2)}, but the residual's own SNR has median ${sig(tr.rho_res_median, 2)} and exceeds 1 for ${pct(tr.rho_res_over_1, 0)} of sources. It bounds how real the simulator is, not the flow-vs-MCMC comparison, whose two sides share it.`);
+  html("lg-trunc", legendDot("var(--muted)", `${tr.f0.length.toLocaleString("en-US")} of ${count(tr.sources)} sources of ${bandName(S.band)}`) + legendItem("var(--ink)", "median over 16–84%, all sources"));
+  html("n-trunc", `A source's ${R}-point response against a ${PG.reference_points}-point jaxgb reference. What lies outside the R bins folds back onto them; against f₀'s offset from its bin (left) the median error is ${pm(tr.rel_median_on_bin, tr.rel_median_on_bin_se, 100, "%")} on a bin, ${pm(tr.rel_median_off_bin, tr.rel_median_off_bin_se, 100, "%")} halfway, ${pm(tr.rel_median, tr.rel_median_se, 100, "%")} overall. The median falls as R to the power ${pm(tr.ladder_slope, tr.ladder_slope_se)} (right, ${count(tr.ladder_sources)} sources). The SNR is kept to ${pm(tr.rho_ratio_dev_p999, tr.rho_ratio_dev_p999_se)} for 99.9% of sources, but the residual's own SNR has median ${pm(tr.rho_res_median, tr.rho_res_median_se)} and exceeds 1 for ${pm(tr.rho_res_over_1, tr.rho_res_over_1_se, 100, "%")} of sources. It bounds how real the simulator is, not the flow-vs-MCMC comparison, whose two sides share it.`);
+  const cell = (b, key, scale = 100, unit = "%") => pm(b[key], b[key + "_se"], scale, unit);
+  html("t-trunc", table(Object.entries(PG.bands).map(([k, {truncation: b}]) => [bandName(k) + ` (R = ${b.response_points})`, cell(b, "rel_median"), cell(b, "rel_p99"), cell(b, "rel_p999"), pct(b.rel_max, 0), cell(b, "rho_res_median", 1, ""), cell(b, "rho_res_p99", 1, ""), cell(b, "rho_res_over_1"), sig(b.rho_res_max, 3)]), ["all subbands", "error, median", "error, 99%", "error, 99.9%", "error, max", "residual SNR, median", "residual SNR, 99%", "residual SNR > 1", "residual SNR, max"]) + `<p class="note">${count(tr.sources)} sources per subband; ± is one standard error from ${PG.blocks} independent blocks. The maxima grow with the number of sources drawn.</p>`);
 }
 
 function noiseCard() {
-  const f4 = x => x.toFixed(5), e2 = x => sig(x, 2);
+  const v = key => pm(F[key], F[key + "_se"]), join = keys => keys.map(v).join(" / "), ch = stem => ["a", "e", "t"].map(c => stem + c);
   html("p-noise", table([
-    ["Var Re z", f4(F.noise_var_re), "0.5"], ["Var Im z", f4(F.noise_var_im), "0.5"], ["corr(Re z, Im z)", e2(F.noise_corr_re_im), `0 ± ${e2(F.noise_corr_floor)}`],
-    ["E|z|² over A, E, T", f4(F.noise_abs2), "1"], ["E|z|², A / E / T", [F.noise_abs2_a, F.noise_abs2_e, F.noise_abs2_t].map(f4).join(" / "), "1"],
-    ["corr, adjacent bins", e2(F.noise_corr_adjacent), `0 ± ${e2(F.noise_corr_floor)}`], ["corr, A with E / T", `${e2(F.noise_corr_a_e)} / ${e2(F.noise_corr_a_t)}`, `0 ± ${e2(F.noise_corr_floor)}`],
-    ["PSD tilt, A / E / T", [F.noise_psd_tilt_a, F.noise_psd_tilt_e, F.noise_psd_tilt_t].map(e2).join(" / "), `< ${e2(F.noise_psd_tilt_floor)} (Monte-Carlo floor)`],
-    ["⟨n|n⟩ over A, E: mean", F.noise_nn_mean.toFixed(1), `${F.noise_nn_dof} (χ²)`], ["⟨n|n⟩: variance", F.noise_nn_var.toFixed(0), `${2 * F.noise_nn_dof}`],
-    [`KS p, ⟨n|n⟩ against χ²(${F.noise_nn_dof})`, F.noise_nn_ks_p.toFixed(3), "uniform"], ["KS p, Re z against N(0, 1/2)", F.noise_ks_re_p.toFixed(3), "uniform"],
-  ], ["whitened noise", "measured", "expected"]));
-  html("n-noise", `<code>sample_observation</code>'s noise, whitened with the PSD the likelihood uses: ${F.noise_draws.toLocaleString()} pure-noise windows of ${F.noise_window_bins} bins at ${sig(F.noise_f_hz * 1e3, 4)} mHz. It is a standard complex Gaussian at that PSD, with no tilt, cross-channel or adjacent-bin correlation beyond the Monte-Carlo floor.`);
+    ["Var Re z", v("noise_var_re"), "0.5"], ["Var Im z", v("noise_var_im"), "0.5"], ["corr(Re z, Im z)", v("noise_corr_re_im"), "0"],
+    ["E|z|² over A, E, T", v("noise_abs2"), "1"], ["E|z|², A / E / T", join(ch("noise_abs2_")), "1"],
+    ["corr, adjacent bins", v("noise_corr_adjacent"), "0"], ["corr, A with E / T", join(["noise_corr_a_e", "noise_corr_a_t"]), "0"], ["corr, successive windows", v("noise_corr_seeds"), "0"],
+    ["PSD tilt |upper − lower half|, A / E / T", join(ch("noise_psd_tilt_")), `0, floor ${sig(F.noise_psd_tilt_floor, 2)}`],
+    ["⟨n|n⟩ over A, E: mean", v("noise_nn_mean"), `${F.noise_nn_dof} (χ²)`], ["⟨n|n⟩: variance", v("noise_nn_var"), `${2 * F.noise_nn_dof}`],
+    [`KS p, ⟨n|n⟩ against χ²(${F.noise_nn_dof}), ${count(F.noise_draws)} values`, F.noise_nn_ks_p.toFixed(3), "uniform on (0, 1)"], [`KS p, Re z against N(0, 1/2), ${sig(F.noise_ks_re_samples, 3)} values`, F.noise_ks_re_p.toFixed(3), "uniform on (0, 1)"],
+  ], ["whitened noise", "measured ± standard error", "expected"]));
+  html("n-noise", `<code>sample_observation</code>'s noise, whitened with the PSD the likelihood uses: ${count(F.noise_draws)} pure-noise windows of ${F.noise_window_bins} bins at ${sig(F.noise_f_hz * 1e3, 4)} mHz. Errors are batch means over ${F.noise_blocks} blocks.`);
 }
 
 function meaning() {
-  const n = PG.bands.narrow.truncation, f = PG.bands.full.truncation;
+  const each = key => Object.values(PG.bands).map(b => b.truncation[key]), range = (key, text) => `${text(Math.min(...each(key)))}–${text(Math.max(...each(key)))}`;
   html("meaning", [
-    `<b>jaxgb's TDI is the textbook one where the bands live.</b> It matches Babak et al.'s equal-arm X to ${sig(F.tdi_rel_max_low, 2)} below ${sig(F.tdi_low_hz * 1e3, 2)} mHz, and the gap grows as f₀³ to ${sig(F.tdi_rel_max, 2)} at worst; the powers agree to ${pct(F.tdi_power_dev_max, 2)}.`,
-    `<b>The units are right.</b> The sky-averaged sensitivity over Robson et al.'s curve is flat at 1/2 below 4 mHz: ${F.sky_ratio_min_below_4mHz.toFixed(4)}–${F.sky_ratio_max_below_4mHz.toFixed(4)}, slope ${F.sky_slope.toFixed(4)}. Noise written as a fractional length would tilt it to slope ${F.sky_slope_length.toFixed(1)}.`,
-    `<b>The noise is the Gaussian the likelihood assumes.</b> ⟨n|n⟩ against χ²(${F.noise_nn_dof}) gives KS p = ${F.noise_nn_ks_p.toFixed(2)}, Re z against N(0, 1/2) p = ${F.noise_ks_re_p.toFixed(2)}, and no correlation clears the Monte-Carlo floor.`,
-    `<b>The truncated response keeps the SNR, not the shape.</b> SNR to ${sig(Math.max(n.rho_ratio_max_dev, f.rho_ratio_max_dev), 2)}, but the spectrum is off by ${pct(n.rel_median, 1)} (narrow-B) and ${pct(f.rel_median, 2)} (full-B), and the residual's SNR has median ${sig(n.rho_res_median, 2)} (narrow-B) and ${sig(f.rho_res_median, 2)} (full-B). Training, injections and the MCMC reference share that response, so it bounds realism, not the comparison.`,
+    `<b>jaxgb's TDI is the textbook one where the bands live.</b> Its difference from Babak et al.'s equal-arm X has median ${pm(F.tdi_rel_median_low, F.tdi_rel_median_low_se)} below ${sig(F.tdi_low_hz * 1e3, 2)} mHz and ${pm(F.tdi_rel_median_high, F.tdi_rel_median_high_se)} at ${sig(F.tdi_high_lo_hz * 1e3, 2)}–${sig(F.tdi_high_hi_hz * 1e3, 2)} mHz, growing as f₀³; 99.9% of all sources are below ${sig(F.tdi_rel_p999_all, 2)}.`,
+    `<b>The units are right.</b> The sky-averaged sensitivity over Robson et al.'s curve is flat at 1/2 below 4 mHz: ${F.sky_ratio_min_below_4mHz.toFixed(4)}–${F.sky_ratio_max_below_4mHz.toFixed(4)}, slope ${pm(F.sky_slope, F.sky_slope_se)}. Noise written as a fractional length would tilt it to slope ${F.sky_slope_length.toFixed(1)}.`,
+    `<b>The noise is the Gaussian the likelihood assumes.</b> Over ${count(F.noise_draws)} windows the variance of Re z is ${pm(F.noise_var_re, F.noise_var_re_se)} (expected 0.5); ⟨n|n⟩ against χ²(${F.noise_nn_dof}) gives KS p = ${F.noise_nn_ks_p.toFixed(2)}, Re z against N(0, 1/2) p = ${F.noise_ks_re_p.toFixed(2)}.`,
+    `<b>The truncated response keeps the SNR, not the shape.</b> The median source's spectrum is off by ${range("rel_median", v => pct(v, 1))} depending on the subband, and the residual's SNR has median ${range("rho_res_median", v => sig(v, 2))}, exceeding 1 for ${range("rho_res_over_1", v => pct(v, 1))} of the sources. Training, injections and the MCMC reference share that response, so it bounds realism, not the comparison.`,
   ].map(t => `<li>${t}</li>`).join(""));
 }
 
@@ -316,24 +335,27 @@ def page_data() -> dict:
                 bin_offset=trunc[f"{band}_bin_offset"][::STRIDE].tolist(),
                 rel=trunc[f"{band}_rel"][::STRIDE].tolist(),
                 ladder_points=trunc[f"{band}_ladder_points"].tolist(),
-                ladder_q=np.quantile(
-                    trunc[f"{band}_ladder_rel"], [0.16, 0.5, 0.84], axis=1
-                ).tolist(),
+                offset_q=trunc[f"{band}_offset_q"].tolist(),
             ),
         )
     order = np.argsort(tdi["f0"])[::STRIDE]
-    return rounded(
+    plotted = rounded(
         dict(
             bands=bands,
-            forward=forward,
             tdi=dict(
                 f0=tdi["f0"][order].tolist(),
                 rel=tdi["rel"][order].tolist(),
                 power_dev=tdi["power_dev"][order].tolist(),
+                f_edges=tdi["f_edges"].tolist(),
+                rel_q=tdi["rel_q"].tolist(),
             ),
-            sky_average={k: sky[k].tolist() for k in sky.files},
             reference_points=points["reference_points"],
+            blocks=points["blocks"],
         )
+    )
+    # the quoted numbers keep the digits their standard errors resolve
+    return plotted | dict(
+        forward=forward, sky_average={k: sky[k].tolist() for k in sky.files}
     )
 
 

@@ -9,36 +9,64 @@ import sys
 from pathlib import Path
 
 REPORT = Path(__file__).parents[1]
-
-
-def quantiles(values: list[float], qs=(0.05, 0.5, 0.95)) -> list[float]:
-    s = sorted(values)
-    return [s[min(len(s) - 1, int(q * len(s)))] for q in qs]
+VISIBLE_SNR = 7.0
 
 
 def summary(band: dict) -> dict:
-    """The numbers the tiles and the README quote."""
-    patch, fisher = band["patch"], band["fisher"]
-    sigma = [s["sigma"] for s in fisher]
-    loud = [s["sigma"] for s in fisher if s["snr"] >= 100]
-    path = band["path"]
-    i_1e3 = min(
-        range(len(path["one_minus_s"])),
-        key=lambda i: abs(path["one_minus_s"][i] - 1e-3),
-    )
+    """The numbers the tiles and the README quote, each estimate with its standard error."""
+    patch, stats, path = band["patch"], band["fisher_stats"], band["path"]
+    visible = stats["sigma"]["visible"]
+    shown = visible if visible["n"] else stats["sigma"]["all"]
+    i_1e3 = min(range(len(path["one_minus_s"])), key=lambda i: abs(path["one_minus_s"][i] - 1e-3))
     return dict(
         pairs=len(band["rope_periods"]),
         below_two_tokens=sum(p < 2 * patch for p in band["rope_periods"]),
         below_token=sum(p < patch for p in band["rope_periods"]),
         lattice_blind=sum(a < 0.05 and r <= 2 * patch for a, r in zip(band["lattice_alias"], band["rope_periods"])),
-        sigma=quantiles(sigma),
-        sigma_loud=quantiles(loud) if loud else None,
-        sigma_min=min(sigma),
-        below_finest=sum(s < band["freq_finest"] for s in sigma),
-        below_bf16=sum(s < band["bf16"]["noise_bf16"] for s in sigma),
-        sources=len(sigma),
-        path_1e3=dict(q50=path["q50"][i_1e3], q99=path["q99"][i_1e3]),
+        sigma=shown["q"],
+        sigma_se=shown["se"],
+        sigma_min=shown["min"],
+        below={name: value for name, value in visible["below"].items()},
+        visible=visible["n"],
+        visible_share=stats["visible_share"],
+        sources=stats["sources"],
+        windows=stats["windows"],
+        path_1e3={key: path[key][i_1e3] for key in ("q50", "se50", "q99", "se99")},
     )
+
+
+def count(n: int) -> str:
+    """A large count to three digits."""
+    return f"{n / 1e6:.3g} M" if n >= 1e6 else f"{n:,}"
+
+
+def means(bands: list[dict]) -> str:
+    """The closing list, every number from the record, subbands 1 to 5 in order."""
+    each = lambda form: " / ".join(form(b) for b in bands)
+    kernel, wide = bands[0]["kernel"], bands[-1]["kernel"]
+    first = bands[0]["summary"]
+    margins = [b["kernel"]["margin"] for b in bands]
+    centre = lambda m: m["own"][len(m["u"]) // 2] - m["other"][len(m["u"]) // 2]
+    pm = lambda value, se: f"{value:.3g} ± {se:.1g}"
+    seen = [b["summary"] for b in bands if b["summary"]["visible"]]
+    share = lambda s, name: s["below"][name]
+    items = [
+        f"<b>One set of periods, one kernel.</b> The {first['pairs']} RoPE periods are the same in every subband, 2 to {bands[0]['rope_periods'][-1]:.0f} bins, "
+        f"so the aligned kernel is too: half width {kernel['hwhm']:.1f} bins, first zero at {wide['first_zero']:.0f} bins, minimum {min(b['kernel']['min_k'] for b in bands):.2f}.",
+        f"<b>A source's own token wins.</b> At the token centre its margin over the best other token is {each(lambda b: format(centre(b['kernel']['margin']), '.2f'))}; "
+        f"it falls to {min(m['min'] for m in margins):.2f} at the edge between two tokens, by symmetry.",
+        f"<b>Visible sources need f0 finer than the kernel.</b> The median Fisher σ(f0) of sources with SNR ≥ {VISIBLE_SNR:.0f} is "
+        f"{each(lambda b: pm(b['summary']['sigma'][1], b['summary']['sigma_se'][1]) if b['summary']['visible'] else 'none visible')} bins; "
+        f"the share below the kernel's half width is {each(lambda b: format(share(b['summary'], 'kernel')[0], '.2%') if b['summary']['visible'] else 'none visible')}. "
+        f"The fine position comes from the Fourier features, finest period {bands[0]['freq_finest']:.3g} bins; "
+        f"{sum(share(s, 'finest')[2] for s in seen):,} of {count(sum(s['visible'] for s in seen))} visible widths are below it (smallest {min(s['sigma_min'] for s in seen):.2g}). "
+        f"bf16 position noise is {each(lambda b: format(b['bf16']['noise_bf16'], '.2e'))} bins.",
+        f"<b>Short periods alias across tokens.</b> {first['below_token']} of {first['pairs']} are shorter than a token and {first['below_two_tokens']} than two; "
+        f"{first['lattice_blind']} cannot tell data tokens apart.",
+        f"<b>Source positions come from x_t.</b> At 1 − t = 1e-3 the median position error is {each(lambda b: pm(b['summary']['path_1e3']['q50'], b['summary']['path_1e3']['se50']))} bins "
+        f"(99%: {each(lambda b: pm(b['summary']['path_1e3']['q99'], b['summary']['path_1e3']['se99']))}) for a prior draw as the target, whatever the posterior's width.",
+    ]
+    return "<ul>" + "".join(f"<li>{item}</li>" for item in items) + "</ul>"
 
 
 PAGE = r"""<!doctype html>
@@ -108,8 +136,8 @@ table.t th { color: var(--ink-2); font-weight: 600; }
 <main>
 <div id="err"></div>
 <h1>RoPE on the shared frequency axis</h1>
-<p class="sub">Data tokens and source tokens share one rotary axis: absolute frequency in Hz, shown here in bins from the window start. Every number below comes from the working-tree <code>LisaFlow</code>: its periods, its <code>source_bins</code>, the (cos, sin) it hands the backbone, and <code>mmdit.rotate</code>. The tokens themselves are in <a href="../data-tokens/data-tokens.html">data tokens</a>.</p>
-<div class="bar"><div><span class="k">Band</span><span class="seg" id="band"></span></div></div>
+<p class="sub">Data tokens and source tokens share one rotary axis: absolute frequency in Hz, shown here in bins from the window start. Every number below comes from the working-tree <code>LisaFlow</code>: its periods, its <code>source_bins</code>, the (cos, sin) it hands the backbone, and <code>one_way.rotate</code>. The tokens themselves are in <a href="../data-tokens/data-tokens.html">data tokens</a>.</p>
+<div class="bar"><div><span class="k">Subband</span><span class="seg" id="band"></span></div></div>
 <div class="tiles" id="tiles"></div>
 
 <div class="card">
@@ -156,7 +184,7 @@ table.t th { color: var(--ink-2); font-weight: 600; }
 
 <div class="card">
   <h2>How narrow are the posteriors the positions must resolve?</h2>
-  <p class="note">Fisher f0 standard deviation per source (four per window), in bins: marginal over the other seven parameters, with weak priors on log ḟ (the prior's conditional width) and the angles. Lines: the finest f0 Fourier period, the bf16 position noise, one bin and the token spacing.</p>
+  <p class="note">Fisher f0 standard deviation per source (the window's inferred ones), in bins: marginal over the other seven parameters, with weak priors on log ḟ (the prior's conditional width) and the angles. Dots: the sources of 64 prior windows. Curves: the median and 5–95% against SNR over every source drawn, in SNR bins holding at least 1000. Dashed lines: the finest f0 Fourier period, the bf16 position noise, one bin and the token spacing.</p>
   <div class="controls"><div><span class="k">Width</span><span class="seg" id="sigkind"></span></div></div>
   <div class="legend" id="lg-sigma"></div>
   <div id="p-sigma"></div><div class="tip"></div>
@@ -164,7 +192,7 @@ table.t th { color: var(--ink-2); font-weight: 600; }
 
 <div class="card">
   <h2>How far is the source position from the target along the path?</h2>
-  <p class="note">The source token's RoPE position comes from x_t, not the prediction. Along x_t = x1 + (1 − s)(x0 − x1), x0 and x1 two prior draws, this is |bins(x_t) − bins(x1)|.</p>
+  <p class="note">The source token's RoPE position comes from the noisy point x_t = (1 − t) z0 + t x1, through the guess x̂ = t x_t / (t² + (1 − t)²), x1's mean under a standard normal prior. Shown is |bins(x̂) − bins(x1)| over prior draws x1 and base draws z0; hover for the standard errors.</p>
   <div class="legend" id="lg-path"></div>
   <div id="p-path"></div><div class="tip"></div>
 </div>
@@ -177,7 +205,7 @@ table.t th { color: var(--ink-2); font-weight: 600; }
 <script>
 window.onerror = (msg, src, line) => { const e = document.getElementById("err"); e.style.display = "block"; e.textContent = `Script error: ${msg} (line ${line})`; };
 const D = __DATA__;
-const S = {band: "full", krange: "fine", sigkind: "sigma"};
+const S = {band: "band3", krange: "fine", sigkind: "sigma"};
 const marks = {};
 const esc = s => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 const B = () => D.bands[S.band];
@@ -189,7 +217,7 @@ function seg(id, items, key) {
   marks[key] = () => host.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === String(S[key]))));
   host.querySelectorAll("button").forEach(b => b.addEventListener("click", () => { S[key] = b.dataset.v; schedule(); }));
 }
-seg("band", [["narrow", "narrow"], ["full", "full"]], "band");
+seg("band", Object.keys(D.bands).map(b => [b, b.slice(4)]), "band");
 seg("krange", [["fine", "0–64 bins"], ["log", "whole window, log Δ"]], "krange");
 seg("sigkind", [["sigma", "marginal"], ["conditional", "f0 alone (1/√F)"]], "sigkind");
 
@@ -221,6 +249,8 @@ function frame(host, o) {
 }
 const line = (f, xs, ys, color, extra = "") => `<path d="${xs.map((x, i) => `${i ? "L" : "M"}${f.X(x).toFixed(1)},${f.Y(ys[i]).toFixed(1)}`).join("")}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" ${extra}/>`;
 const swatch = (color, dash = "") => `<svg width="24" height="10"><line x1="1" x2="23" y1="5" y2="5" stroke="${color}" stroke-width="2" ${dash ? `stroke-dasharray="${dash}"` : ""}/></svg>`;
+const pm = (v, e) => `${fmt(v)} ± ${fmt(e, 2)}`;
+const big = n => n >= 1e6 ? `${fmt(n / 1e6)} M` : n.toLocaleString("en");
 const dot = color => `<svg width="10" height="10"><circle cx="5" cy="5" r="4" fill="${color}"/></svg>`;
 
 function tiles() {
@@ -229,14 +259,15 @@ function tiles() {
     tile("RoPE pairs", `${s.pairs}`, `periods ${fmt(b.rope_periods[0])}–${fmt(b.rope_periods.at(-1))} bins, same for XS–XL (head dim ${b.sizes.B.head_dim})`),
     tile("Pairs finer than two tokens", `${s.below_two_tokens}`, `period < ${2 * b.patch} bins; ${s.below_token} below one token, ${s.lattice_blind} blind to the token lattice`),
     tile("Kernel half-width", `${fmt(k.hwhm)} bins`, `first zero ${fmt(k.first_zero)} bins, largest sidelobe ${fmt(k.sidelobe)} at ${fmt(k.sidelobe_at)}`),
-    tile("bf16 position noise", `${fmt(b.bf16.noise_bf16)} bins`, `float32 angles alone: ${fmt(b.bf16.noise_f32)} bins`),
-    tile("Fisher σ(f0), median", `${fmt(s.sigma[1])} bins`, `5–95%: ${fmt(s.sigma[0])}–${fmt(s.sigma[2])}; ${s.below_bf16} of ${s.sources} below the bf16 noise`),
+    tile("bf16 position noise", `${fmt(b.bf16.noise_bf16)} bins`, `± ${fmt(b.bf16.noise_bf16_se, 2)}; float32 q, k: ${fmt(b.bf16.noise_f32)} bins`),
+    tile("Fisher σ(f0), median", `${fmt(s.sigma[1])} bins`, `± ${fmt(s.sigma_se[1], 2)}; ${s.visible ? "sources with SNR ≥ 7" : "none reaches SNR 7: all sources"}; 5–95%: ${fmt(s.sigma[0])}–${fmt(s.sigma[2])}`),
+    tile("Visible sources (SNR ≥ 7)", `${fmt(100 * s.visible_share[0])}%`, `± ${fmt(100 * s.visible_share[1], 2)}%, of ${big(s.sources)} drawn in ${big(s.windows)} windows`),
   ].join("");
 }
 
 function positions() {
   const b = B(), p = b.positions, sb = b.source_bins, host = document.getElementById("p-pos");
-  document.getElementById("pos-note").innerHTML = `The (cos, sin) the XS flow hands <code>MMDiT.encode</code> and <code>decode</code> (backbone patched out), checked against absolute frequency (window start plus bins, over T) turned over each RoPE period. Data token n sits at its centre, ${b.patch}n + ${(b.patch - 1) / 2} bins; source s at <code>source_bins(x_t[s, 0], f)</code>. Over ${sb.windows} windows, <code>source_bins</code> matches f0·T − start from <code>flow_to_physical</code> to ${fmt(sb.max_err)} bins; a float32 x_f would quantise it in steps up to ${fmt(sb.f32_step)} bins (slope up to ${fmt(sb.max_slope)} bins per unit x_f), which is why it is computed before any cast. Largest captured-cosine error against that: data ${fmt(p.data_angle_err)}, sources ${fmt(p.source_angle_err)}.`;
+  document.getElementById("pos-note").innerHTML = `The (cos, sin) the XS flow hands <code>OneWayMMDiT</code> (backbone patched out), checked against absolute frequency (window start plus bins, over T) turned over each RoPE period. Data token n sits at its centre, ${b.patch}n + ${(b.patch - 1) / 2} bins; source s at <code>source_bins(x_t[s, 0], f)</code>. Over ${sb.windows} windows, <code>source_bins</code> matches f0·T − start from <code>flow_to_physical</code> to ${fmt(sb.max_err)} bins; a float32 x_f would quantise it in steps up to ${fmt(sb.f32_step)} bins (slope up to ${fmt(sb.max_slope)} bins per unit x_f), which is why it is computed before any cast. Largest captured-cosine error against that: data ${fmt(p.data_angle_err)}, sources ${fmt(p.source_angle_err)}.`;
   const W = Math.max(320, host.clientWidth), H = 110, l = 16, r = 16, X = v => l + v / b.window_bins * (W - l - r);
   let svg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" role="img" aria-label="token positions">`;
   svg += `<rect x="${X(0)}" y="20" width="${X(b.guard) - X(0)}" height="50" fill="var(--band)"/><rect x="${X(b.window_bins - b.guard)}" y="20" width="${X(b.window_bins) - X(b.window_bins - b.guard)}" height="50" fill="var(--band)"/>`;
@@ -261,7 +292,7 @@ function ladder() {
   const X = v => l + (Math.log10(v) - Math.log10(lo)) / (Math.log10(hi) - Math.log10(lo)) * (W - l - r);
   let svg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" role="img" aria-label="period ladder">`;
   decades(lo, hi).forEach(v => svg += `<line x1="${X(v)}" x2="${X(v)}" y1="${top - 8}" y2="${H - 34}" stroke="var(--grid)"/><text x="${X(v)}" y="${H - 20}" text-anchor="middle">${sup(v)}</text>`);
-  svg += `<rect x="${X(s.sigma[0])}" y="${top - 8}" width="${X(s.sigma[2]) - X(s.sigma[0])}" height="${H - 34 - top + 8}" fill="var(--band)" data-tip="${esc(`<b>Fisher σ(f0), 5–95%</b><br>${fmt(s.sigma[0])}–${fmt(s.sigma[2])} bins`)}"/>`;
+  svg += `<rect x="${X(s.sigma[0])}" y="${top - 8}" width="${X(s.sigma[2]) - X(s.sigma[0])}" height="${H - 34 - top + 8}" fill="var(--band)" data-tip="${esc(`<b>Fisher σ(f0) of ${s.visible ? "visible" : "all"} sources, 5–95%</b><br>${pm(s.sigma[0], s.sigma_se[0])} to ${pm(s.sigma[2], s.sigma_se[2])} bins`)}"/>`;
   const refs = [
     [b.patch, "token", "4 3"], [b.half_width.low, "Doppler ½w low", "2 3"], [b.half_width.high, "Doppler ½w high", "2 3"], [b.window_bins, "window", "4 3"],
   ];
@@ -274,7 +305,7 @@ function ladder() {
   });
   svg += `<text x="${(l + W - r) / 2}" y="${H - 4}" text-anchor="middle">period [bins]</text>`;
   host.innerHTML = svg + "</svg>";
-  document.getElementById("lg-ladder").innerHTML = rows.slice(0, 4).map(([n, , c]) => `<span>${swatch(c)}${n.replace(", band low", "")}</span>`).join("") + `<span>${swatch("var(--ref)", "4 3")}token, window</span><span>${swatch("var(--ref)", "2 3")}Doppler half-width at the band edges</span>`;
+  document.getElementById("lg-ladder").innerHTML = rows.slice(0, 4).map(([n, , c]) => `<span>${swatch(c)}${n}</span>`).join("") + `<span>${swatch("var(--ref)", "4 3")}token, window</span><span>${swatch("var(--ref)", "2 3")}Doppler half-width at the subband edges</span>`;
 }
 
 function kernel() {
@@ -322,13 +353,13 @@ function lattice() {
 
 function stair() {
   const b = B(), q = b.bf16, st = q.stair, host = document.getElementById("p-stair");
-  document.getElementById("bf16-note").innerHTML = `Random rms-normalised q, k (head dim ${2 * b.rope_periods.length}) at random positions, rotated in float32 as <code>mmdit.rotate</code> does, then cast to bf16 (the default backbone) and dotted with float32 accumulation, against an exact float64 rotation. Logit error rms ${fmt(q.err_bf16)} over a logit-slope rms of ${fmt(q.slope_rms)} per bin makes a position noise of <b>${fmt(q.noise_bf16)} bins</b> under bf16 and ${fmt(q.noise_f32)} bins with float32 q, k. The plot shifts one query by ±0.01 bins.`;
+  document.getElementById("bf16-note").innerHTML = `${big(q.pairs)} random rms-normalised bf16 q, k (head dim ${2 * b.rope_periods.length}) at random positions, turned by <code>one_way.rotate</code> (which casts cos and sin to bf16) and dotted with float32 accumulation, against an exact float64 rotation of the same q, k; on CPU. Logit error rms ${fmt(q.err_bf16)} over a logit-slope rms of ${fmt(q.slope_rms)} per bin makes a position noise of <b>${pm(q.noise_bf16, q.noise_bf16_se)} bins</b> (${fmt(q.noise_bf16_jit)} with the rotation jitted), ${fmt(q.noise_bf16_after)} if only the rotated q, k are rounded, and ${fmt(q.noise_f32)} with float32 q, k. The plot shifts one query by ±0.01 bins.`;
   const all = st.f32.concat(st.bf16, st.exact), lo = Math.min(...all), hi = Math.max(...all), pad = (hi - lo) * 0.08 || 1e-3;
   const f = frame(host, {x: [st.delta[0], st.delta.at(-1)], y: [lo - pad, hi + pad], xt: [-0.01, -0.005, 0, 0.005, 0.01], yt: [lo, (lo + hi) / 2, hi], yfmt: v => v.toFixed(4), xlabel: "query shift [bins]", ylabel: "logit", label: "bf16 staircase", H: 260});
   let s = f.s + line(f, st.delta, st.exact, "var(--ref)", 'stroke-dasharray="4 3"') + line(f, st.delta, st.f32, "var(--s1)") + line(f, st.delta, st.bf16, "var(--s2)");
   for (let i = 0; i < st.delta.length; i += 8) s += `<rect x="${f.X(st.delta[i]) - 4}" y="${f.M.t}" width="8" height="${f.H - f.M.t - f.M.b}" fill="transparent" data-tip="${esc(`<b>shift ${st.delta[i].toFixed(4)} bins</b><br>exact ${st.exact[i].toFixed(5)}<br>float32 ${st.f32[i].toFixed(5)}<br>bf16 ${st.bf16[i].toFixed(5)}`)}"/>`;
   host.innerHTML = s + "</svg>";
-  document.getElementById("lg-stair").innerHTML = `<span>${swatch("var(--ref)", "4 3")}exact (float64)</span><span>${swatch("var(--s1)")}float32 q, k</span><span>${swatch("var(--s2)")}bf16 q, k</span>`;
+  document.getElementById("lg-stair").innerHTML = `<span>${swatch("var(--ref)", "4 3")}exact (float64)</span><span>${swatch("var(--s1)")}float32 q, k</span><span>${swatch("var(--s2)")}bf16 q, k, as src rotates</span>`;
 }
 
 function sigma() {
@@ -341,20 +372,23 @@ function sigma() {
   let s = f.s;
   refs.forEach(([v, name, c], i) => s += `<line x1="${f.M.l}" x2="${f.W - f.M.r}" y1="${f.Y(v)}" y2="${f.Y(v)}" stroke="${c}" stroke-dasharray="4 3"/><text class="lbl" x="${f.W - f.M.r - 4}" y="${f.Y(v) - 4}" text-anchor="end">${name} ${fmt(v)}</text>`);
   F.forEach(p => s += `<circle cx="${f.X(p.snr)}" cy="${f.Y(p[key])}" r="3.5" fill="var(--s1)" stroke="var(--surface)" stroke-width="1" data-tip="${esc(`<b>SNR ${p.snr.toFixed(1)}</b>, f0 ${(p.f0 * 1e3).toFixed(4)} mHz<br>marginal σ ${fmt(p.sigma)} bins<br>f0 alone ${fmt(p.conditional)} bins<br>σ(log ḟ) ${fmt(p.sigma_log_fdot)}`)}"/>`);
+  const curves = b.fisher_stats[key].by_snr, inside = curves.snr.map((x, i) => i).filter(i => curves.snr[i] >= xlo && curves.snr[i] <= xhi);
+  [0, 1, 2].forEach(j => s += line(f, inside.map(i => curves.snr[i]), inside.map(i => curves.q[j][i]), "var(--ink)", j === 1 ? "" : 'stroke-dasharray="7 3"'));
+  inside.forEach(i => s += `<circle cx="${f.X(curves.snr[i])}" cy="${f.Y(curves.q[1][i])}" r="5" fill="var(--ink)" stroke="var(--surface)" stroke-width="2" data-tip="${esc(`<b>SNR ${fmt(curves.snr[i])}</b>, ${big(curves.n[i])} sources<br>median ${pm(curves.q[1][i], curves.se[1][i])} bins<br>5% ${pm(curves.q[0][i], curves.se[0][i])}<br>95% ${pm(curves.q[2][i], curves.se[2][i])}`)}"/>`);
   host.innerHTML = s + "</svg>";
-  document.getElementById("lg-sigma").innerHTML = `<span>${dot("var(--s1)")}source (${F.length})</span><span>${swatch("var(--s3)", "4 3")}finest f0 Fourier period</span><span>${swatch("var(--s2)", "4 3")}bf16 position noise</span><span>${swatch("var(--ref)", "4 3")}1 bin, one token</span>`;
+  document.getElementById("lg-sigma").innerHTML = `<span>${dot("var(--s1)")}source (${F.length})</span><span>${swatch("var(--ink)")}median of ${big(b.fisher_stats.sources)}</span><span>${swatch("var(--ink)", "7 3")}5%, 95%</span><span>${swatch("var(--s3)", "4 3")}finest f0 Fourier period</span><span>${swatch("var(--s2)", "4 3")}bf16 position noise</span><span>${swatch("var(--ref)", "4 3")}1 bin, one token</span>`;
 }
 
 function path() {
   const b = B(), p = b.path, host = document.getElementById("p-path"), s0 = b.summary;
   const all = p.q50.concat(p.q99).filter(v => v > 0);
   const ylo = Math.max(1e-9, Math.min(...all, s0.sigma[0]) / 2), yhi = Math.max(...all) * 2;
-  const f = frame(host, {x: [p.one_minus_s[0], 1], y: [ylo, yhi], logx: true, logy: true, xt: decades(p.one_minus_s[0], 1), yt: decades(ylo, yhi), xfmt: sup, yfmt: sup, xlabel: "1 − s", ylabel: "|bins(x_t) − bins(x1)|", label: "path position error"});
+  const f = frame(host, {x: [p.one_minus_s[0], 1], y: [ylo, yhi], logx: true, logy: true, xt: decades(p.one_minus_s[0], 1), yt: decades(ylo, yhi), xfmt: sup, yfmt: sup, xlabel: "1 − t", ylabel: "|bins(x̂) − bins(x1)|", label: "path position error"});
   let s = f.s;
   [[b.patch, "token"], [s0.sigma[1], "median σ(f0)"]].forEach(([v, n]) => s += `<line x1="${f.M.l}" x2="${f.W - f.M.r}" y1="${f.Y(v)}" y2="${f.Y(v)}" stroke="var(--ref)" stroke-dasharray="4 3"/><text class="lbl" x="${f.M.l + 4}" y="${f.Y(v) - 4}">${n} ${fmt(v)}</text>`);
   const cl = v => Math.max(v, ylo);
   [["q50", "var(--s1)", "median"], ["q90", "var(--s3)", "90%"], ["q99", "var(--s2)", "99%"]].forEach(([k, c]) => s += line(f, p.one_minus_s, p[k].map(cl), c));
-  p.one_minus_s.forEach((x, i) => s += `<rect x="${f.X(x) - 5}" y="${f.M.t}" width="10" height="${f.H - f.M.t - f.M.b}" fill="transparent" data-tip="${esc(`<b>1 − s = ${x.toExponential(1)}</b><br>median ${fmt(p.q50[i])}, 90% ${fmt(p.q90[i])}, 99% ${fmt(p.q99[i])} bins`)}"/>`);
+  p.one_minus_s.forEach((x, i) => s += `<rect x="${f.X(x) - 5}" y="${f.M.t}" width="10" height="${f.H - f.M.t - f.M.b}" fill="transparent" data-tip="${esc(`<b>1 − t = ${x.toExponential(1)}</b><br>median ${pm(p.q50[i], p.se50[i])}<br>90% ${pm(p.q90[i], p.se90[i])}<br>99% ${pm(p.q99[i], p.se99[i])} bins`)}"/>`);
   host.innerHTML = s + "</svg>";
   document.getElementById("lg-path").innerHTML = `<span>${swatch("var(--s1)")}median</span><span>${swatch("var(--s3)")}90%</span><span>${swatch("var(--s2)")}99%</span>`;
 }
@@ -383,26 +417,15 @@ render();
 </html>
 """
 
-MEANS_HTML = """
-<ul>
-<li><b>Attention places a source to about one token.</b> The aligned kernel has a half width of 2.4 bins on narrow and 4.4 on full, and its first zero is at 17 and 43 bins. Sources in visible windows are loud (median SNR 1.6 narrow, 7.2 full), so their Fisher widths in f0 are narrow: a median 0.36 bins (narrow) and 0.090 (full), 5–95% 0.11–0.82 and 0.036–0.40. All 256 sources per band are narrower than the kernel's half width, and 250 narrow and 256 full are under one bin.</li>
-<li><b>Fine f0 is needed by most sources.</b> The finest f0 period is 1/64 bin and no Fisher width is below it (minimum 0.056 narrow, 0.020 full). bf16 position noise is 2.2e-3 (narrow) and 2.4e-3 (full) bins, also under every width.</li>
-<li><b>A source's own token wins.</b> Its margin over the best other token is 0.82 on narrow and 0.70 on full at the token centre, and it falls to a tie only at the token edge. The kernel goes negative past its first zero (down to -0.30 and -0.38).</li>
-<li><b>Many rope pairs are shorter than a token</b> (14 of 32 narrow, 11 full), and 18 and 14 are under two tokens, so they alias across data tokens; 4 narrow and 2 full pairs have a period that divides the patch.</li>
-<li><b>Source positions come from x_t; on full the path error exceeds the median Fisher width.</b> At 1-s = 1e-3 the median position error is 0.11 bins (99%: 0.35) on full and 0.028 (0.086) on narrow; the median Fisher width is 0.36 (narrow) and 0.090 (full) bins.</li>
-</ul>
-"""
-
-
 def main() -> None:
     name = sys.argv[1] if len(sys.argv) > 1 else "rope.json"
     data = json.loads((REPORT / "data" / name).read_text())
     for band in data["bands"].values():
         band["summary"] = summary(band)
-    for name, band in data["bands"].items():
-        print(name, json.dumps(band["summary"]))
+    for label, band in data["bands"].items():
+        print(label, json.dumps(band["summary"]))
         print(
-            name,
+            label,
             "kernel",
             {
                 k: band["kernel"][k]
@@ -420,21 +443,22 @@ def main() -> None:
             band["kernel"]["margin"]["min"],
         )
         print(
-            name,
+            label,
             "bf16",
             {k: v for k, v in band["bf16"].items() if k != "stair"},
             "source_bins",
             band["source_bins"],
         )
         print(
-            name,
+            label,
             "half_width",
             band["half_width"],
         )
-    page = PAGE.replace("__MEANS__", MEANS_HTML).replace(
+    page = PAGE.replace("__MEANS__", means(list(data["bands"].values()))).replace(
         "__DATA__", json.dumps(data, separators=(",", ":"))
     )
-    out = REPORT / "frequency-rope.html"
+    # any other record (the smoke run's) gets its page beside it
+    out = REPORT / "frequency-rope.html" if name == "rope.json" else (REPORT / "data" / name).with_suffix(".html")
     out.write_text(page)
     print(f"wrote {out} ({len(page) / 1024:.0f} KiB)")
 

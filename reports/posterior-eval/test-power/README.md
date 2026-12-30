@@ -1,5 +1,7 @@
 # Test power: the size and power of `canna.lisa.validate`'s tests on an exact null and known errors (2026-10-30)
 
+**2026-12-27:** The page's numbers are the toy setting, which has no band and stays valid; the run setting now takes a subband and has to be run on a trained five-subband run.
+
 ## Takeaways
 
 - **The rank tests hold their size.** On an exact null they reject in 2-9% of the 50
@@ -82,11 +84,11 @@ From the repo root after `source slurm/<cluster>.env`; the run setting needs the
 
 ```bash
 sbatch $CANNA_SBATCH_CPU reports/posterior-eval/test-power/scripts/power.sbatch toy
-sbatch $CANNA_SBATCH_GPU --gres=gpu:1 --time=03:00:00 --mem=32G reports/posterior-eval/test-power/scripts/power.sbatch <run> LISA_ODE_STEPS=128
+sbatch $CANNA_SBATCH_GPU --gres=gpu:1 --time=03:00:00 --mem=32G reports/posterior-eval/test-power/scripts/power.sbatch <run> <band> LISA_ODE_STEPS=128
 ```
 
 A run job checks out the run's commit (`slurm/run-src.sh`) and writes
-`data/<run>-<ode_steps>.json`; on Unity add `"--constraint=sm_75|sm_80|sm_86|sm_89|sm_90"`
+`data/<run>-<ode_steps>-band<b>.json`; on Unity add `"--constraint=sm_75|sm_80|sm_86|sm_89|sm_90"`
 (the autotuner crashes on sm_52). Each job finishes by rebuilding the page. To rebuild the page
 alone (stdlib only):
 

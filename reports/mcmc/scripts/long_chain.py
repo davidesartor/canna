@@ -4,6 +4,7 @@ import argparse
 import sys
 from pathlib import Path
 
+import jax.numpy as jnp
 import numpy as np
 from einops import rearrange
 from jaxtyping import Float
@@ -12,18 +13,19 @@ REPORT = Path(__file__).parents[1]
 from joint_mcmc import TEMPS
 
 from canna.lisa import config as run_config
-from canna.lisa.injections import eval_injections, sort_by_f0
+from canna.lisa.injections import eval_injections, prior_precision, sort_by_snr
 from canna.lisa.mcmc import (
     COLUMNS,
     Window,
     cache_dir,
     chain_file,
+    chained_sources,
     fold,
     make_window,
     problem_id,
     sample_chains,
 )
-from canna.lisa.problem import LisaGB
+from canna.lisa.problem import LisaGB, subband_problems
 
 CONVERGENCE = REPORT.parents[1] / "outputs" / "mcmc" / "convergence"
 TRACES = CONVERGENCE / "traces"
@@ -33,14 +35,14 @@ BENCH = CONVERGENCE / "bench"
 def fold_trace(
     problem: LisaGB, window: Window, physical: Float[np.ndarray, "W T S 8"]
 ) -> tuple[Float[np.ndarray, "W T S 8"], Float[np.ndarray, "S 8"]]:
-    """Physical draws -> COLUMNS coordinates (sources by f0 as the truth's, folded), as float32 offsets from the truth."""
+    """Physical draws -> COLUMNS coordinates (sources by falling snr as the truth's, folded), as float32 offsets from the truth."""
     truth, n_sources = window.truth, window.truth.shape[0]
     true = np.stack(
         [fold(truth[s][None], truth[s], problem.t_obs)[0] for s in range(n_sources)]
     )
     out = np.empty(physical.shape, np.float32)
     for w in range(physical.shape[0]):
-        ordered = np.asarray(sort_by_f0(physical[w]))
+        ordered = np.asarray(sort_by_snr(problem, jnp.asarray(physical[w]), window.f))
         folded = np.stack(
             [fold(ordered[:, s], truth[s], problem.t_obs) for s in range(n_sources)],
             axis=1,
@@ -52,6 +54,7 @@ def fold_trace(
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="long_chain", description=__doc__)
+    parser.add_argument("--band", type=int, default=5, help="the subband")
     parser.add_argument("--injection", type=int, required=True, help="eval injection")
     parser.add_argument("--seed", type=int, default=0, help="chain seed")
     parser.add_argument("--iterations", type=int, default=400_000)
@@ -75,16 +78,20 @@ def main() -> int:
     assert args.chunk % args.thin == 0, "--thin must divide --chunk"
 
     config = run_config.load()
-    problem = LisaGB(**config.problem)
+    problem = subband_problems(config.n_sources, **config.problem)[args.band]
     directory = cache_dir(problem, config.seed, args.root)
     path = chain_file(directory, args.injection, args.seed)
     if path.exists() and not args.force:
         print(f"{path}: saved already", flush=True)
         return 0
 
-    window = make_window(problem, eval_injections(problem, config.seed), args.injection)
+    injections = eval_injections(problem, config.seed)
+    n_sources = chained_sources(problem, injections)[args.injection]
+    assert n_sources, "this injection gets no chain (mcmc.chained_sources)"
+    prior_prec = prior_precision(problem, config.seed)
+    window = make_window(problem, injections, args.injection, n_sources, prior_prec)
     print(
-        f"{config.name} injection {args.injection} seed {args.seed}: window SNR {window.window_snr:.1f},"
+        f"{config.name} subband {args.band} injection {args.injection} seed {args.seed}:"
         f" sources SNR {np.round(window.snr, 1)}; {args.iterations} iterations, thin {args.thin},"
         f" {args.nwalker} walkers x {len(args.temps)} temps -> {path}",
         flush=True,
@@ -111,7 +118,6 @@ def main() -> int:
         truth_folded=true,
         truth=window.truth,
         snr=window.snr,
-        window_snr=window.window_snr,
         injection=args.injection,
         f=float(window.f),
         columns=np.array(COLUMNS),
@@ -122,6 +128,7 @@ def main() -> int:
         temps=np.asarray(args.temps),
         chain_seed=args.seed,
         config=config.name,
+        band=args.band,
         problem_id=problem_id(problem, config.seed),
     )
     pending.replace(path)

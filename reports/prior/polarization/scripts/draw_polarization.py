@@ -1,7 +1,7 @@
-"""Draw the orientation prior per band and measure the helicity chart: angles, z±, round trips, degeneracies, Fisher.
+"""Draw the inferred sources' orientations per subband and measure the helicity chart: angles, z±, round trips, degeneracies, Fisher.
 
 Run from the repo root (JAX: a job, not the login node):
-    uv run --frozen python reports/prior/polarization/scripts/draw_polarization.py reports/prior/polarization/data/polarization.json [windows]
+    uv run --frozen python reports/prior/polarization/scripts/draw_polarization.py reports/prior/polarization/data/polarization.json [windows] [seconds]
 """
 
 import json
@@ -14,19 +14,38 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
+from einops import rearrange
+from jaxtyping import Array, Float, Int
 
-from canna.lisa import config
 from canna.lisa.chart import flow_to_physical, physical_to_flow
-from canna.lisa.problem import LisaGB, amplitude_unit, sample_f, window_power
-from canna.lisa.simulator import clean_signal, sample_physical, source_snrs
+from canna.lisa.config import Config
+from canna.lisa.problem import LisaGB, amplitude_unit, subband_problems, window_power
+from canna.lisa.simulator import (
+    clean_signal,
+    sample_physical,
+    sample_scene,
+    sample_window,
+    source_snrs,
+    window_quantile,
+)
 
-BANDS = ("narrow", "full")
-WINDOWS = 8192
+# iid windows: the checks, the examples and the scatter
+WINDOWS = 16384
+# per subband, for the stratified pass behind every distribution
+SECONDS = 80.0
+MIN_BLOCKS = 16
+BLOCK_WINDOWS = 2048
+# fine bins per histogram: a multiple of every plotted bin count
+FINE_BINS = 48 * 256
+GROUPS = 32
+TAIL = 0.999
 BINS = 48
 QUANTILES = [0.01, 0.16, 0.5, 0.84, 0.99]
 Z_NAMES = ["Re z+", "Im z+", "Re z-", "Im z-"]
 SCATTER = 1500
-CHECK_SOURCES = 256
+CHECK_SOURCES = 16384
+SCATTER_SOURCES = 256
+CHUNK = 256
 POLE_GAPS = [1e-2, 1e-3, 1e-6, 1e-9, 0.0]
 FISHER_GAPS = [1e-1, 1e-2, 1e-3, 1e-4, 1e-5]
 TEST_VECTORS = 12
@@ -35,10 +54,10 @@ TAU = 2 * math.pi
 
 
 def draw(problem: LisaGB, key: jax.Array) -> dict:
-    """One window of the prior, as the old prior page drew it (same keys, same seed)."""
+    """One training window: the sources to infer in their slots' order, with their snr over the instrument."""
     key_f, key_p = jr.split(key)
-    f = sample_f(problem, key_f)
-    p = sample_physical(problem, key_p, f)
+    f = sample_window(problem, key_f)
+    p = sample_scene(problem, key_p, f).p
     return dict(
         f=f,
         p=p,
@@ -78,6 +97,17 @@ def spread(values: np.ndarray) -> dict:
 
 def wrap(angle):
     return (angle + math.pi) % TAU - math.pi
+
+
+def chunked(fn):
+    """fn over the leading axis of its arguments, CHUNK at a time."""
+    return jax.jit(lambda *args: jax.lax.map(lambda a: fn(*a), args, batch_size=CHUNK))
+
+
+def group_se(values: np.ndarray, statistic=np.nanmedian) -> float:
+    """Batch-means standard error of a statistic over GROUPS consecutive groups."""
+    parts = [statistic(part) for part in np.array_split(values, GROUPS)]
+    return float(np.std(parts, ddof=1) / math.sqrt(GROUPS))
 
 
 def mismatch(problem: LisaGB, pa, pb, f):
@@ -126,6 +156,15 @@ def corr_of(fisher_matrix: np.ndarray, i: int, j: int) -> tuple[float, float]:
     except np.linalg.LinAlgError:
         c = np.full_like(f, np.nan)
     return float(-f[i, j]), float(c[i, j])
+
+
+def marginal_std(fisher_matrix: np.ndarray, i: int) -> float:
+    """Marginal standard deviation of i; NaN where the matrix is singular in float64."""
+    try:
+        variance = np.linalg.inv(normalized(fisher_matrix))[i, i] / fisher_matrix[i, i]
+    except np.linalg.LinAlgError:
+        return math.nan
+    return math.sqrt(variance) if variance > 0 else math.nan
 
 
 def condition(fisher_matrix: np.ndarray) -> float:
@@ -291,12 +330,244 @@ def orientation(problem: LisaGB, d: dict) -> dict:
     )
 
 
+MOMENTS = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
+MOMENTS += ["log_amp", "sin_iota", "psi", "phi0", "rp", "rm", "ap", "am"]
+
+
+def observables(problem: LisaGB, f, p, x, unit) -> dict[str, Float[Array, "..."]]:
+    """Every histogrammed quantity of a block of windows, as orientation() defines them."""
+    psi, iota, phi0 = p[..., 5], p[..., 6], p[..., 7]
+    s = jnp.sin(iota)
+    radius = jnp.hypot(x[..., 4::2], x[..., 5::2])
+    mod = jnp.sinh(radius)
+    arg = jnp.arctan2(x[..., 5::2], x[..., 4::2])
+    back = jax.vmap(partial(flow_to_physical, problem))(x, f)
+    branch = jnp.round(((back[..., 5] - psi) % TAU) / (math.pi / 2)).astype(int) % 4
+    obs = {f"x{k}": x[..., k] for k in range(8)}
+    obs |= dict(
+        sin_iota=s,
+        iota=iota,
+        psi=psi,
+        phi0=phi0,
+        log_amp=jnp.log10(p[..., 2] / unit[:, None]),
+        rp=radius[..., 0],
+        rm=radius[..., 1],
+        ap=arg[..., 0],
+        am=arg[..., 1],
+        log_zp=jnp.log10(mod[..., 0]),
+        log_zm=jnp.log10(mod[..., 1]),
+        log_ratio=jnp.log10(mod[..., 0] / mod[..., 1]),
+        stokes_v=(mod[..., 1] ** 2 - mod[..., 0] ** 2)
+        / (mod[..., 1] ** 2 + mod[..., 0] ** 2),
+        axis_ratio=jnp.abs(mod[..., 1] - mod[..., 0]) / (mod[..., 1] + mod[..., 0]),
+        abs_z=jnp.abs(x[..., 4:]),
+        back_psi=back[..., 5],
+        back_phi0=back[..., 7],
+    )
+    checks = dict(
+        axis_ratio_check=jnp.abs(obs["axis_ratio"] - 2 * jnp.abs(s) / (1 + s**2)),
+        split_check=jnp.abs(
+            (jnp.sqrt(mod[..., 1]) - jnp.sqrt(mod[..., 0]))
+            / (jnp.sqrt(mod[..., 1]) + jnp.sqrt(mod[..., 0]))
+            - s
+        ),
+        branch_phi0_offset=jnp.abs(
+            wrap(back[..., 7] - phi0 - (branch % 2) * math.pi)
+        ),
+        psi_centred_max=wrap(back[..., 5]),
+        psi_centred_min=-wrap(back[..., 5]),
+        abs_z_max=obs["abs_z"],
+    )
+    return obs, checks, jnp.bincount(branch.ravel(), length=4)
+
+
+def fine_counts(v: Float[Array, "..."], lo: float, hi: float) -> Int[Array, " B"]:
+    """Counts of v on FINE_BINS equal bins of [lo, hi], np.histogram's edge convention."""
+    inside = (v >= lo) & (v <= hi)
+    index = jnp.clip(((v - lo) / (hi - lo) * FINE_BINS).astype(int), 0, FINE_BINS - 1)
+    index = jnp.where(inside, index, FINE_BINS)
+    return jnp.zeros(FINE_BINS + 1, int).at[index.ravel()].add(1)[:-1]
+
+
+def stratified_block(problem: LisaGB, ranges: tuple, key: jax.Array) -> dict:
+    """One independent replicate: BLOCK_WINDOWS windows stratified in the window density."""
+    key_u, key_p = jr.split(key)
+    u = (jnp.arange(BLOCK_WINDOWS) + jr.uniform(key_u, (BLOCK_WINDOWS,))) / BLOCK_WINDOWS
+
+    def window(args):
+        u_i, key_i = args
+        f = window_quantile(problem, u_i)
+        p = sample_scene(problem, key_i, f).p
+        return f, p, physical_to_flow(problem, p, f), amplitude_unit(problem, f)
+
+    f, p, x, unit = jax.lax.map(
+        window, (u, jr.split(key_p, BLOCK_WINDOWS)), batch_size=CHUNK
+    )
+    obs, checks, branches = observables(problem, f, p, x, unit)
+    v = rearrange(jnp.stack([obs[k] for k in MOMENTS]), "v w s -> v (w s)")
+    return dict(
+        counts={(k, lo, hi): fine_counts(obs[k], lo, hi) for k, lo, hi in ranges},
+        n=v.shape[1],
+        first=v.sum(1),
+        second=v @ v.T,
+        branches=branches,
+        maxima={k: c.max() for k, c in checks.items()},
+    )
+
+
+def quantile_of(counts: np.ndarray, lo: float, hi: float, q) -> np.ndarray:
+    cdf = np.concatenate([[0], np.cumsum(counts)]) / counts.sum()
+    return np.interp(q, cdf, np.linspace(lo, hi, counts.size + 1))
+
+
+def moments_of(n, first: np.ndarray, second: np.ndarray):
+    """Std and correlation matrix of the MOMENTS variables from their sums."""
+    mean = first / n
+    cov = second / n - np.outer(mean, mean)
+    std = np.sqrt(np.diag(cov))
+    return mean, std, cov / np.outer(std, std)
+
+
+def rebinned(counts: np.ndarray, bins: int) -> np.ndarray:
+    return rearrange(counts, "(b k) -> b k", b=bins).sum(1)
+
+
+def targets(part: dict) -> list:
+    """Every histogram of orientation() and degeneracy() with the observable it counts."""
+    hel = part["helicity"]
+    names = dict(
+        physical=["log_amp", "sin_iota", "psi", "phi0"],
+        polar=["rp", "rm", "ap", "am"],
+        cartesian=["x4", "x5", "x6", "x7"],
+    )
+    angle_names = ["psi", "sin_iota", "phi0", "iota"]
+    hel_names = ["log_zp", "log_zm", "log_amp", "log_ratio"]
+    hel_names += ["stokes_v", "axis_ratio", "ap", "am"]
+    out = list(zip(part["physical"]["orientation"].values(), angle_names))
+    out += list(zip(hel.values(), hel_names))
+    out += [(z["hist"], f"x{4 + k}") for k, z in enumerate(part["flow"])]
+    out += [(r["hist"], k) for r, k in zip(part["radius"], ["rp", "rm"])]
+    for system, keys in names.items():
+        out += list(zip(part["systems"][system]["hists"], keys))
+    return out
+
+
+def scalars(counts: dict, spans: dict, n, first, second) -> dict:
+    """The quoted statistics of one block, or of all of them."""
+    share = lambda name, a, b: counts[name][a:b].sum() / counts[name].sum()
+    _, std, corr = moments_of(n, first, second)
+    edge = FINE_BINS // 8
+    out = dict(
+        pole_share=share("sin_iota", 0, edge) + share("sin_iota", -edge, None),
+        negative_sin_share=share("sin_iota", 0, FINE_BINS // 2),
+        z_minus_larger_share=share("log_ratio", 0, FINE_BINS // 2),
+        axis_ratio_median=quantile_of(counts["axis_ratio"], *spans["axis_ratio"], 0.5),
+        abs_z_tail=quantile_of(counts["abs_z"], *spans["abs_z"], TAIL),
+        max_corr=np.abs(corr[:8, :8] - np.eye(8)).max(),
+    )
+    out |= {f"std{k}": std[k] for k in range(8)}
+    out |= {f"rms_{k}": math.sqrt(second[i, i] / n) for k, i in (("rp", 12), ("rm", 13))}
+    return {k: float(v) for k, v in out.items()}
+
+
+def accumulate(problem: LisaGB, part: dict, returned: dict, seconds: float) -> dict:
+    """Replace every distribution of `part` and `returned` with stratified blocks drawn for `seconds`."""
+    hists = targets(part)
+    hists += [(returned["returned_psi"], "back_psi"), (returned["returned_phi0"], "back_phi0")]
+    spans = {}
+    ranges = []
+    for h, name in hists:
+        key = (name, float(h["edges"][0]), float(h["edges"][-1]))
+        ranges.append(key)
+        spans.setdefault(name, key[1:])
+    r_max = float(part["systems"]["polar"]["hists"][0]["edges"][-1])
+    spans["abs_z"] = (0.0, 1.2 * r_max)
+    ranges.append(("abs_z", *spans["abs_z"]))
+    block = jax.jit(partial(stratified_block, problem, tuple(dict.fromkeys(ranges))))
+
+    start = time.perf_counter()
+    blocks = []
+    while len(blocks) < MIN_BLOCKS or time.perf_counter() - start < seconds:
+        key = jr.fold_in(jr.key(2), len(blocks))
+        blocks.append(jax.tree.map(np.asarray, block(key)))
+    total = lambda field: np.sum([b[field] for b in blocks], axis=0)
+    counts = {k: sum(b["counts"][k] for b in blocks) for k in blocks[0]["counts"]}
+    n, first, second = total("n"), total("first"), total("second")
+    by_name = lambda c: {name: c[(name, *span)] for name, span in spans.items()}
+    per_block = [
+        scalars(by_name(b["counts"]), spans, b["n"], b["first"], b["second"])
+        for b in blocks
+    ]
+    root = math.sqrt(len(blocks))
+    values = scalars(by_name(counts), spans, n, first, second)
+    se = {k: float(np.std([s[k] for s in per_block], ddof=1) / root) for k in values}
+
+    # counts, their standard errors over blocks, and the references rescaled to the new total
+    for (h, name), key in zip(hists, ranges):
+        bins = len(h["counts"])
+        fine = counts[key]
+        coarse = rebinned(fine, bins)
+        fractions = np.stack([rebinned(b["counts"][key], bins) / b["n"] for b in blocks])
+        if "reference" in h:
+            old_total = sum(h["counts"]) + h["outside"]
+            h["reference"] = (np.asarray(h["reference"]) * n / old_total).tolist()
+        h["counts"] = coarse.tolist()
+        h["outside"] = int(n - coarse.sum())
+        h["se"] = (fractions.std(0, ddof=1) / root * n).tolist()
+
+    mean, std, corr = moments_of(n, first, second)
+    levels = lambda name: quantile_of(counts[(name, *spans[name])], *spans[name], QUANTILES)
+    for k, z in enumerate(part["flow"]):
+        z |= dict(mean=float(mean[4 + k]), std=float(std[4 + k]))
+        z["quantiles"] = levels(f"x{4 + k}").tolist()
+    for k, (name, i) in enumerate((("rp", 12), ("rm", 13))):
+        r = part["radius"][k]
+        r |= dict(mean=float(mean[i]), std=float(std[i]), rms=values[f"rms_{name}"])
+        r["quantiles"] = levels(name).tolist()
+    part["flow_std"] = std[:8].tolist()
+    part["corr"] = corr[:8, :8].tolist()
+    for system, index in (
+        ("physical", [8, 9, 10, 11]),
+        ("polar", [12, 13, 14, 15]),
+        ("cartesian", [4, 5, 6, 7]),
+    ):
+        part["systems"][system]["corr"] = corr[np.ix_(index, index)].tolist()
+
+    maxima = {k: max(float(b["maxima"][k]) for b in blocks) for k in blocks[0]["maxima"]}
+    part["axis_ratio_check"] = maxima["axis_ratio_check"]
+    part["split_check"] = maxima["split_check"]
+    part["abs_z_max"] = maxima["abs_z_max"]
+    returned["branch_counts"] = total("branches").tolist()
+    returned["branch_phi0_offset"] = maxima["branch_phi0_offset"]
+    returned["returned_psi_centred"] = [-maxima["psi_centred_min"], maxima["psi_centred_max"]]
+    return dict(
+        values=values,
+        se=se,
+        tail_level=TAIL,
+        blocks=len(blocks),
+        windows=len(blocks) * BLOCK_WINDOWS,
+        sources=int(n),
+    )
+
+
+def iid_check(part: dict, d: dict) -> dict:
+    """The same statistics from the iid windows, to hold against the stratified pass."""
+    s = np.sin(d["p"][..., 6])
+    return dict(
+        pole_share=float(np.mean(np.abs(s) > 0.75)),
+        pole_share_se=group_se(np.mean(np.abs(s) > 0.75, axis=1), np.mean),
+        axis_ratio_median=float(np.median(2 * np.abs(s) / (1 + s**2))),
+        std4=part["flow"][0]["std"],
+        std4_se=group_se(d["x"][..., 4], np.std),
+    )
+
+
 def round_trip(problem: LisaGB, d: dict) -> dict:
     """physical -> flow -> physical over every prior source, in float64 and from a float32 flow output."""
     f, p, x = (jnp.asarray(d[k]) for k in ("f", "p", "x"))
     back_of = jax.jit(jax.vmap(partial(flow_to_physical, problem)))
     flow_of = jax.jit(jax.vmap(partial(physical_to_flow, problem)))
-    signal = jax.jit(jax.vmap(partial(mismatch, problem)))
+    signal = chunked(partial(mismatch, problem))
     n = min(CHECK_SOURCES, p.shape[0])
 
     def errors(back, x_back) -> dict:
@@ -311,6 +582,10 @@ def round_trip(problem: LisaGB, d: dict) -> dict:
             -1,
         )
         mis = np.asarray(signal(p[:n], jnp.asarray(back[:n]), f[:n]))
+        # jaxgb centres each response on rint(f0 T): an f0 a rounding away from a half bin moves it
+        moved = np.any(
+            np.rint(back[:n, :, 0] * problem.t_obs) != np.rint(pn[:n, :, 0] * problem.t_obs), axis=-1
+        )
         return dict(
             f0=float(np.max(np.abs(back[..., 0] / pn[..., 0] - 1))),
             fdot=float(np.max(np.abs(back[..., 1] / pn[..., 1] - 1))),
@@ -344,6 +619,9 @@ def round_trip(problem: LisaGB, d: dict) -> dict:
             signal_max=float(mis.max()),
             signal_median=float(np.median(mis)),
             signal_sources=int(n),
+            signal_p999=float(np.quantile(mis, TAIL)),
+            moved_response_windows=int(moved.sum()),
+            signal_max_same_response=float(mis[~moved].max()),
         )
 
     back64 = back_of(x, f)
@@ -381,7 +659,7 @@ def degeneracy(problem: LisaGB, d: dict) -> dict:
     """The four (psi, phi0) with one signal, the branch flow_to_physical returns, and the poles' surviving phase."""
     f, p, x = (jnp.asarray(d[k]) for k in ("f", "p", "x"))
     n = min(CHECK_SOURCES, p.shape[0])
-    signal = jax.jit(jax.vmap(partial(mismatch, problem)))
+    signal = chunked(partial(mismatch, problem))
     flow_of = jax.jit(jax.vmap(partial(physical_to_flow, problem)))
     base = p[:n, :1]
 
@@ -457,23 +735,17 @@ def phase_reference(problem: LisaGB, d: dict) -> dict:
         ],
         axis=-1,
     )
-    out = {}
+    out, std_phis = {}, {}
     for name, middle in (("start", False), ("middle", True)):
         th = theta.at[:, 7].add(-shift) if middle else theta
         fm = np.asarray(
-            jax.jit(
-                jax.vmap(
-                    lambda a, b: fisher(
-                        problem, partial(angles_to_p, problem, middle=middle), a, b
-                    )
-                )
+            chunked(
+                partial(fisher, problem, partial(angles_to_p, problem, middle=middle))
             )(th, f[:n])
         )
         pairs = np.array([[*corr_of(m, 0, 7), *corr_of(m, 1, 7)] for m in fm])
         # std from the normalized inverse: fdot barely moves the narrow band's signal
-        std_phi = np.sqrt(
-            np.array([np.linalg.inv(normalized(m))[7, 7] / m[7, 7] for m in fm])
-        )
+        std_phi = np.array([marginal_std(m, 7) for m in fm])
         marginal = pairs[np.isfinite(pairs[:, 1]), 1]
         out[name] = dict(
             f0_phi_conditional=hist(pairs[:, 0], -1, 1),
@@ -484,13 +756,19 @@ def phase_reference(problem: LisaGB, d: dict) -> dict:
             fdot_phi_marginal_median=float(np.nanmedian(pairs[:, 3])),
             singular=int(np.sum(~np.isfinite(pairs[:, 1]) | ~np.isfinite(std_phi))),
             phi_std_median=float(np.nanmedian(std_phi)),
-            phi_std=std_phi.tolist(),
+            phi_std=std_phi[:SCATTER_SOURCES].tolist(),
+            se=dict(
+                f0_phi_conditional_median=group_se(pairs[:, 0]),
+                f0_phi_marginal_median=group_se(pairs[:, 1]),
+                fdot_phi_conditional_median=group_se(pairs[:, 2]),
+                fdot_phi_marginal_median=group_se(pairs[:, 3]),
+                phi_std_median=group_se(std_phi),
+            ),
         )
-    out["phi_std_ratio_median"] = float(
-        np.nanmedian(
-            np.array(out["start"]["phi_std"]) / np.array(out["middle"]["phi_std"])
-        )
-    )
+        std_phis[name] = std_phi
+    ratio = std_phis["start"] / std_phis["middle"]
+    out["phi_std_ratio_median"] = float(np.nanmedian(ratio))
+    out["phi_std_ratio_se"] = group_se(ratio)
     out["sources"] = int(n)
 
     # the shift itself and what float32 arithmetic would make of it
@@ -546,6 +824,7 @@ def singularity(problem: LisaGB, d: dict) -> dict:
         warped = jnp.stack([re, im], -1) * (jnp.arcsinh(r) / r)[:, None]
         return flow(warped.ravel())
 
+    fishers = [jax.jit(partial(fisher, problem, to_p, f=f)) for to_p in (angles, helicity, flow)]
     rows = []
     z_fishers = []
     for s in grid:
@@ -553,11 +832,8 @@ def singularity(problem: LisaGB, d: dict) -> dict:
         x = physical_to_flow(problem, p[None], f)[0]
         r = jnp.hypot(x[4::2], x[5::2])
         z = (jnp.stack([x[4::2], x[5::2]], -1) * (jnp.sinh(r) / r)[:, None]).ravel()
-        fa = np.asarray(
-            fisher(problem, angles, jnp.stack([jnp.log(p0[2]), s, p0[5], p0[7]]), f)
-        )
-        fz = np.asarray(fisher(problem, helicity, z, f))
-        fx = np.asarray(fisher(problem, flow, x[4:], f))
+        thetas = (jnp.stack([jnp.log(p0[2]), s, p0[5], p0[7]]), z, x[4:])
+        fa, fz, fx = (np.asarray(fn(theta)) for fn, theta in zip(fishers, thetas))
         z_fishers.append(fz)
         rows.append(
             dict(
@@ -596,21 +872,20 @@ def singularity(problem: LisaGB, d: dict) -> dict:
     )
 
 
-def test_vectors(cfg) -> dict:
-    """The chart at phase_reference='start' on a few sources, for the page's JS copy of it to check itself against."""
-    problem = LisaGB(**{**cfg.problem, "phase_reference": "start"})
+def test_vectors(problem: LisaGB) -> dict:
+    """The chart on a few sources, phi0 at mid-observation, for the page's JS copy of it to check itself against."""
     key_f, key_p = jr.split(jr.key(1))
-    f = sample_f(problem, key_f)
-    p = jnp.concat(
-        [
-            sample_physical(problem, k, f)
-            for k in jr.split(key_p, TEST_VECTORS // problem.n_sources)
-        ]
-    )
+    f = sample_window(problem, key_f)
+    windows = math.ceil(TEST_VECTORS / problem.n_sources)
+    sample = jax.jit(partial(sample_physical, problem))
+    p = jnp.concat([sample(k, f) for k in jr.split(key_p, windows)])[:TEST_VECTORS]
     p = p.at[:2, 6].set(jnp.arcsin(jnp.array([1 - 1e-4, -(1 - 1e-4)])))
-    x = physical_to_flow(problem, p, f)
-    back = flow_to_physical(problem, x, f)
+    x = jax.jit(partial(physical_to_flow, problem))(p, f)
+    back = jax.jit(partial(flow_to_physical, problem))(x, f)
     unit = amplitude_unit(problem, f)
+    t = problem.t_obs
+    middle = lambda q: q.at[:, 7].add(-math.pi * (q[:, 0] * t + q[:, 1] * t**2 / 4))
+    p, back = middle(p), middle(back)
     rows = []
     for pi, xi, bi in zip(np.asarray(p), np.asarray(x), np.asarray(back)):
         rows.append(
@@ -648,16 +923,15 @@ def test_vectors(cfg) -> dict:
     return dict(rows=rows, ellipse_identity=worst)
 
 
-def main(out: str, windows: int) -> None:
+def main(out: str, windows: int, budget: float) -> None:
     device = jax.devices()[0]
     print(f"device: {device.device_kind}  x64: {jax.config.jax_enable_x64}", flush=True)
     result = dict(device=device.device_kind, windows=windows, bands={})
-    for band in BANDS:
-        cfg = config.load(f"{band}-B")
-        problem = LisaGB(**cfg.problem)
+    for i, problem in subband_problems(Config().n_sources).items():
+        band = f"band{i}"
         start = time.perf_counter()
         d = jax.lax.map(
-            partial(draw, problem), jr.split(jr.key(0), windows), batch_size=256
+            partial(draw, problem), jr.split(jr.key(0), windows), batch_size=CHUNK
         )
         d = {k: np.asarray(v) for k, v in jax.block_until_ready(d).items()}
         seconds = {"draw": time.perf_counter() - start}
@@ -668,7 +942,8 @@ def main(out: str, windows: int) -> None:
             problem=dict(
                 n_sources=problem.n_sources,
                 t_obs=problem.t_obs,
-                phase_reference=problem.phase_reference,
+                f0_range=list(problem.f0_range),
+                response_points=problem.response_points,
             ),
         )
         for name, fn in (
@@ -677,16 +952,30 @@ def main(out: str, windows: int) -> None:
             ("degeneracy", lambda: degeneracy(problem, d)),
             ("phase", lambda: phase_reference(problem, d)),
             ("singularity", lambda: singularity(problem, d)),
-            ("test_vectors", lambda: test_vectors(cfg)),
+            ("test_vectors", lambda: test_vectors(problem)),
+            (
+                "stratified",
+                lambda: accumulate(problem, b, b["degeneracy"], budget),
+            ),
         ):
             start = time.perf_counter()
             part = fn()
             seconds[name] = time.perf_counter() - start
             if name == "orientation":
                 b.update(part)
+                iid = iid_check(part, d)
             else:
                 b[name] = part
             print(f"{band}: {name} in {seconds[name]:.1f} s", flush=True)
+        st = b["stratified"]
+        st["iid"] = iid
+        b["windows"], b["sources"] = st["windows"], st["sources"]
+        print(
+            f"{band}: {st['blocks']} blocks, {st['windows']} windows; "
+            + ", ".join(f"{k} {v:.5g}+-{st['se'][k]:.2g}" for k, v in st["values"].items()),
+            flush=True,
+        )
+        print(f"{band}: iid {iid}", flush=True)
         b["seconds"] = seconds
         rt, ph, dg = b["round_trip"], b["phase"], b["degeneracy"]
         print(
@@ -704,4 +993,8 @@ def main(out: str, windows: int) -> None:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else WINDOWS)
+    main(
+        sys.argv[1],
+        int(sys.argv[2]) if len(sys.argv) > 2 else WINDOWS,
+        float(sys.argv[3]) if len(sys.argv) > 3 else SECONDS,
+    )

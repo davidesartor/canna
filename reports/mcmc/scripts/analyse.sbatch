@@ -1,10 +1,10 @@
 #!/bin/bash
 # Burn-in, kept length and thinning from the saved long chains (analyse_convergence.py beside this file),
-# on CPU, once every task of long_chain.sbatch has saved its trace: the recommendation to data/convergence/summary.json,
-# the curves to data/convergence/curves.npz; then export.sbatch refreshes the traces the page shows. Submit from the repo root:
+# on CPU, once every task of long_chain.sbatch has saved its trace: the recommendation to data/convergence-band<b>/summary.json,
+# the curves to data/convergence-band<b>/curves.npz. Submit from the repo root:
 #     source slurm/unity.env
-#     sbatch $CANNA_SBATCH_CPU reports/mcmc/scripts/analyse.sbatch narrow-B --bench --windows 15
-#     sbatch $CANNA_SBATCH_CPU --dependency=afterok:<chains job id> reports/mcmc/scripts/analyse.sbatch narrow-B
+#     sbatch $CANNA_SBATCH_CPU reports/mcmc/scripts/analyse.sbatch B --band 5 --bench --windows <j>
+#     sbatch $CANNA_SBATCH_CPU --dependency=afterok:<chains job id> reports/mcmc/scripts/analyse.sbatch B --band 5 --windows <j> <j> <j> <j>
 # LISA_<FIELD> variables pass through and must match the chains'.
 
 #SBATCH --job-name=canna-mcmc-convergence-analyse

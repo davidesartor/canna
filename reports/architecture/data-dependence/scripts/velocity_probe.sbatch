@@ -1,6 +1,6 @@
 #!/bin/bash
 # Velocity probe of a run's checkpoint (velocity_probe.py beside this file), then the page
-# (build_page.py). The record goes to reports/architecture/data-dependence/data/velocity-probe/<tag>.json
+# (build_page.py). The record goes to reports/architecture/data-dependence/data/velocity-probe/<tag>-band<b>.json
 # (tag defaults to <run>; the page's probe card shows every record); it runs on the commit
 # the run trained at (slurm/run-src.sh),
 # with the run's own eval settings (stray LISA_* variables are cleared; a third argument `training`
@@ -36,6 +36,5 @@ fi
 echo "host      : $(hostname)"
 echo "job       : ${SLURM_JOB_ID:-none}"
 echo "date      : $(date)"
-OUT="$HERE/data/velocity-probe/${2:-$LISA_RUN}.json"
-uv run "${EXTRA[@]}" --frozen python "$HERE/scripts/velocity_probe.py" "$OUT"
+uv run "${EXTRA[@]}" --frozen python "$HERE/scripts/velocity_probe.py" "${2:-$LISA_RUN}"
 uv run --frozen --no-sync python "$HERE/scripts/build_page.py"

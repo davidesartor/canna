@@ -1,5 +1,7 @@
 # Data-space checks: do re-simulated draws reproduce the data? (2026-10-30)
 
+**2026-12-27:** Numbers from the 2026-10-30 mock flows of the old narrow and full bands (src at 8310cb3); the probe now reads a run's per-band eval dirs, and the page has to be redone on a trained five-subband run and on new mocks.
+
 ## Takeaways
 
 - **Mocks only, no run yet** (src at 8310cb3). Run rows drop in once a run has an eval of the current layout; the `dusty-otter-narrow-XS` files of 2026-10-24 stay in `data/` but are filtered out of the page.
@@ -35,9 +37,9 @@ From the repo root after `source slurm/unity.env`, CPU only (the job also rebuil
     sbatch $CANNA_SBATCH_CPU reports/posterior-eval/data-space-checks/scripts/data_space_checks.sbatch mocks-full full reports/posterior-eval/mock-flows/data/full/{fisher,wide,narrow,biased,prior,phases-prior,loud-floor}
 A run is added the same way (`--smoke` marks a pipeline test):
 
-    sbatch $CANNA_SBATCH_CPU reports/posterior-eval/data-space-checks/scripts/data_space_checks.sbatch <run>-narrow-B narrow outputs/runs/<run>/eval/<tag>
+    sbatch $CANNA_SBATCH_CPU reports/posterior-eval/data-space-checks/scripts/data_space_checks.sbatch <run>-32-band3 band3 outputs/runs/<run>/eval/<tag>/band3
 
-Each job takes 15 s to 1.5 min. The page alone (stdlib only): `uv run --frozen python reports/posterior-eval/data-space-checks/scripts/build_page.py`. A run's band is the `<band>` argument; a setting name containing a run name should end in the ODE steps, like the siblings.
+Each job takes 15 s to 1.5 min. The page alone (stdlib only): `uv run --frozen python reports/posterior-eval/data-space-checks/scripts/build_page.py`. A run's band is the `<band>` argument; a setting name containing a run name should end in the ODE steps and band, like the siblings.
 
 ## Data
 

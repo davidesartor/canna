@@ -1,5 +1,7 @@
 # MCMC reference: the joint chains the flow is scored against (updated 2026-11-19)
 
+**2026-12-27:** The chains and data are of the old bands (narrow with 2, 4 and 8 sources, full with 4, 8 and 16); every reference has to be rerun on the five subbands' eval windows. `joint_mcmc`, `long_chain`, `analyse_convergence` and `label_free_widths` take `--band`; the other scripts here still match the old data only.
+
 The paper's reference posteriors are joint MCMC chains over all sources of each eval window, one reference per band
 and source count. Their settings, health, convergence, cost and the Fisher cross-check are in the paper's
 appendices (`app:mcmc`, `app:fisher`, `app:results-mcmc`); this folder holds the data and the scripts behind them.

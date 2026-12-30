@@ -1,45 +1,42 @@
-# The LisaGB prior: f₀, ḟ and A (2026-11-02, full-B up to 16 mHz)
+# The LisaGB prior: f₀, ḟ and A (2026-12-29, five subbands)
 
 (log₁₀ f₀, log₁₀ ḟ, log₁₀ A) is one Gaussian fitted to the double white dwarfs of a galaxy catalogue.
-A window holds 4 sources from the Gaussian inside it. The catalogue's window centre follows its f₀
-marginal (`sample_f`, k = 0 on the page); `LisaGB.visible_snr = k` (`sample_window`) centres it by
-about p(f₀) P(SNR ≥ k | f₀) instead, and the sources stay the catalogue's. Training uses k = 7. The
-page's slider shows the windows at each k.
+A window holds every source of a 9,000,000-source galaxy that falls near it; the flow infers the loudest
+S = 4 / 32 / 64 / 32 / 4 of its interior (subbands 1 to 5, edges 0.4 / 0.76 / 1.6 / 3.1 / 7.5 / 16 mHz),
+ranked by SNR over the instrument and the unresolved sources, and the rest stay in the data. Every SNR quoted
+here is over the instrument alone. Window centres follow one broken power law in f₀
+(peak at 3.2 mHz, falling by e over 0.15 in ln f below and 0.3 above), shared linearly between neighbours over a ×1.1 overlap.
 
 ## Takeaways
 
-- **The draws follow the catalogue.**
-  - At k = 0 the drawn means sit within 0.0057 (narrow-B) and 0.0028 (full-B) stds of the catalogue Gaussian
-    truncated to the band. The contours overlap.
-  - 3.7% of the catalogue lies in narrow-B, 1–3 mHz.
-- **Almost every source is invisible.**
-  - 15.83% of narrow-B sources and 0.84% of full-B ones reach SNR 7.
-  - 65.43% and 98.47% of windows hold none, so for them the flow's best answer is the prior.
-  - The conditional mean A reaches the SNR-7 amplitude from 1.93 mHz.
-- **The visible sources sit at the top of the band, where the catalogue's windows rarely go.**
-  - Half the full-B windows hold a visible source only from about 1.56 mHz.
-  - The upper half of the band in log f₀ gets 2.08% of the catalogue's windows: hence training's
-    k = 7 window prior.
-- **The cut moves windows to where sources are visible; it does not make them visible.**
-  - At k = 7, 78.0% of full-B windows hold a source at SNR ≥ 7 (catalogue 1.53%), narrow-B 77.0%
-    (34.57%). These include the 10% of training windows `sample_window` draws log-uniform over the band
-    (`UNIFORM_WINDOWS`).
-- **ḟ matters only in full-B.**
-  - 0.07% of full-B sources drift by more than a bin over the observation (narrow-B 0%).
-  - Every response still fits: the widest spans 114 of 128 bins (narrow-B 56 of 64).
-- **What the flow is given is a unit normal, at every cut.**
-  - Per source in f₀ order, z = (x − μ) / σ in the prior's frame (`chart.prior_moments`), the frame
-    the network starts from; the flow transports its N(0, 1) base to it.
-  - At SNR ≥ 7 (full-B) all eight z have std 0.985 to 1.01, and 0.02% of z± lies beyond ±5 (a
-    unit normal: 6e-5%).
-  - The cut moves the median full-B source from 10^−1.88 to 10^0.65 amplitude units, and the
-    prior's frame follows it.
-- **The window weights are approximate, and the resampling stays healthy.**
-  - Their prior mass P(SNR ≥ k) runs under the uncut draws' share, the more so at high k: 0.69% vs
-    0.84% at SNR 7 and 0.14% vs 0.23% at SNR 20 (full-B); narrow-B 15.41% vs 15.83% at SNR 7.
-    Each candidate scores one sky and orientation, alone and at the mean ḟ.
-  - At k = 7 full-B keeps a median ESS / M of 0.19 (5% quantile 0.14), about 12 of the 64 candidates;
-    narrow-B 0.64 (0.57).
+| subband | S | share of windows [%] | slots at SNR ≥ 7 [%] | windows with none [%] | median SNR of a slot | mean log₁₀ A at fixed f₀, against the galaxy's [scatters] |
+|---|---|---|---|---|---|---|
+| 1 | 4 | 0.002 | 0.553 ± 0.001 | 97.849 ± 0.005 | 2.836 | +2.511 |
+| 2 | 32 | 0.35 | 45.00 ± 0.02 | 1.75 ± 0.02 | 6.693 | +1.106 |
+| 3 | 64 | 28.0 | 27.62 ± 0.02 | 0.004 ± 0.002 | 1.327 | −3.480 |
+| 4 | 32 | 67.9 | 29.72 ± 0.03 | 6.55 ± 0.05 | 1.199 | −4.352 ± 0.002 |
+| 5 | 4 | 3.7 | 5.77 ± 0.02 | 80.75 ± 0.06 | 0.876 | −6.828 ± 0.003 |
+
+± is one standard error. All quoted shares of slots and windows are good to ±0.07 percentage points, the mean
+offsets to ±0.003 scatters, the z stds to ±0.004, and the median SNR to ±0.001. The share
+of windows is computed, not sampled.
+
+- **Most windows are in subbands 3 and 4.** Subband 1 gets 1 window in 41,000.
+- **What the flow must infer changes from subband to subband.** Subband 3 almost always holds visible sources
+  (17.68 ± 0.01 per window on average). In subbands 1 and 5 most windows hold none, so the best answer there is
+  the prior over the loudest sources.
+- **The inferred sources are not a fair draw of the galaxy.**
+  - Picking the loudest of many raises A, and ḟ with it: +1.80 / +0.80 / +0.02 / 0.00 / 0.00 scatters.
+  - In subbands 3 to 5 there are too few loud sources, so faint ones fill the remaining slots: 63.7%, 68.2%
+    and 94.2% of all slots have A below the amplitude unit, about SNR 1.
+- **Ranking by SNR picks poles.** |sin ι| > 0.75 for 73.7 / 48.8 / 25.4 / 25.0 / 25.0% of the slots, against
+  25% of the galaxy.
+- **z is not a unit normal in the prior's frame.** The std of the four z± coordinates is 1.10 (1), 1.18 (2),
+  0.63 (3), 0.57 (4) and 0.26 (5); the other four stay within 0.93–1.05. The 99.99% quantile of |z| is
+  10.7 to 11.0 (±0.1).
+- **ḟ matters in the upper subbands.** 0 / 0 / 0.0054 / 20.6 / 99.99% of the slots drift by more than a bin
+  over the observation. 99.9% of full responses span at most 28 / 40 / 60 / 128 / 450 bins; R cuts their faint
+  edges, and the [response-span report](../response-span/README.md) measures the SNR² that costs.
 
 ## The prior
 
@@ -51,76 +48,62 @@ page's slider shows the windows at each k.
   - log₁₀ ḟ has slope 3.481 per dex and residual std 0.180;
   - log₁₀ A has slope 0.481 and residual std 0.250;
   - the two residuals correlate at r = 0.720.
+- 17.9 / 6.35 / 0.91 / 0.10 / 0.0022% of the galaxy lies in subbands 1 to 5.
 - `physics.SOURCE_MEAN` and `SOURCE_COVARIANCE` hold the fit.
 
 ## What the page shows
 
-[f0-fdot-amplitude.html](f0-fdot-amplitude.html), hand-written JS with a band picker and a k slider
-(hash state `#band=…&k=…`). Every card below shows the draws at the slider's cut, k = 0 being the
-catalogue prior. The nav links the other prior pages.
+[f0-fdot-amplitude.html](f0-fdot-amplitude.html), hand-written JS with a subband picker (hash state
+`#band=band3`). The nav links the other prior pages. Hovers and tiles carry the standard errors.
 
-1. **The joint prior, as training draws it.**
-   - A corner of the three log parameters, with each pair as a smoothed density outlined at 1σ and
-     2σ.
-   - Dashed: the catalogue's Gaussian truncated to the band. The visible sources are dots.
-   - Below: the fit's parameters and conditionals.
-2. **Which windows hold a source the data see?**
-   - Top: where the window centres fall.
-   - Bottom: per centre bin, the share of windows with at least n sources at SNR ≥ 7, and the share
-     of single sources.
-3. **What the flow is given.** z = (x − μ) / σ of each chart coordinate in the prior's frame, against
-   the flow's N(0, 1) base; hover for each std and its share beyond ±5.
-4. **What the cut does.**
-   - The SNR, sin ι and galactic latitude of the cut draws against the uncut ones.
-   - Per f₀ bin, the prior mass P(SNR ≥ k | f₀) from the window weights against the uncut draws'
-     share, and per window-centre bin the sampler's effective sample size over its M candidates.
-   - A table of every k: prior mass, ESS / M, the windows with a source at SNR ≥ k, the share at
-     SNR ≥ 7. Clicking a row moves the slider.
-5. **What this means:** the takeaways, computed from the data.
+- **The sources the flow infers, against the galaxy:** a corner of the three log parameters, as densities
+  outlined at 1σ and 2σ. Dashed: galaxy sources at the same f₀. The visible sources are dots.
+- **How many of the inferred sources do the data see?** Against the window centre; good to ±8.1 percentage
+  points per bin (the worst is a sparse bin of subband 3).
+- **What the flow is given:** z = (x − μ) / σ of each chart coordinate in the prior's frame
+  (`chart.prior_moments`), against N(0, 1).
+- **What ranking by SNR selects:** the SNR of each slot and sin ι.
+- **What this means:** the takeaways, computed from the data.
 
 ## Method
 
-- [`draw_f0_fdot_amplitude.py`](scripts/draw_f0_fdot_amplitude.py) runs under
-  [`f0-fdot-amplitude.sbatch`](scripts/f0-fdot-amplitude.sbatch). It draws 8192 windows per band
-  from `jr.split(jr.key(0), 8192)`, the keys every prior subreport uses, on
-  `LisaGB(**config.load("<band>-B").problem)`.
-- Per source it records the parameters, `source_snrs`, z in the prior's frame and `amplitude_unit`,
-  plus the prior's curves.
-- The catalogue contours come from a million numpy draws of the fitted Gaussian, truncated to the band.
-- The SNR-7 amplitude is 7 · `amplitude_unit`(f₀) / √⟨κ²⟩, with κ = SNR / (A / unit) averaged over
-  the draws.
-- The sky average C(f₀) = ⟨ρ²⟩ at A = `amplitude_unit`(f₀), for the paper's noise and chart appendices:
-  - 8192 orientations, the same at each of 16 log-spaced f₀, each source alone and monochromatic in
-    the window centred on it;
-  - under an isotropic and the galactic sky, with C_low the mean below 1.5 mHz (narrow-B isotropic
-    3.19 ± 0.02, galactic 3.36 ± 0.02) and the ratio C(f₀) / C_low paired over the same orientations.
-- The cut (`simulator.sample_window`) draws M = 64 log-uniform candidate f₀ (`VISIBLE_WINDOWS`),
-  each with one prior sky and orientation, alone and monochromatic at the mean ḟ in the window
-  centred on it. It picks one by p(f₀) over their density times P(SNR ≥ k | f₀, them) = Φ(−cut), cut
-  being where SNR = k falls in log₁₀ A given f₀, in stds, and centres the window on it. The 4 sources
-  are then drawn from the catalogue inside the window, as at k = 0.
-  - `window_weights` repeats the candidates on the sampler's own key and asserts it picks the same
-    centres. The prior mass reweights their Φ(−cut) by p(f₀); ESS / M is the resample's.
-- The cut runs at k ∈ {1, 2, 3, 5, 7, 10, 15, 20} on the first 4096 windows' keys; the weights are
-  recomputed on the first 1024 of them.
-- The draws ran in job 66525774, 6.5 min on 8 CPUs, at `2643615` with `src/` dirty (this narrow-band change).
+- [`draw_f0_fdot_amplitude.py`](scripts/draw_f0_fdot_amplitude.py) draws windows with `window_quantile` at
+  stratified quantiles, then `sample_scene`, which draws the galaxy around the window and returns its loudest
+  S. Counts and sums are accumulated on the GPU: 3,670,016 / 360,448 / 114,688 / 114,688 / 303,104 windows in
+  subbands 1 to 5.
+- The standard errors are batch means over 32 independent groups of windows. Quantiles are read from fine
+  histograms (0.005 dex for SNR).
+- The slot SNR quantiles are good to ±4.3% (medians to ±2.7%). The noisiest are in subband 4, where a slot is
+  loud in some windows and faint in the rest, so a quantile can fall between the two modes.
+- As a check, 8192 independent windows per subband (`jr.split(jr.key(0), 8192)`, saved source by source)
+  agree with the stratified ones: the slot quantiles differ by at most 3.5 standard errors, every other
+  statistic by at most 3.5.
+- The galaxy's contours integrate the fitted Gaussian over (ḟ, A) at the f₀ of the inferred sources.
+- The sky average C(f₀) = ⟨ρ²⟩ at A = `amplitude_unit`(f₀), for the paper's noise and chart appendices, uses
+  65,536 orientations, the same at each of 32 log-spaced f₀, each source alone and monochromatic in the window
+  centred on it, under an isotropic and the galactic sky. Its low-f₀ value is 3.205 ± 0.008 (isotropic) and
+  3.378 ± 0.008 (galactic); it rises to 1.261 and 1.258 times that (±0.0001) at 16 mHz.
+- The draws ran in job 4127180 on one GTX 1080 Ti, 12 min, at `f54696c` plus the SNR over the instrument alone.
 
 ## How to rebuild
 
 From the repo root:
 
 ```bash
-# redraw and rebuild (CPU, about 6 min)
-sbatch --partition=cpu,cpu-preempt --account=pi_mehuber_umass_edu --qos=normal reports/prior/f0-fdot-amplitude/scripts/f0-fdot-amplitude.sbatch
+# redraw and rebuild (one GTX 1080 Ti, about 10 min)
+sbatch -p gpu,gpu-preempt --account=pi_mehuber_umass_edu --qos=normal --gres=gpu:1080_ti:1 reports/prior/f0-fdot-amplitude/scripts/f0-fdot-amplitude.sbatch
 # rebuild the page only (login node is fine)
 uv run --frozen python reports/prior/f0-fdot-amplitude/scripts/build_page.py
 ```
 
 ## Data
 
-`data/` (gitignored, about 7 min to regenerate):
+`data/` (gitignored):
 
-- `narrow.npz` and `full.npz`: per source, the parameters, SNR, z and window centre;
-- `narrow-cut.npz` and `full-cut.npz`: the same at every k, stacked on a leading axis, plus the cut's
-  candidates' f₀, `log_mass` and `ess` for the weight windows;
-- `f0-fdot-amplitude.json`: the prior, its curves, per-band summaries and the sky average C(f₀).
+- `band1.npz` to `band5.npz`: 8192 windows per subband, per slot the parameters, SNR, z, drift, span and
+  window centre;
+- `band1-counts.npz` to `band5-counts.npz`: the histograms and sums of the stratified windows, per batch, and a
+  sample of visible sources;
+- `f0-fdot-amplitude.json`: the prior, its curves, the subbands, every quoted statistic with its standard
+  error, each subband's share of the windows, and the sky average C(f₀);
+- `narrow*.npz` and `full*.npz`: draws of the two retired bands, which some paper scripts still read.

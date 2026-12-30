@@ -1,4 +1,4 @@
-"""Write mock-flows.html from data/<band>/<mock>/mock.json: what each mock is and whether the ladder behaves as designed.
+"""Write mock-flows.html from data/band<b>/<mock>/mock.json: what each mock is and whether the ladder behaves as designed.
 
 Stdlib only; run from the repo root:
     python reports/posterior-eval/mock-flows/scripts/build_page.py
@@ -13,11 +13,11 @@ MOCKS = ("fisher", "wide", "narrow", "biased", "prior", "phases-prior", "loud-fl
 
 def main() -> None:
     data = {}
-    for band in ("narrow", "full"):
+    for band in range(1, 6):
         records = [
             json.loads(path.read_text())
             for mock in MOCKS
-            if (path := REPORT / "data" / band / mock / "mock.json").exists()
+            if (path := REPORT / "data" / f"band{band}" / mock / "mock.json").exists()
         ]
         if records:
             data[band] = records
@@ -66,6 +66,7 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-nu
 th, td { padding: 4px 6px; text-align: right; border-bottom: 1px solid var(--grid); white-space: nowrap; }
 th:first-child, td:first-child { text-align: left; }
 th { color: var(--ink-2); font-weight: 600; }
+#t-what th { text-align: left; }
 td.desc { white-space: normal; text-align: left; color: var(--ink-2); max-width: 70ch; }
 td.good { color: var(--good); } td.bad { color: var(--bad); font-weight: 600; } td.warn { color: var(--warn); }
 td.na { color: var(--muted); }
@@ -77,8 +78,8 @@ td.na { color: var(--muted); }
 <main>
 <div id="err"></div>
 <h1>Mock flows: stand-in posteriors with known defects</h1>
-<p class="sub">The lisa eval pipeline (<code>eval</code>, <code>scorecard</code>, <code>validate</code>) run on the same injections and keys as a real run, with the flow's sampler replaced by a mock. Each mock's eval dir has a real run's format, so eval pages can be checked against a known answer.</p>
-<div class="bar"><div><span class="k">Band</span><span class="seg" id="band"></span></div></div>
+<p class="sub">The lisa eval pipeline (<code>eval</code>, <code>scorecard</code>, <code>validate</code>) run on the sources and noise keys of a real run, with the flow's sampler replaced by a mock. The mocks' windows hold only the sources to infer, no unresolved ones. Each mock's eval dir has a real run's format, so eval pages can be checked against a known answer.</p>
+<div class="bar"><div><span class="k">Subband</span><span class="seg" id="band"></span></div></div>
 <div class="card">
   <h2>What is each mock?</h2>
   <p class="note" id="counts"></p>
@@ -86,17 +87,17 @@ td.na { color: var(--muted); }
 </div>
 <div class="card">
   <h2>Are the widths what the ladder says?</h2>
-  <p class="note">Median over the 128 eval injections' sources (one per log-uniform window, slots by f0) of the mock width over the Fisher forecast's width (<code>draws.npz</code> <code>draws</code> vs <code>fisher</code>, both sorted by f0, 1.4826 MAD in flow coordinates). <code>fisher</code> should read ~1 where the data dominate; the forecast and the mock differ in centre and in prior handling, so prior-dominated coordinates (quiet sources, fdot) need not. Columns: f0 per SNR band, then every coordinate over all sources.</p>
+  <p class="note">Median over the 128 eval injections' sources (one window each, slots by falling SNR) of the mock width over the Fisher forecast's width (<code>draws.npz</code> <code>draws</code> vs <code>fisher</code>, 1.4826 MAD in flow coordinates). <code>fisher</code> should read ~1 where the data dominate; the forecast and the mock differ in centre and in prior handling, so prior-dominated coordinates (quiet sources, fdot) need not. Columns: f0 per SNR band, then every coordinate over all sources.</p>
   <div class="scroll" id="t-width"></div>
 </div>
 <div class="card">
   <h2>Does the scorecard see it?</h2>
-  <p class="note">The scorecard's f0 columns over its eval + random injections (<code>scorecard.npz</code>), per true-SNR band: width over the monochromatic bound, 68% and 95% coverage. Calibrated: in68 ≈ 0.68, in95 ≈ 0.95.</p>
+  <p class="note">The scorecard's f0 columns over the eval injections (<code>scorecard.npz</code>), per SNR band: width over the full Fisher forecast, 68% and 95% coverage. Calibrated: in68 ≈ 0.68, in95 ≈ 0.95.</p>
   <div class="scroll" id="t-score"></div>
 </div>
 <div class="card">
   <h2>Does SBC see it?</h2>
-  <p class="note">γ-test p-values of the truth's rank (<code>scorecard.npz</code>'s validation scores), all slots pooled; red below 0.05. Marginal coordinates first, then data-dependent and joint quantities. The prior mock passes every marginal rank by construction (it is SBC's blind spot); the joint log-likelihood rank should catch it. Loud: the slots with snr_hat ≥ 100.</p>
+  <p class="note">γ-test p-values of the truth's rank (<code>scorecard.npz</code>'s validation scores), all slots pooled; red below 0.05. The test takes a window's slots as independent. Marginal coordinates first, then data-dependent and joint quantities. The prior mock passes every marginal rank by construction (it is SBC's blind spot); the joint log-likelihood rank should catch it. Loud: the slots with snr_hat ≥ 100.</p>
   <div class="bar"><div><span class="k">Stratum</span><span class="seg" id="strat"></span></div></div>
   <div class="scroll" id="t-sbc"></div>
 </div>
@@ -127,7 +128,7 @@ function render() {
   seg("band", Object.keys(D).map(b => [b, b]), () => band, v => band = v);
   seg("strat", [["all", "all"], ["loud", "loud (snr_hat ≥ 100)"]], () => strat, v => strat = v);
   const R = D[band], r0 = R[0];
-  document.getElementById("counts").textContent = `${band} band, seed ${r0.seed}: ${r0.n_eval} eval injections × ${r0.eval_draws} draws (draws.npz); ${r0.n_eval} + ${r0.n_random} scorecard injections × ${r0.score_draws} draws; ${r0.n_validation} validation injections × ${r0.validation_draws} draws. eval.yaml marks every mock with epoch −1, ode_steps 0.`;
+  document.getElementById("counts").textContent = `Subband ${band}, ${r0.n_sources} sources per window, seed ${r0.seed}: ${r0.n_eval} eval injections × ${r0.eval_draws} draws (draws.npz, scorecard); ${r0.n_validation} validation injections × ${r0.validation_draws} draws. eval.yaml marks every mock with epoch −1, ode_steps 0.`;
   document.getElementById("t-what").innerHTML = table(["mock", "what it is"], R.map(r => [`<td><code>${r.mock}</code></td>`, `<td class="desc">${esc(r.description)}</td>`]));
 
   const bands = Object.keys(r0.checks.width_over_fisher).filter(b => b !== "all");
@@ -137,8 +138,8 @@ function render() {
 
   const sb = Object.keys(r0.checks.scorecard);
   document.getElementById("t-score").innerHTML = table(
-    ["mock", ...sb.flatMap(b => [`SNR ${b}<br>width/ideal`, "in68", "in95"])],
-    R.map(r => [`<td><code>${r.mock}</code></td>`, ...sb.flatMap(b => { const s = r.checks.scorecard[b]; return s.n ? [`<td>${fmt(s.width_over_ideal)}</td>`, cover(s.in68, 0.68), cover(s.in95, 0.95)] : ["<td class=na>—</td>", "<td class=na>—</td>", "<td class=na>—</td>"]; })]));
+    ["mock", ...sb.flatMap(b => [`SNR ${b}<br>width/Fisher`, "in68", "in95"])],
+    R.map(r => [`<td><code>${r.mock}</code></td>`, ...sb.flatMap(b => { const s = r.checks.scorecard[b]; return s.n ? [`<td>${fmt(s.width_over_fisher)}</td>`, cover(s.in68, 0.68), cover(s.in95, 0.95)] : ["<td class=na>—</td>", "<td class=na>—</td>", "<td class=na>—</td>"]; })]));
 
   const v = r => r.checks.validation;
   document.getElementById("t-sbc").innerHTML = table(

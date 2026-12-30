@@ -2,7 +2,7 @@
 
 Run from the repo root (JAX: a job, not the login node):
     uv run --frozen python reports/prior/sky/scripts/draw_sky.py reports/prior/sky/data/sky.json
-SKY_DRAWS and SKY_WINDOWS shrink the run for a smoke test.
+SKY_DRAW_SECONDS and SKY_BAND_SECONDS set how long the sky draws and each subband's windows run.
 """
 
 import base64
@@ -19,8 +19,8 @@ import jax.random as jr
 import numpy as np
 from astropy.coordinates import BarycentricMeanEcliptic, SkyCoord
 
-from canna.lisa import config
 from canna.lisa.chart import GALACTIC_SCALE, physical_to_flow
+from canna.lisa.config import Config
 from canna.lisa.physics import (
     BULGE_SCALES,
     EQUATORIAL_TO_GALACTIC,
@@ -34,12 +34,20 @@ from canna.lisa.physics import (
     sample_sky,
     sky_log_density,
 )
-from canna.lisa.problem import LisaGB, sample_f
-from canna.lisa.simulator import sample_physical
+from canna.lisa.problem import LisaGB, subband_problems
+from canna.lisa.simulator import sample_physical, sample_window
 
-BANDS = ("narrow", "full")
-DRAWS = int(os.environ.get("SKY_DRAWS", 2**20))
-WINDOWS = int(os.environ.get("SKY_WINDOWS", 8192))
+DRAW_SECONDS = float(os.environ.get("SKY_DRAW_SECONDS", 30))
+BAND_SECONDS = float(os.environ.get("SKY_BAND_SECONDS", 55))
+# sky draws per device chunk, and the draws the rotation check reads
+CHUNK = 2**22
+ROTATION_DRAWS = 2**20
+# independent blocks of the standard errors
+BLOCKS = 32
+# candidate waveform bins (slots x response points) drawn at once, per window batch
+BATCH_BINS = 4e6
+# fine (lon, lat) bins of the drawn sky: every plotted bin and share edge falls on one of their edges
+FINE = (2880, 1440)
 ASTROPY_DRAWS = 100_000
 BINS = 48
 QUANTILES = [0.01, 0.16, 0.5, 0.84, 0.99]
@@ -143,6 +151,107 @@ def component_densities(frame: str, lon: np.ndarray, lat: np.ndarray) -> np.ndar
     return SKY_WEIGHTS.reshape(4, *[1] * l.ndim) * np.stack([bulge, thick, thin, floor])
 
 
+def quadrature(frame: str, size: tuple[int, int]) -> tuple[dict, float, dict, float]:
+    """Midpoint quadrature of p(lon, lat) = p_Omega cos(lat): per-part marginal cdfs, integrals, the sum's check."""
+    nw, nh = size
+    lon_edges = np.linspace(*FRAMES[frame]["lon"], nw + 1)
+    lat_edges = np.linspace(-math.pi / 2, math.pi / 2, nh + 1)
+    lon_mesh, lat_mesh = np.meshgrid(
+        (lon_edges[1:] + lon_edges[:-1]) / 2,
+        (lat_edges[1:] + lat_edges[:-1]) / 2,
+        indexing="ij",
+    )
+    area = (
+        np.cos(lat_mesh)
+        * (lon_edges[1] - lon_edges[0])
+        * (lat_edges[1] - lat_edges[0])
+    )
+    log_sum = log_density_per_steradian(frame, lon_mesh, lat_mesh)
+    parts = component_densities(frame, lon_mesh, lat_mesh)
+    error = float(np.max(np.abs(np.log(parts.sum(0)) - log_sum)))
+    cells = dict(
+        sum=np.exp(log_sum) * area,
+        **{n: parts[k] * area for k, n in enumerate(NAMES)},
+    )
+    cdfs = {
+        part: dict(
+            lon=(lon_edges, np.concatenate([[0], np.cumsum(cell.sum(1))])),
+            lat=(lat_edges, np.concatenate([[0], np.cumsum(cell.sum(0))])),
+        )
+        for part, cell in cells.items()
+    }
+    if frame == "galactic":
+        cdfs["from_centre"] = centre_quadrature(size)
+    integrals = {
+        n: float(cells[n].sum() / SKY_WEIGHTS[k]) for k, n in enumerate(NAMES)
+    }
+    return cdfs, float(cells["sum"].sum()), integrals, error
+
+
+def centre_edges() -> np.ndarray:
+    return np.arange(0, math.pi + CENTRE_STEP, CENTRE_STEP)
+
+
+def centre_quadrature(size: tuple[int, int]) -> dict:
+    """Per-part cdfs of the angle from the galactic centre, by midpoint quadrature in polar coordinates about it."""
+    edges = centre_edges()
+    cells_per_bin, n_psi = size[1] // 360, size[1]
+    radius_edges = np.minimum(
+        np.linspace(0, edges[-1], (len(edges) - 1) * cells_per_bin + 1), math.pi
+    )
+    radius, psi = np.meshgrid(
+        (radius_edges[1:] + radius_edges[:-1]) / 2,
+        (np.arange(n_psi) + 0.5) * 2 * math.pi / n_psi,
+        indexing="ij",
+    )
+    lon = np.arctan2(np.sin(radius) * np.cos(psi), np.cos(radius))
+    lat = np.arcsin(np.sin(radius) * np.sin(psi))
+    area = np.sin(radius) * np.diff(radius_edges)[:, None] * 2 * math.pi / n_psi
+    parts = component_densities("galactic", lon, lat)
+    cells = dict(
+        sum=np.exp(log_density_per_steradian("galactic", lon, lat)) * area,
+        **{n: parts[k] * area for k, n in enumerate(NAMES)},
+    )
+    return dict(
+        edges=edges,
+        **{
+            part: np.concatenate([[0], np.cumsum(cell.sum(1))[cells_per_bin - 1 :: cells_per_bin]])
+            for part, cell in cells.items()
+        },
+    )
+
+
+def quadrature_shares(cdfs: dict) -> dict:
+    """The near-plane and near-centre shares of every part by quadrature."""
+    near_plane = {}
+    for frame in FRAMES:
+        near_plane[frame] = {}
+        for part in PARTS:
+            lat_edges, lat_cdf = cdfs[frame][part]["lat"]
+            cut = np.interp(
+                [-math.radians(10), math.radians(10)], lat_edges, lat_cdf / lat_cdf[-1]
+            )
+            near_plane[frame][part] = float(cut[1] - cut[0])
+    centre = cdfs["from_centre"]
+    within = {
+        part: {
+            str(r): float(np.interp(r, centre["edges"], centre[part] / centre[part][-1]))
+            for r in GC_RADII
+        }
+        for part in PARTS
+    }
+    return dict(abs_lat_below_10deg=near_plane, within_rad_of_centre=within)
+
+
+def quadrature_error(cdfs: dict) -> dict:
+    """How far the shares move on a grid of half the resolution."""
+    half = tuple(n // 2 for n in QUADRATURE_SIZE)
+    coarse = {frame: quadrature(frame, half)[0] for frame in FRAMES}
+    coarse["from_centre"] = coarse["galactic"].pop("from_centre")
+    fine, rough = quadrature_shares(cdfs), quadrature_shares(coarse)
+    return jax.tree.map(lambda a, b: abs(a - b), fine, rough)
+
+
 def sky_frames() -> tuple[dict, dict, dict]:
     """Per frame: maps of log10 p_Omega (sum and components), the galactic centre, and per-part quadrature cdfs."""
     out, cdfs, checks = {}, {}, {}
@@ -162,52 +271,11 @@ def sky_frames() -> tuple[dict, dict, dict]:
             )
         map_err = float(np.max(np.abs(np.log(parts.sum(0)) - log_sum)))
 
-        # midpoint quadrature of p(lon, lat) = p_Omega cos(lat): integrals and marginal cdfs, canna's sum and each part
-        nw, nh = QUADRATURE_SIZE
-        lon_edges = np.linspace(*spec["lon"], nw + 1)
-        lat_edges = np.linspace(-math.pi / 2, math.pi / 2, nh + 1)
-        lon_mesh, lat_mesh = np.meshgrid(
-            (lon_edges[1:] + lon_edges[:-1]) / 2,
-            (lat_edges[1:] + lat_edges[:-1]) / 2,
-            indexing="ij",
+        cdfs[frame], integrals, component_integrals, quadrature_err = quadrature(
+            frame, QUADRATURE_SIZE
         )
-        area = (
-            np.cos(lat_mesh)
-            * (lon_edges[1] - lon_edges[0])
-            * (lat_edges[1] - lat_edges[0])
-        )
-        log_sum = log_density_per_steradian(frame, lon_mesh, lat_mesh)
-        parts = component_densities(frame, lon_mesh, lat_mesh)
-        quadrature_err = float(np.max(np.abs(np.log(parts.sum(0)) - log_sum)))
-        cells = dict(
-            sum=np.exp(log_sum) * area,
-            **{n: parts[k] * area for k, n in enumerate(NAMES)},
-        )
-        cdfs[frame] = {
-            part: dict(
-                lon=(lon_edges, np.concatenate([[0], np.cumsum(cell.sum(1))])),
-                lat=(lat_edges, np.concatenate([[0], np.cumsum(cell.sum(0))])),
-            )
-            for part, cell in cells.items()
-        }
         if frame == "galactic":
-            # the angle from the galactic centre of every quadrature cell, binned into cdfs per part
-            from_centre = np.arccos(np.clip(np.cos(lat_mesh) * np.cos(lon_mesh), -1, 1))
-            edges = np.arange(0, math.pi + CENTRE_STEP, CENTRE_STEP)
-            cdfs["from_centre"] = dict(
-                edges=edges,
-                **{
-                    part: np.concatenate(
-                        [
-                            [0],
-                            np.cumsum(
-                                np.histogram(from_centre, edges, weights=cell)[0]
-                            ),
-                        ]
-                    )
-                    for part, cell in cells.items()
-                },
-            )
+            cdfs["from_centre"] = cdfs[frame].pop("from_centre")
         centre = from_equatorial(
             frame, *to_equatorial("galactic", np.zeros(()), np.zeros(()))
         )
@@ -226,10 +294,8 @@ def sky_frames() -> tuple[dict, dict, dict]:
             lon0=spec["lon0"],
             centre=[float(c) for c in centre],
             planes=planes,
-            integral=float(cells["sum"].sum()),
-            component_integrals={
-                n: float(cells[n].sum() / SKY_WEIGHTS[k]) for k, n in enumerate(NAMES)
-            },
+            integral=integrals,
+            component_integrals=component_integrals,
         )
         checks[frame] = dict(map_log_err=map_err, quadrature_log_err=quadrature_err)
 
@@ -345,37 +411,128 @@ def bulge_candidate(key: jax.Array) -> jax.Array:
     return jnp.asarray(BULGE_SCALES) * jr.normal(jr.split(key, 4)[1], (2,))
 
 
-def draws_summary(
-    ra: np.ndarray, dec: np.ndarray, comp: np.ndarray, cdfs: dict
-) -> dict:
-    """Per frame and part: marginals against the quadrature, the share near the plane, near the centre."""
-    masks = dict(
-        sum=np.ones_like(comp, bool), **{n: comp == k for k, n in enumerate(NAMES)}
+@jax.jit
+def sky_chunk(key: jax.Array) -> dict:
+    """One chunk of sample_sky draws as per-component counts and sums, summed on the device."""
+    keys = jr.split(key, CHUNK)
+    ra, dec = jax.vmap(sample_sky)(keys).T
+    comp = jax.vmap(component_of)(keys)
+    bulge = jax.vmap(bulge_candidate)(keys)
+    l, b = equatorial_to_galactic(ra, dec)
+    unit = jnp.stack(
+        [jnp.cos(dec) * jnp.cos(ra), jnp.cos(dec) * jnp.sin(ra), jnp.sin(dec)]
     )
+    x, y, z = jnp.tensordot(jnp.asarray(ECLIPTIC_TO_EQUATORIAL.T), unit, axes=1)
+    beta = jnp.arctan2(z, jnp.hypot(x, y))
+    coords = dict(
+        galactic=(l, b),
+        ecliptic=(jnp.mod(jnp.arctan2(y, x), 2 * math.pi), beta),
+        equatorial=(ra, dec),
+    )
+
+    def count(value: jax.Array, lo: float, hi: float, n: int) -> jax.Array:
+        index = jnp.clip(jnp.floor((value - lo) / (hi - lo) * n).astype(jnp.int32), 0, n - 1)
+        return jnp.zeros(4 * n, jnp.int32).at[comp * n + index].add(1).reshape(4, n)
+
+    def total(value: jax.Array) -> jax.Array:
+        return jax.ops.segment_sum(value, comp, num_segments=4)
+
+    out = {}
+    for frame, (lon, lat) in coords.items():
+        lo, hi = FRAMES[frame]["lon"]
+        out[f"{frame}_lon"] = count(lon, lo, hi, FINE[0])
+        out[f"{frame}_lat"] = count(lat, -math.pi / 2, math.pi / 2, FINE[1])
+    n_centre = centre_edges().size - 1
+    from_centre = jnp.arccos(jnp.clip(jnp.cos(b) * jnp.cos(l), -1, 1))
+    out["from_centre"] = count(from_centre, 0.0, n_centre * CENTRE_STEP, n_centre)
+    out["moments"] = jnp.stack([total(v) for v in (l, b, l**2, b**2)], axis=1)
+    out["cos_beta"] = total(jnp.cos(beta))
+    out["near_wrap"] = jnp.stack(
+        [total((jnp.abs(l) > math.pi - d).astype(jnp.int32)) for d in WRAP_DELTAS], axis=1
+    )
+    out["clipped"] = jnp.stack(
+        [
+            total((jnp.abs(bulge[:, 1]) > 1).astype(jnp.int32))[0],
+            total((jnp.abs(bulge[:, 0]) > math.pi).astype(jnp.int32))[0],
+        ]
+    )
+    return out
+
+
+def draw_sky_counts() -> list[dict]:
+    """Chunks of sky draws for DRAW_SECONDS, at least BLOCKS of them."""
+    chunks, start = [], None
+    while len(chunks) < BLOCKS or time.perf_counter() - start < DRAW_SECONDS:
+        out = sky_chunk(jr.fold_in(jr.key(4), len(chunks)))
+        chunks.append({k: np.asarray(v).astype(np.float64 if v.dtype.kind == "f" else np.int64) for k, v in out.items()})
+        start = start or time.perf_counter()
+    return chunks
+
+
+def summed(chunks: list[dict]) -> dict:
+    return {k: sum(c[k] for c in chunks) for k in chunks[0]}
+
+
+def part_counts(counts: np.ndarray) -> dict:
+    """Per part from the per-component rows."""
+    return dict(sum=counts.sum(0), **{n: counts[k] for k, n in enumerate(NAMES)})
+
+
+def rebinned(counts: np.ndarray, lo: float, hi: float, bins: int, range_: tuple, cdf) -> dict:
+    """A plotted histogram over range_ [deg] from fine counts over [lo, hi] [deg], with the expected counts."""
+    step = (hi - lo) / counts.size
+    first, last = (round((edge - lo) / step) for edge in range_)
+    inside = counts[first:last].reshape(bins, -1).sum(1)
+    edges = np.linspace(*range_, bins + 1)
+    return dict(
+        edges=edges.tolist(),
+        counts=inside.tolist(),
+        outside=int(counts.sum() - inside.sum()),
+        reference=(np.diff(cdf(edges)) * counts.sum()).tolist(),
+    )
+
+
+def fine_median_abs_lat(counts: np.ndarray) -> float:
+    """The median |lat| [deg] of fine latitude counts over ±90°."""
+    half = counts.size // 2
+    folded = counts[half:] + counts[half - 1 :: -1]
+    cdf = np.concatenate([[0], np.cumsum(folded)]) / folded.sum()
+    return float(np.interp(0.5, cdf, np.linspace(0, 90, half + 1)))
+
+
+def draws_summary(acc: dict, cdfs: dict) -> dict:
+    """Per frame and part: marginals against the quadrature, the share near the plane, near the centre."""
+    quadrature_values = quadrature_shares(cdfs)
+    n = int(acc["galactic_lat"].sum())
     marginals, near_plane = {}, {}
     for frame, spec in FRAMES.items():
-        lon, lat = from_equatorial(frame, ra, dec)
-        marginals[frame] = {
-            part: frame_marginals(lon[m], lat[m], cdfs[frame][part], spec)
-            for part, m in masks.items()
-        }
-        near_plane[frame] = {}
-        for part, m in masks.items():
-            lat_edges, lat_cdf = cdfs[frame][part]["lat"]
-            cut = np.interp(
-                [-math.radians(10), math.radians(10)], lat_edges, lat_cdf / lat_cdf[-1]
+        lon, lat = part_counts(acc[f"{frame}_lon"]), part_counts(acc[f"{frame}_lat"])
+        lon_range = tuple(np.rad2deg(spec["lon"]))
+        lat_lo, lat_hi, lat_bins = spec["lat_hist"]
+        marginals[frame], near_plane[frame] = {}, {}
+        for part in PARTS:
+            (lon_edges, lon_cdf), (lat_edges, lat_cdf) = cdfs[frame][part]["lon"], cdfs[frame][part]["lat"]
+            marginals[frame][part] = dict(
+                lon=rebinned(
+                    lon[part], *lon_range, 72, lon_range,
+                    lambda e: np.interp(np.deg2rad(e), lon_edges, lon_cdf / lon_cdf[-1]),
+                ),
+                lat=rebinned(
+                    lat[part], -90, 90, lat_bins, (lat_lo, lat_hi),
+                    lambda e: np.interp(np.deg2rad(e), lat_edges, lat_cdf / lat_cdf[-1]),
+                ),
             )
+            cell = lat[part].size // 180 * 10
+            mid = lat[part].size // 2
             near_plane[frame][part] = dict(
-                draws=float(np.mean(np.abs(lat[m]) < math.radians(10))),
-                quadrature=float(cut[1] - cut[0]),
+                draws=float(lat[part][mid - cell : mid + cell].sum() / lat[part].sum()),
+                quadrature=quadrature_values["abs_lat_below_10deg"][frame][part],
             )
-    l, b = from_equatorial("galactic", ra, dec)
-    from_centre = np.arccos(np.clip(np.cos(b) * np.cos(l), -1, 1))
     edges = cdfs["from_centre"]["edges"]
     centre, within = {}, {}
-    for part, m in masks.items():
+    for part, counts in part_counts(acc["from_centre"]).items():
         quad = cdfs["from_centre"][part] / cdfs["from_centre"][part][-1]
-        drawn = np.searchsorted(np.sort(from_centre[m]), edges, side="right") / m.sum()
+        drawn = np.concatenate([[0], np.cumsum(counts)]) / counts.sum()
         centre[part] = dict(
             draws=drawn.tolist(),
             quadrature=quad.tolist(),
@@ -383,14 +540,14 @@ def draws_summary(
         )
         within[part] = {
             str(r): dict(
-                draws=float(np.mean(from_centre[m] < r)),
-                quadrature=float(np.interp(r, edges, quad)),
+                draws=float(drawn[round(r / CENTRE_STEP)]),
+                quadrature=quadrature_values["within_rad_of_centre"][part][str(r)],
             )
             for r in GC_RADII
         }
     return dict(
-        n=int(comp.size),
-        component_counts=[int((comp == k).sum()) for k in range(len(NAMES))],
+        n=n,
+        component_counts=acc["galactic_lat"].sum(1).tolist(),
         marginals=marginals,
         abs_lat_below_10deg=near_plane,
         within_rad_of_centre=within,
@@ -463,7 +620,7 @@ def rotation_check(ra: np.ndarray, dec: np.ndarray) -> dict:
     )
 
 
-def lisa_frame(ra: np.ndarray, dec: np.ndarray, comp: np.ndarray) -> dict:
+def lisa_frame(acc: dict) -> dict:
     """Where the galactic plane sits for LISA: the planes' tilts, the centre's ecliptic latitude, the prior's |beta|."""
     galactic_pole = EQUATORIAL_TO_GALACTIC[2]
     ecliptic_pole = ECLIPTIC_TO_EQUATORIAL[:, 2]
@@ -472,11 +629,23 @@ def lisa_frame(ra: np.ndarray, dec: np.ndarray, comp: np.ndarray) -> dict:
     centre_lon, centre_lat = rotate(
         ECLIPTIC_TO_EQUATORIAL.T, math.atan2(centre[1], centre[0]), math.asin(centre[2])
     )
-    _, beta = rotate(ECLIPTIC_TO_EQUATORIAL.T, ra, dec)
-    abs_beta = np.rad2deg(np.abs(beta))
-    masks = dict(
-        sum=np.ones_like(comp, bool), **{n: comp == k for k, n in enumerate(NAMES)}
-    )
+    lat = part_counts(acc["ecliptic_lat"])
+    cos_beta = part_counts(acc["cos_beta"])
+    abs_beta = {}
+    for part, counts in lat.items():
+        half = counts.size // 2
+        folded = counts[half:] + counts[half - 1 :: -1]
+        share = lambda deg: float(folded[: half // 90 * deg].sum() / folded.sum())
+        median = fine_median_abs_lat(counts)
+        hist_counts = folded.reshape(45, -1).sum(1)
+        abs_beta[part] = dict(
+            hist=dict(edges=np.linspace(0, 90, 46).tolist(), counts=hist_counts.tolist(), outside=0),
+            median=median,
+            below_10deg=share(10),
+            below_30deg=share(30),
+            cos_beta_mean=float(cos_beta[part] / counts.sum()),
+            cos_beta_median=math.cos(math.radians(median)),
+        )
     return dict(
         galactic_to_ecliptic_tilt_deg=tilt(galactic_pole, ecliptic_pole),
         galactic_to_equator_tilt_deg=tilt(galactic_pole, np.array([0.0, 0.0, 1.0])),
@@ -484,17 +653,7 @@ def lisa_frame(ra: np.ndarray, dec: np.ndarray, comp: np.ndarray) -> dict:
             float(np.rad2deg(np.mod(centre_lon, 2 * math.pi))),
             float(np.rad2deg(centre_lat)),
         ],
-        abs_beta={
-            part: dict(
-                hist=hist(abs_beta[m], 0, 90, bins=45),
-                median=float(np.median(abs_beta[m])),
-                below_10deg=float(np.mean(abs_beta[m] < 10)),
-                below_30deg=float(np.mean(abs_beta[m] < 30)),
-                cos_beta_mean=float(np.mean(np.cos(beta[m]))),
-                cos_beta_median=float(np.median(np.cos(beta[m]))),
-            )
-            for part, m in masks.items()
-        },
+        abs_beta=abs_beta,
         isotropic=dict(
             below_10deg=math.sin(math.radians(10)),
             below_30deg=math.sin(math.radians(30)),
@@ -504,41 +663,33 @@ def lisa_frame(ra: np.ndarray, dec: np.ndarray, comp: np.ndarray) -> dict:
     )
 
 
-def chart_check(
-    ra: np.ndarray, dec: np.ndarray, comp: np.ndarray, bulge: np.ndarray, cdfs: dict
-) -> dict:
+def chart_check(acc: dict, cdfs: dict) -> dict:
     """GALACTIC_SCALE's whitening, each part's width in flow units, the wrap at l = ±pi."""
-    l, b = from_equatorial("galactic", ra, dec)
     scale = np.array(GALACTIC_SCALE)
-    masks = dict(
-        sum=np.ones_like(comp, bool), **{n: comp == k for k, n in enumerate(NAMES)}
-    )
-    second_moment = np.array([np.mean(l**2), np.mean(b**2)])
+    counts = part_counts(acc["galactic_lat"])
+    moments = part_counts(acc["moments"])
+    wrap = part_counts(acc["near_wrap"])
+    n = counts["sum"].sum()
     parts = {}
-    for part, m in masks.items():
-        x = np.stack([l[m] / scale[0], b[m] / scale[1]])
+    for part in PARTS:
+        size = counts[part].sum()
+        mean, square = moments[part][:2] / size, moments[part][2:] / size
         parts[part] = dict(
-            share=float(m.mean()),
-            flow_std=x.std(1).tolist(),
-            variance_share=(
-                np.array([np.sum(l[m] ** 2), np.sum(b[m] ** 2)])
-                / (second_moment * l.size)
-            ).tolist(),
+            share=float(size / n),
+            flow_std=(np.sqrt(square - mean**2) / scale).tolist(),
+            variance_share=(moments[part][2:] / moments["sum"][2:]).tolist(),
         )
 
     # mass within delta of l = ±pi, where the flow's l jumps from +pi / scale to -pi / scale
     l_edges, l_cdf = cdfs["galactic"]["sum"]["lon"]
     l_cdf = l_cdf / l_cdf[-1]
     near_wrap = {}
-    for delta in WRAP_DELTAS:
+    for i, delta in enumerate(WRAP_DELTAS):
         lo, hi = np.interp([-math.pi + delta, math.pi - delta], l_edges, l_cdf)
         near_wrap[str(delta)] = dict(
-            draws=float(np.mean(np.abs(l) > math.pi - delta)),
+            draws=float(wrap["sum"][i] / n),
             quadrature=float(lo + 1 - hi),
-            by_part={
-                part: float(np.mean(np.abs(l[m]) > math.pi - delta))
-                for part, m in masks.items()
-            },
+            by_part={part: float(wrap[part][i] / counts[part].sum()) for part in PARTS},
         )
     plane = lambda lon: float(
         np.exp(log_density_per_steradian("galactic", np.asarray(lon), np.zeros(())))
@@ -546,7 +697,7 @@ def chart_check(
     return dict(
         galactic_scale=scale.tolist(),
         galactic_scale_recomputed=list(galactic_scales()),
-        draws_std=[float(l.std()), float(b.std())],
+        draws_std=(np.array(parts["sum"]["flow_std"]) * scale).tolist(),
         wrap_flow=[math.pi / scale[0], math.pi / 2 / scale[1]],
         parts=parts,
         near_wrap=near_wrap,
@@ -557,11 +708,9 @@ def chart_check(
             floor=float(SKY_WEIGHTS[3] / (4 * math.pi)),
         ),
         clip=dict(
-            bulge_draws=int((comp == 0).sum()),
-            bulge_sin_b_beyond_1=int(np.sum((comp == 0) & (np.abs(bulge[:, 1]) > 1))),
-            bulge_l_beyond_pi=int(
-                np.sum((comp == 0) & (np.abs(bulge[:, 0]) > math.pi))
-            ),
+            bulge_draws=int(counts[NAMES[0]].sum()),
+            bulge_sin_b_beyond_1=int(acc["clipped"][0]),
+            bulge_l_beyond_pi=int(acc["clipped"][1]),
             log10_p_sin_b_beyond_1=float(
                 (math.log(2) + jax.scipy.special.log_ndtr(-1 / BULGE_SCALES[1]))
                 / math.log(10)
@@ -574,21 +723,8 @@ def chart_check(
     )
 
 
-def band_sky(problem: LisaGB, cdfs: dict) -> dict:
-    """The training prior's own windows: sky summary, l and b as the flow sees them, per slot, and their correlations."""
-
-    def draw(key: jax.Array) -> dict:
-        key_f, key_p = jr.split(key)
-        f = sample_f(problem, key_f)
-        p = sample_physical(problem, key_p, f)
-        return dict(p=p, x=physical_to_flow(problem, p, f))
-
-    start = time.perf_counter()
-    d = jax.lax.map(draw, jr.split(jr.key(0), WINDOWS), batch_size=256)
-    p, x = (np.asarray(v) for v in jax.block_until_ready((d["p"], d["x"])))
-    seconds = time.perf_counter() - start
-    lon, lat = p[..., 3], p[..., 4]
-
+def window_summary(problem: LisaGB, cdfs: dict, lon: np.ndarray, lat: np.ndarray, x: np.ndarray) -> dict:
+    """The inferred sources of some windows: sky, l and b as the flow sees them, per slot (by falling snr), correlations."""
     (l_edges, l_cdf), (b_edges, b_cdf) = (
         cdfs["galactic"]["sum"]["lon"],
         cdfs["galactic"]["sum"]["lat"],
@@ -608,19 +744,19 @@ def band_sky(problem: LisaGB, cdfs: dict) -> dict:
             )
         )
     corr = np.corrcoef(x.reshape(-1, 8), rowvar=False)
-    _, gal_b = from_equatorial("galactic", lon, lat)
+    # b is flat coordinate 3 over its scale
+    below = np.abs(x[..., 3]) * GALACTIC_SCALE[1] < math.radians(10)
     slots = [
         dict(
             l=spread(x[:, k, 2]),
             b=spread(x[:, k, 3]),
-            abs_b_below_10deg=float(np.mean(np.abs(gal_b[:, k]) < math.radians(10))),
+            abs_b_below_10deg=float(np.mean(below[:, k])),
         )
         for k in range(problem.n_sources)
     ]
     return dict(
-        windows=WINDOWS,
+        windows=x.shape[0],
         sources=int(lon.size),
-        seconds=seconds,
         sky=summarise_sky(lon.ravel(), lat.ravel(), cdfs),
         flow=flow,
         corr_names=FLOW_NAMES,
@@ -630,10 +766,87 @@ def band_sky(problem: LisaGB, cdfs: dict) -> dict:
     )
 
 
+def block_error(blocks: list):
+    """The standard error of a tree of numbers from its values on independent blocks."""
+    first = blocks[0]
+    if isinstance(first, dict):
+        return {k: block_error([b[k] for b in blocks]) for k in first}
+    if isinstance(first, list) and isinstance(first[0], (dict, list)):
+        return [block_error(list(items)) for items in zip(*blocks)]
+    return (np.std(np.array(blocks, float), axis=0, ddof=1) / math.sqrt(len(blocks))).tolist()
+
+
+def quoted(summary: dict) -> dict:
+    """The numbers of a window summary that carry a standard error."""
+    return dict(
+        abs_lat_below_10deg=summary["sky"]["abs_lat_below_10deg"],
+        within_rad_of_centre=summary["sky"]["within_rad_of_centre"],
+        flow=[{k: f[k] for k in ("mean", "std", "quantiles")} for f in summary["flow"]],
+        slots=[
+            dict(l_std=s["l"]["std"], b_std=s["b"]["std"], abs_b_below_10deg=s["abs_b_below_10deg"])
+            for s in summary["slots"]
+        ],
+        corr_l=summary["corr_l"],
+        corr_b=summary["corr_b"],
+    )
+
+
+def band_sky(problem: LisaGB, band: int, cdfs: dict) -> dict:
+    """Windows of a subband for BAND_SECONDS, summarised with standard errors over BLOCKS blocks of windows."""
+    n = problem.n_sources
+    # sample_scene's candidates: the loud slots and the fill-ins
+    most = 2 * n * (problem.window_bins + problem.response_points) / (problem.window_bins - problem.response_points)
+    candidates = math.ceil(most + 6 * math.sqrt(most)) + n
+    batch = max(64, int(BATCH_BINS / (candidates * problem.response_points)))
+
+    @jax.jit
+    def draw(key: jax.Array) -> tuple[jax.Array, jax.Array]:
+        def one(key: jax.Array) -> tuple[jax.Array, jax.Array]:
+            key_f, key_p = jr.split(key)
+            f = sample_window(problem, key_f)
+            p = sample_physical(problem, key_p, f)
+            return p[:, 3:5], physical_to_flow(problem, p, f)
+
+        return jax.vmap(one)(jr.split(key, batch))
+
+    key = jr.key(10 + band)
+    jax.block_until_ready(draw(jr.fold_in(key, 0)))
+    skies, xs, start = [], [], time.perf_counter()
+    while len(xs) < 2 or time.perf_counter() - start < BAND_SECONDS:
+        sky, x = draw(jr.fold_in(key, len(xs)))
+        skies.append(np.asarray(sky))
+        xs.append(np.asarray(x))
+    seconds = time.perf_counter() - start
+    sky, x = np.concatenate(skies), np.concatenate(xs)
+    print(f"band{band}: {x.shape[0]} windows (batch {batch}) in {seconds:.1f} s", flush=True)
+
+    result = window_summary(problem, cdfs, sky[..., 0], sky[..., 1], x)
+    size = x.shape[0] // BLOCKS
+    blocks = [
+        quoted(window_summary(problem, cdfs, sky[i * size : (i + 1) * size, :, 0], sky[i * size : (i + 1) * size, :, 1], x[i * size : (i + 1) * size]))
+        for i in range(BLOCKS)
+    ]
+    return dict(result, seconds=seconds, se=block_error(blocks))
+
+
+def sky_numbers(acc: dict, cdfs: dict) -> dict:
+    """The sky draws' quoted numbers on one block, for their standard errors."""
+    d, li, ch = draws_summary(acc, cdfs), lisa_frame(acc), chart_check(acc, cdfs)
+    return dict(
+        component_share=(np.array(d["component_counts"]) / d["n"]).tolist(),
+        abs_lat_below_10deg={f: {p: v["draws"] for p, v in g.items()} for f, g in d["abs_lat_below_10deg"].items()},
+        within_rad_of_centre={p: {r: v["draws"] for r, v in g.items()} for p, g in d["within_rad_of_centre"].items()},
+        abs_beta={p: {k: v for k, v in a.items() if k != "hist"} for p, a in li["abs_beta"].items()},
+        flow_std={p: v["flow_std"] for p, v in ch["parts"].items()},
+        variance_share={p: v["variance_share"] for p, v in ch["parts"].items()},
+        near_wrap={d_: dict(sum=v["draws"], **{p: x for p, x in v["by_part"].items() if p != "sum"}) for d_, v in ch["near_wrap"].items()},
+    )
+
+
 def main(out: str) -> None:
     device = jax.devices()[0]
     print(
-        f"device: {device.device_kind}  x64: {jax.config.jax_enable_x64}  draws {DRAWS}  windows {WINDOWS}",
+        f"device: {device.platform} {device.device_kind}  x64: {jax.config.jax_enable_x64}  draw s {DRAW_SECONDS}  band s {BAND_SECONDS}",
         flush=True,
     )
     start = time.perf_counter()
@@ -642,22 +855,35 @@ def main(out: str) -> None:
     print(
         f"sky: integrals {integrals} ({time.perf_counter() - start:.0f} s)", flush=True
     )
+    start = time.perf_counter()
+    grid_error = quadrature_error(cdfs)
+    print(f"quadrature error: max {max(jax.tree.leaves(grid_error)):.2e} ({time.perf_counter() - start:.0f} s)", flush=True)
 
     start = time.perf_counter()
-    keys = jr.split(jr.key(3), DRAWS)
-    ra, dec = (np.asarray(c) for c in jax.jit(jax.vmap(sample_sky))(keys).T)
-    comp = np.asarray(jax.jit(jax.vmap(component_of))(keys))
-    bulge = np.asarray(jax.jit(jax.vmap(bulge_candidate))(keys))
-    print(f"draws: {DRAWS} in {time.perf_counter() - start:.1f} s", flush=True)
+    chunks = draw_sky_counts()
+    acc = summed(chunks)
+    draws = int(acc["galactic_lat"].sum())
+    print(f"draws: {draws} in {time.perf_counter() - start:.1f} s", flush=True)
+    start = time.perf_counter()
+    per_block = len(chunks) // BLOCKS
+    sky_error = block_error(
+        [sky_numbers(summed(chunks[i * per_block : (i + 1) * per_block]), cdfs) for i in range(BLOCKS)]
+    )
+    print(f"sky errors ({time.perf_counter() - start:.0f} s)", flush=True)
 
+    keys = jr.split(jr.key(3), ROTATION_DRAWS)
+    ra, dec = (np.asarray(c) for c in jax.jit(jax.vmap(sample_sky))(keys).T)
     result = dict(
         device=device.device_kind,
-        draws=DRAWS,
+        draws=draws,
+        blocks=BLOCKS,
         sky=sky,
-        sky_draws=draws_summary(ra, dec, comp, cdfs),
+        sky_draws=draws_summary(acc, cdfs),
+        sky_se=sky_error,
+        quadrature_error=grid_error,
         checks=dict(frames=map_checks, rotation=rotation_check(ra, dec)),
-        lisa=lisa_frame(ra, dec, comp),
-        chart=chart_check(ra, dec, comp, bulge, cdfs),
+        lisa=lisa_frame(acc),
+        chart=chart_check(acc, cdfs),
         bands={},
     )
     r = result["checks"]["rotation"]
@@ -666,18 +892,16 @@ def main(out: str) -> None:
         f' centre {r["centre_err_arcsec"]:.3f}", astropy {r["astropy_galactic_max_arcsec"]:.3f}"',
         flush=True,
     )
-    for band in BANDS:
-        cfg = config.load(f"{band}-B")
-        problem = LisaGB(**cfg.problem)
-        b = result["bands"][band] = band_sky(problem, cdfs)
+    for i, problem in subband_problems(Config().n_sources).items():
+        band = f"band{i}"
+        b = result["bands"][band] = band_sky(problem, i, cdfs)
         print(
-            f"{band}: {WINDOWS} windows in {b['seconds']:.1f} s; |b| < 10° {b['sky']['abs_lat_below_10deg']['galactic']:.4f};"
-            f" flow std "
-            + ", ".join(f"{f['name']} {f['std']:.3f}" for f in b["flow"]),
+            f"{band}: |b| < 10° {b['sky']['abs_lat_below_10deg']['galactic']:.5f} ± {b['se']['abs_lat_below_10deg']['galactic']:.5f};"
+            f" within 0.5 rad {b['sky']['within_rad_of_centre']['0.5']:.5f} ± {b['se']['within_rad_of_centre']['0.5']:.5f}",
             flush=True,
         )
-    with open(out, "w") as file:
-        json.dump(result, file)
+        with open(out, "w") as file:
+            json.dump(result, file)
     print(f"wrote {out}", flush=True)
 
 

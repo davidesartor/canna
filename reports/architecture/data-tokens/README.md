@@ -1,82 +1,85 @@
-# Data tokens: what the data stream sees (2026-10-30)
+# Data tokens: what the data stream sees (2026-12-29, five subbands)
 
 ## Takeaways
 
-Measured on the working-tree `canna.lisa` at src commit `eaf9fff` with `src/` dirty: the 2026-11-01 narrow band (data job 66469848). Windows come from `sample_window` (`visible_snr` = 7: window centres follow p(f0) · P(SNR ≥ 7 | f0)); the sources inside a window are still drawn from the catalogue prior.
+A window is 2R bins, cut into tokens of 16 bins. Sources are drawn with f₀ in the middle R bins, which leaves a
+guard of R/2 bins on each side. Window centres follow one broken power law in f₀ (peak at 3.2 mHz, falling by e over
+0.15 in ln f below and 0.3 above), split between neighbouring subbands over ×1.1 on each side of their edge. Each window infers its loudest 4 / 32 / 64 / 32 / 4
+sources in subbands 1 to 5, ranked by SNR over the instrument and the unresolved sources. The statistics are over 6.6 / 5.8 / 3.9 / 2.2 /
+1.0 million inferred sources in subbands 1 to 5. Ranges are 5–95% over sources.
 
-- **One window is 16 tokens on narrow and 32 on full.** The windows are 256 and 512 bins. `stft_tokens` cuts the window into patches of 16 bins. Each token is 16 bins wide (253.5 nHz) and covers 16 time samples spaced 45.7 d apart over the 2-year observation. It has 144 features: asinh|z| and the gated phase (Re, Im) for each sample and each of the A, E and T channels.
-- **Guard tokens:**
-  - The guard is half the response width on each side: 32 bins (2 tokens) on narrow, 64 bins (4 tokens) on full.
-  - That leaves 12 tokens on narrow and 24 on full where f0 can be drawn.
-- **A source covers 2 to 4 tokens on narrow, 2 to 5 on full.** The central 99% of a source's SNR² spans:
-  - narrow: a median of 3 tokens (5–95%: 2–4), at most 4;
-  - full: a median of 3 tokens (2–5), at most 7.
-  - The span grows with f0: a median 3 tokens (27 bins) below 1.5 mHz, 3 tokens (35 bins) at 1.5–3 mHz, 4 tokens (54 bins) above 3 mHz (full only). Narrow sources sit at 0.82–2.97 mHz, full sources at 1.0–7.2 mHz.
-- **The token at f0 holds little more than half the power.** It holds a median 60% of a source's SNR² on narrow (5–95%: 47–84%) and 57% on full (35–80%). For 13% (narrow) and 29% (full) of sources it holds less than half; the loudest token holds less than half for 12% (narrow) and 27% (full).
-- **Sky position barely matters; f0 sets the width.** The sources' sky prior clusters them near the ecliptic, with median |cos β| = 0.989. So the Doppler band is near its maximum for almost every source.
-- **The analytic formula slightly overestimates the width.** The measured 99% width is 0.77–0.93 (narrow) and 0.78–0.94 (full) of 2 × (f0 v/c |cos β| T + ḟ T² + 4 T/yr) at 5–95%, median 0.86 for both; the extremes are 0.64–1.33 and 0.66–1.99.
-- **Guard tokens carry real signal:**
-  - For 16% of narrow-band sources, more than 1% of SNR² falls in a guard token, up to 55%.
-  - On full this happens for 10% of sources, up to 55%.
+All quoted shares have a standard error of at most 0.1 percentage points, |cos β| and the width ratios of at most
+0.001, and median widths of at most 0.1 bins (batch means over 20 blocks of windows).
+
+| subband | window [tokens] | guard per side [tokens] | tokens for 99% of SNR² | 99.9th percentile | 99% width, median [bins] | SNR² in the source's own token, median |
+|---|---|---|---|---|---|---|
+| 1 | 2 | 0.5 | 2 (1–2) | 2 | 16 | 85.4% |
+| 2 | 4 | 1 | 3 (2–3) | 3 | 28 | 71.4% |
+| 3 | 8 | 2 | 4 (3–4) | 5 | 43 | 48.4% |
+| 4 | 16 | 4 | 4 (3–6) | 8 | 55 | 37.0% |
+| 5 | 32 | 8 | 8 (6–13) | 17 | 117 | 16.1% |
+
+- **A source spreads over more tokens as f₀ grows.** The token at f₀ holds less than half of the SNR² for
+  4.3 / 3.8 / 59.8 / 96.4 / >99.9% of the sources in subbands 1 to 5.
+- **Guard tokens carry real signal.** More than 1% of a source's SNR² falls in the guard for
+  89.2 / 74.4 / 59.5 / 41.4 / 46.7% of the sources, and one source in a thousand has more than
+  71 / 59 / 55 / 54 / 66% of it there. The guard must stay in the network's input.
+- **The analytic width is an upper estimate.** The measured 99% width is a median 0.64 / 0.82 / 0.87 / 0.88 /
+  0.83 of 2 × (f₀ v/c |cos β| T + ḟT² + 4 T/yr), and 0.59–0.93 at 5–95%.
+- **Sky position barely matters; f₀ sets the width.** The sources lie near the ecliptic, with median
+  |cos β| = 0.987–0.988, so the Doppler band is near its maximum for most of them.
+- **A token has 144 features:** asinh|z| and the gated phase (Re, Im) for 16 time samples and the A, E and T
+  channels.
 
 ## What the page shows
 
-`data-tokens.html` is self-contained and opens from file://. A toggle switches between the narrow and full bands. The cards are:
+[`data-tokens.html`](data-tokens.html) is self-contained and opens from file://. A picker selects the subband
+(hash state `#band=band3`).
 
-- **How a window becomes tokens:** the window drawn to scale, with the token grid, the guard regions and the median source span.
-- **A drawn window's tokens:**
-  - Six drawn windows, as data or signal only, for channel A, E or T.
-  - The feature shown is asinh|z| (sequential scale) or the gated Re or Im (diverging scale).
-  - Above the heatmap: the whitened magnitude per bin, with each source's central-99% span and its f0 marked.
-  - The per-bin window itself is in [the window viewer](../../diagnostics/window-viewer/window-viewer.html); this card shows only the token view.
-- **Tokens per source against f0:** 1024 sources, coloured by |cos β| and plotted against the analytic span. You can switch between the 99% and 90% span and the fewest tokens holding 99% or 90%.
-- **Measured against analytic width:** one point per source.
-- **Power concentration:** cumulative distributions of the SNR² share in the token at f0 and in the loudest token.
+- **How a window becomes tokens:** the window to scale, with the token grid, the guard and the median span.
+- **A drawn window's tokens:** six windows per subband, data or signal only, for one channel and one feature.
+  Above the heatmap, the whitened magnitude per bin, with the four loudest sources marked.
+- **Tokens per source against f₀**, with the analytic span.
+- **Measured against analytic width.**
+- **Power concentration:** the SNR² share of the token at f₀ and of the loudest token.
 - **What this means.**
+
+The window bin by bin is in [the window viewer](../../diagnostics/window-viewer/window-viewer.html).
 
 ## Method
 
-`scripts/data_tokens.py` runs the `canna.lisa` code (src commit `eaf9fff` with `src/` dirty: the 2026-11-01 narrow band) on CPU with the `narrow-B` and `full-B` configs.
+[`data_tokens.py`](scripts/data_tokens.py) runs the `canna.lisa` code on one GTX 1080 Ti for the five subbands
+(job 4127363, the code at `7529aa6`; 14 min, of which 75 to 86 s of sampling per subband).
 
-- **Token geometry:** read from a shape-only `LisaFlow` (`patch`, `guard`).
-- **Windows:** drawn by `sample_window` (`visible_snr` = 7), not the catalogue's `sample_f`.
-- **Per source:** 256 windows × 4 sources = 1024 sources per band. For each source:
-  - Its own response comes from `source_segments`, and its SNR² per bin is 2|h̃|²/`window_power`.
-  - The central 99% (90%) interval of the cumulative SNR² gives the span in bins and in tokens.
-  - "Fewest" is the smallest number of tokens that holds the share.
-  - The guard share is the SNR² in bins below `guard` or at or above `window_bins − guard`.
-- **Sky:** β is the ecliptic latitude, with obliquity 23.4392911°.
-- **Analytic band:** 2 × (Doppler + drift + antenna sidebands). Doppler is f0 · v⊕/c · |cos β| · T, drift is ḟ · T² (per source its prior draw; on the analytic curve ḟ 5σ above the prior's mean at f0, a plotting convention: src applies no ḟ cut), and the sidebands are `ANTENNA_HARMONICS` · T/yr = 8 bins.
-- **Six drawn observations:**
-  - `stft_tokens` is applied to `preprocess(sample_observation)` and to `preprocess(clean_signal)`.
-  - These are stored as asinh|z| and the phase angle; the page rebuilds the gated Re and Im from them.
+- **Token geometry:** read from a shape-only `LisaFlow`.
+- **Windows:** centres from `window_quantile` at stratified quantiles, so they follow the law of `sample_window`.
+- **Per source:** the SNR² per bin of its own response, 2|h̃|² / `window_power`. The central 99% interval of its
+  cumulative sum gives the span; the guard share is what falls outside the middle R bins.
+- **Statistics:** every inferred source of every window goes into histograms on the GPU. Standard errors are batch
+  means over 20 independent blocks; the maxima have none.
+- **Points on the page:** 1024 sources per subband, one from each of 1024 windows. Their quantiles agree with the
+  histograms' within binomial error (the largest of 30 deviations is 2.3σ).
+- **Analytic width:** Doppler, drift and `ANTENNA_HARMONICS` sidebands. On the page's analytic curve ḟ sits 5σ
+  above the prior's mean at f₀, a plotting convention.
+- **Drawn windows:** six per subband from `sample_window` and `sample_scene`, a realistic galaxy around the window
+  with the loudest S inferred, through `preprocess` and `stft_tokens`.
 
-## Rebuild
+## How to rebuild
 
 From the repo root:
 
+```bash
+# redraw and rebuild (one 1080 Ti, about 15 min); --smoke writes data/smoke/tokens.json and its page instead
+sbatch -p gpu,gpu-preempt --account=pi_mehuber_umass_edu --qos=normal --gres=gpu:1080_ti:1 reports/architecture/data-tokens/scripts/data_tokens.sbatch
+# rebuild the page only (login node is fine)
+uv run --frozen python reports/architecture/data-tokens/scripts/build_page.py
 ```
-source slurm/unity.env  # once per shell
-sbatch $CANNA_SBATCH_CPU reports/architecture/data-tokens/scripts/data_tokens.sbatch           # data + page, ~2 min
-uv run --frozen python reports/architecture/data-tokens/scripts/build_page.py                 # page only, stdlib
-```
-
-Add `--smoke` to the sbatch to write a small `data/tokens-smoke.json` instead; `build_page.py tokens-smoke.json` builds the page from it.
 
 ## Data
 
-`data/tokens.json` has one entry per band (`bands.narrow`, `bands.full`). Each entry holds:
+`data/tokens.json` has one entry per subband (`bands.band1` to `bands.band5`):
 
-- **Geometry:** `t_obs`, `f0_range`, `window_bins`, `patch`, `tokens`, `guard`, `features`, `response_points`.
-- **`curve`:** the analytic Doppler, drift and antenna terms on an f0 grid.
-- **`population`:** one row per source, with:
-  - f, f0, f0_bin, snr, fdot, beta, gal_l, gal_b, doppler, drift;
-  - own_share, top_share, greedy99/90, guard_share;
-  - lo/hi/tokens/width for 99 and 90.
-- **`observations`:** for each drawn window:
-  - f, start;
-  - data and signal token channels (`amp`, `phase` as [channel][token][time] ×100 integers);
-  - bin_data and bin_signal;
-  - the sources.
-
-Seeds are fixed (`jr.key(1)` for the population, `jr.key(2)` for the observations).
+- the geometry (with the `overlap` factors), the analytic `curve` and the drawn `observations`;
+- `draws`, `blocks`, `summary` and `error`: the sources counted, and each statistic with its standard error;
+- `dist`: span quantiles in f₀ bins and the share CDFs;
+- `population`: one row per page point; `subsample_z`: their deviation from `summary`.

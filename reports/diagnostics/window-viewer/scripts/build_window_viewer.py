@@ -5,6 +5,7 @@ Run from the repo root (on a compute node: it builds LisaGB and checks its port 
 """
 
 import argparse
+import base64
 import json
 import shutil
 import subprocess
@@ -21,20 +22,27 @@ import numpy as np
 from canna.lisa.config import load
 from canna.lisa.network import stft_tokens
 from canna.lisa.physics import SPEED_OF_LIGHT
-from canna.lisa.problem import WINDOW_STRIDE, LisaGB, sample_f, window_start
+from canna.lisa.problem import (
+    WINDOW_STRIDE,
+    LisaGB,
+    subband_problems,
+    window_start,
+)
 from canna.lisa.simulator import (
     clean_signal,
     preprocess,
-    sample_physical,
+    sample_galaxies,
+    sample_scene,
+    sample_window,
     snr,
     source_snrs,
 )
 
 FOLDER = Path(__file__).parents[1]
-BANDS = ("narrow", "full")
 PATCHES = (4, 16)
-WINDOWS = 8192
-BANK = 128
+# prior windows per subband on the page, and for its crowding numbers
+BANK, CROWDING_WINDOWS = 32, 256
+VISIBLE_SNR = 7.0
 CHECKED_WINDOWS = 4
 # worst disagreement allowed between the port and canna, over every checked window
 TOLERANCES = dict(window=1e-8, window_snr=1e-8, source_snrs=1e-8, tokens=1e-6)
@@ -341,10 +349,10 @@ table.t th { color: var(--ink-2); font-weight: 600; }
 <div id="err" role="alert" hidden></div>
 <main>
 <h1>Window viewer</h1>
-<p class="sub">A prior window of <code>LisaGB</code> as <code>LisaFlow</code> reads it: four galactic binaries in f₀ order, each alone and summed, a seeded noise draw and the data, all whitened, with each source's SNR and the STFT tokens of the whole window. The page recomputes everything in the browser; the address bar keeps the state. One source and how each parameter moves it: the <a href="../source-viewer/source-viewer.html">source viewer</a>. __SUB__</p>
+<p class="sub">A prior window of <code>LisaGB</code> as <code>LisaFlow</code> reads it: the S galactic binaries the flow infers, ranked by SNR over the instrument and the unresolved sources, the rest of the galaxy, a seeded noise draw and the data, all whitened, with each source's SNR over the instrument alone and the STFT tokens of the whole window. The page recomputes everything in the browser; the address bar keeps the state. One source and how each parameter moves it: the <a href="../source-viewer/source-viewer.html">source viewer</a>. __SUB__</p>
 <div class="layout">
 <aside class="card side">
-  <div class="row"><span class="k">Band</span><span class="seg" id="band"></span></div>
+  <div class="row"><span class="k">Subband</span><span class="seg" id="band"></span></div>
   <div class="k" style="color:var(--ink-2);font-size:13px">Prior window</div>
   <div class="winrow"><button type="button" class="plain" id="prev" aria-label="previous window">‹</button><span class="num" id="winlabel"></span><button type="button" class="plain" id="next" aria-label="next window">›</button><button type="button" class="plain" id="rand">random</button></div>
   <div class="row"><span class="k">Source</span><span class="seg" id="src"></span></div>
@@ -356,24 +364,25 @@ table.t th { color: var(--ink-2); font-weight: 600; }
     <div><span class="k">Channel</span><span class="seg" id="ch"></span></div>
     <div><span class="k">Patch</span><span class="seg" id="patch"></span></div>
     <div><span class="k">View</span><span class="seg" id="view"></span></div>
+    <div><span class="k">Rest of the galaxy</span><span class="seg" id="rest"></span></div>
     <div><span class="k">Noise</span><span class="seg" id="noise"></span> <button type="button" class="plain" id="redraw">New draw</button></div>
   </div>
   <div class="tiles" id="tiles"></div>
   <div class="card">
     <h2>Which sources share this window, and where do they overlap?</h2>
-    <p class="note">Top: each source's own response bins (thin) and the bins holding 99% of its ρ² (thick), with its f₀ (tick); shaded where two or more sources share bins. Click a row to pick that source. Bottom: the whitened amplitude over A, E and T, √Σ|ỹ|², of each source alone and of the data, on an asinh axis; the dashed line is the noise's √6. In the source view the bracket is the span the cards below show.</p>
+    <p class="note">Top: each source's own response bins (thin) and the bins holding 99% of its ρ² (thick), with its f₀ (tick); shaded where two or more of them share bins. Click a row to pick that source. Bottom: the whitened amplitude over A, E and T, √Σ|ỹ|², of each source alone and of the data, on an asinh axis; the dashed line is the noise's √6. In the source view the bracket is the span the cards below show.</p>
     <div class="legend" id="lg-overview"></div>
     <div id="p-overview"></div><div class="tip"></div>
   </div>
   <div class="card">
     <h2>How do the sources and the noise add up to the data?</h2>
-    <p class="note">One channel of the whitened window (<code>preprocess</code>), each source alone, their sum, the noise draw and the data = sum + noise. Every strip shares one asinh axis; the grey band is ±1, the noise's standard deviation per part. The gray tick is each source's f₀.</p>
+    <p class="note">One channel of the whitened window (<code>preprocess</code>), the first four sources and the picked one alone, the other inferred ones summed, the rest of the galaxy (sources ranked below the first S, or with f₀ in the guard bins or outside the window), the noise draw and the data, the sum of all. Every strip shares one asinh axis; the grey band is ±1, the noise's standard deviation per part. The gray tick is each source's f₀.</p>
     <div class="legend">__PARTS__</div>
     <div id="p-layers"></div>
   </div>
   <div class="card">
     <h2>How loud is each source, alone and in the data?</h2>
-    <p class="note">Bars: each source's own SNR ρ = ‖ỹ‖ (<code>source_snrs</code>), and the window's, ‖Σỹ‖ (<code>snr</code>), whose tick is √Σρ², what it would be if the sources shared no bins. Diamonds: the matched-filter SNR of the source's own template on the data, ⟨d, ỹ⟩/‖ỹ‖. With the noise off it moves off ρ only through the other sources' overlap; with the noise on it also scatters by about ±1.</p>
+    <p class="note">Bars: each source's own SNR ρ = ‖ỹ‖ (<code>source_snrs</code>), and the window's, ‖Σỹ‖ (<code>snr</code>), whose tick is √Σρ², what it would be if the sources shared no bins. Diamonds: the matched-filter SNR of the source's own template on the data, ⟨d, ỹ⟩/‖ỹ‖. With the noise off it moves off ρ only through the other sources and the rest of the galaxy; with the noise on it also scatters by about ±1.</p>
     <div id="p-snr"></div>
     <div id="t-snr"></div>
   </div>
@@ -401,8 +410,9 @@ const BANK = __BANK__;
 const PG = __PAGE__;
 const TAU = 2 * Math.PI;
 const PATCH_CHOICES = [2, 4, 8, 16, 32, 64];
-const SLOT = ["var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)"];
-const S = {band: "full", win: 0, src: 0, view: 0, noise: 1, seed: 1, ch: 0, patch: 16};
+// the first four in the palette's colours, the others in muted hues
+const SLOT = Array.from({length: 64}, (_, s) => s < 4 ? `var(--c${s + 1})` : `hsl(${(s * 137.5) % 360} 40% 55%)`);
+const S = {band: "band3", win: 0, src: 0, view: 0, rest: 1, noise: 1, seed: 1, ch: 0, patch: 16};
 const D = () => DATA[S.band];
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 const sig = (v, n = 3) => Number.isFinite(v) ? (Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0) ? v.toExponential(n - 1) : (+v.toPrecision(n)).toString()) : "–";
@@ -422,9 +432,13 @@ function seg(id, items, key, after) {
   }));
   marks[key]();
 }
-const clampWindow = () => S.win = clamp(S.win, 0, BANK[S.band].length - 1);
-seg("band", [["narrow", "narrow"], ["full", "full"]], "band", clampWindow);
-seg("src", [0, 1, 2, 3].map(s => [s, `<i class="dot" style="background:${SLOT[s]}"></i> ${s + 1}`]), "src");
+function buildSrc() {
+  S.src = clamp(S.src, 0, D().n_sources - 1);
+  seg("src", Array.from({length: D().n_sources}, (_, s) => [s, `<i class="dot" style="background:${SLOT[s]}"></i> ${s + 1}`]), "src");
+}
+seg("band", Object.keys(DATA).map(b => [b, b.slice(4)]), "band", buildSrc);
+buildSrc();
+seg("rest", [[0, "off"], [1, "on"]], "rest");
 seg("ch", [[0, "A"], [1, "E"], [2, "T"]], "ch");
 seg("patch", PATCH_CHOICES.map(P => [P, P]), "patch");
 seg("view", [[0, "window"], [1, "source"]], "view");
@@ -435,15 +449,16 @@ document.getElementById("next").addEventListener("click", () => stepWindow(S.win
 document.getElementById("rand").addEventListener("click", () => stepWindow(Math.floor(Math.random() * BANK[S.band].length)));
 document.getElementById("redraw").addEventListener("click", () => { S.seed += 1; S.noise = 1; marks.noise(); schedule(); });
 
-// state in the address bar: #band=full&win=3&src=2&noise=1&seed=4 ..., windows and sources counted from 1
-const HASH = ["band", "win", "src", "view", "noise", "seed", "ch", "patch"];
+// state in the address bar: #band=band3&win=3&src=2&noise=1&seed=4 ..., windows and sources counted from 1
+const HASH = ["band", "win", "src", "view", "rest", "noise", "seed", "ch", "patch"];
 function readHash() {
   const q = new URLSearchParams(location.hash.slice(1)), ok = (k, list) => list.map(String).includes(q.get(k));
-  if (ok("band", ["narrow", "full"])) S.band = q.get("band");
+  if (ok("band", Object.keys(DATA))) S.band = q.get("band");
   if (q.has("win")) S.win = clamp(Math.round(Number(q.get("win")) - 1) || 0, 0, BANK[S.band].length - 1);
-  if (ok("src", [1, 2, 3, 4])) S.src = Number(q.get("src")) - 1;
+  S.src = Math.round(Number(q.get("src")) - 1) || 0;
+  buildSrc();
   if (q.has("seed")) S.seed = Math.max(1, Math.round(Number(q.get("seed"))) || 1);
-  for (const [k, list] of [["view", [0, 1]], ["noise", [0, 1]], ["ch", [0, 1, 2]], ["patch", PATCH_CHOICES]]) if (ok(k, list)) S[k] = Number(q.get(k));
+  for (const [k, list] of [["view", [0, 1]], ["rest", [0, 1]], ["noise", [0, 1]], ["ch", [0, 1, 2]], ["patch", PATCH_CHOICES]]) if (ok(k, list)) S[k] = Number(q.get(k));
   Object.values(marks).forEach(m => m());
 }
 function writeHash() {
@@ -496,7 +511,9 @@ function bankSources() {
   sources.forEach(q => q.keep.forEach((v, k) => count[k] += v));
   sources.forEach(q => q.shared = sum(q.pw.map((v, k) => q.keep[k] && count[k] >= 2 ? v : 0)) / q.rho ** 2);
   const clean = sources[0].y.map((a, c) => a.map((_, k) => sum(sources.map(q => q.y[c][k]))));
-  bankCache = {[key]: {sources, count, clean, start: sources[0].start}};
+  const bytes = Uint8Array.from(atob(w.rest), ch => ch.charCodeAt(0)), flat = new Float32Array(bytes.buffer);
+  const rest = [0, 1, 2, 3, 4, 5].map(c => Float64Array.from(flat.subarray(c * wb, (c + 1) * wb)));
+  bankCache = {[key]: {sources, count, clean, rest, start: sources[0].start}};
   return bankCache[key];
 }
 
@@ -558,8 +575,8 @@ function tiles(c) {
   const wb = c.d.window_bins, P = c.P, rhos = c.sources.map(q => q.rho), shared = c.count.filter(v => v >= 2).length;
   document.getElementById("tiles").innerHTML = [
     tile("Window", `${c.start}–${c.start + wb - 1}`, `${wb} rfft bins, f = ${(c.f * 1e3).toPrecision(5)} mHz, prior draw ${S.win + 1}`),
-    tile("Source SNRs", rhos.map(v => v.toFixed(0)).join(" · "), "each source alone, in f₀ order"),
-    tile("Window SNR", c.windowSnr.toFixed(1), `all four together; √Σρ² = ${c.orthogonal.toFixed(1)}`),
+    tile("Visible sources", `${rhos.filter(v => v >= PG.visible).length} of ${rhos.length}`, `inferred sources with SNR ≥ ${PG.visible}; loudest ${Math.max(...rhos).toFixed(0)}`),
+    tile("Window SNR", c.windowSnr.toFixed(1), `the ${rhos.length} inferred together; √Σρ² = ${c.orthogonal.toFixed(1)}`),
     tile("Shared bins", `${shared}`, `bins in two or more sources' 99% of ρ², of ${wb}`),
     tile("Noise", S.noise ? `draw ${S.seed}` : "off", "unit normal per part after whitening"),
     tile("Tokens", `${wb / P} × ${9 * P}`, `asinh|z|, Re and Im gated, of 3 channels × ${P} samples`),
@@ -571,7 +588,7 @@ function tiles(c) {
 
 function overviewPanel(c) {
   const host = document.getElementById("p-overview"), wb = c.d.window_bins, {W, X} = xScale(host, 0, wb);
-  const rowH = 22, t = 6, rows = 4 * rowH, gap = 16, ph = 190, b = 38, H = t + rows + gap + ph + b, y0 = t + rows + gap;
+  const rowH = c.sources.length > 8 ? 14 : 22, half = rowH / 2 - 2, t = 6, rows = c.sources.length * rowH, gap = 16, ph = 190, b = 38, H = t + rows + gap + ph + b, y0 = t + rows + gap;
   const data = power(c.y).map(Math.sqrt);
   let top = Math.sqrt(6) * 2;
   data.forEach(v => top = Math.max(top, v));
@@ -585,8 +602,8 @@ function overviewPanel(c) {
     if (q.s === S.src) s += `<rect x="${M.l}" width="${W - M.l - M.r}" y="${yr}" height="${rowH}" fill="var(--grid)" opacity="0.6"/>`;
     s += `<text x="${M.l - 6}" y="${mid + 4}" text-anchor="end" class="lbl">ρ ${q.rho.toFixed(0)}</text>`;
     if (z >= a) s += `<line x1="${X(a - 0.5)}" x2="${X(z + 0.5)}" y1="${mid}" y2="${mid}" stroke="${SLOT[q.s]}" stroke-width="1.5" opacity="0.5"/>`;
-    runs(q.keep).forEach(([u, v]) => s += `<rect x="${X(u - 0.5)}" width="${Math.max(2, X(v + 0.5) - X(u - 0.5))}" y="${mid - 5}" height="10" rx="2" fill="${SLOT[q.s]}"/>`);
-    s += `<line x1="${X(q.bin)}" x2="${X(q.bin)}" y1="${mid - 9}" y2="${mid + 9}" stroke="var(--ink)" stroke-width="1.5"/>`;
+    runs(q.keep).forEach(([u, v]) => s += `<rect x="${X(u - 0.5)}" width="${Math.max(2, X(v + 0.5) - X(u - 0.5))}" y="${mid - half / 2}" height="${half}" rx="2" fill="${SLOT[q.s]}"/>`);
+    s += `<line x1="${X(q.bin)}" x2="${X(q.bin)}" y1="${mid - half}" y2="${mid + half}" stroke="var(--ink)" stroke-width="1.5"/>`;
     s += `<rect class="pick" data-s="${q.s}" x="0" width="${W}" y="${yr}" height="${rowH}" fill="transparent" style="cursor:pointer"/>`;
   });
   [0, 1, 3, 10, 30, 100, 300, 1000, 3000].filter(v => v <= top * 1.1).forEach(v => s += `<line x1="${M.l}" x2="${W - M.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--grid)"/><text x="${M.l - 6}" y="${Y(v) + 4}" text-anchor="end">${v}</text>`);
@@ -597,22 +614,25 @@ function overviewPanel(c) {
   s += `<line class="cross" y1="${t}" y2="${H - b}" stroke="var(--axis)" visibility="hidden"/>`;
   s += binAxis(X, W, H - b, 0, wb) + "</svg>";
   host.innerHTML = s;
-  document.getElementById("lg-overview").innerHTML = c.sources.map(q => legendDot(SLOT[q.s], `source ${q.s + 1}`)).join("") + legendItem("var(--muted)", S.noise ? "data, with noise" : "data (noise off)") + legendItem("var(--ink-2)", "noise √6", "4 3") + legendBox("var(--grid)", "bins shared by ≥ 2 sources");
+  document.getElementById("lg-overview").innerHTML = c.sources.map(q => legendDot(SLOT[q.s], `source ${q.s + 1}`)).join("") + legendItem("var(--muted)", S.noise ? "data" : "data (noise off)") + legendItem("var(--ink-2)", "noise √6", "4 3") + legendBox("var(--grid)", "bins shared by ≥ 2 sources");
   const svg = host.querySelector("svg"), cross = svg.querySelector(".cross");
   svg.querySelectorAll(".pick").forEach(r => r.addEventListener("click", () => { S.src = Number(r.dataset.s); Object.values(marks).forEach(m => m()); schedule(); }));
   svg.addEventListener("pointermove", ev => {
     const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) / r.width * W, k = Math.round((px - M.l) / (W - M.l - M.r) * wb - 0.5);
     if (k < 0 || k >= wb) { cross.setAttribute("visibility", "hidden"); return untip(host); }
     cross.setAttribute("visibility", "visible"); cross.setAttribute("x1", X(k)); cross.setAttribute("x2", X(k));
-    tip(host, ev, `<b>bin ${k}, ${((c.start + k) / c.d.t_obs * 1e3).toPrecision(6)} mHz</b>` + trow("var(--muted)", `data ${data[k].toFixed(2)}`) + c.sources.map(q => trow(SLOT[q.s], `source ${q.s + 1}: ${Math.sqrt(q.pw[k]).toFixed(2)}${q.keep[k] ? ", in its 99%" : ""}`)).join("") + (c.count[k] >= 2 ? trow(null, `${c.count[k]} sources share this bin`) : ""));
+    tip(host, ev, `<b>bin ${k}, ${((c.start + k) / c.d.t_obs * 1e3).toPrecision(6)} mHz</b>` + trow("var(--muted)", `data ${data[k].toFixed(2)}`) + c.sources.filter(q => q.keep[k]).map(q => trow(SLOT[q.s], `source ${q.s + 1}: ${Math.sqrt(q.pw[k]).toFixed(2)}`)).join("") + (c.count[k] >= 2 ? trow(null, `${c.count[k]} sources share this bin`) : ""));
   });
   svg.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); untip(host); });
 }
 
 function layerPanel(c) {
   const host = document.getElementById("p-layers"), {W, X} = xScale(host, c.b0, c.b1);
-  const rows = [...c.sources.map(q => ({name: `source ${q.s + 1}, ρ ${q.rho.toFixed(1)}`, y: q.y, colour: SLOT[q.s], bin: q.bin})),
-    {name: "sum of the four", y: c.clean}, {name: S.noise ? `noise, draw ${S.seed}` : "noise (off)", y: c.noise}, {name: "data = sum + noise", y: c.y}];
+  const alone = c.sources.filter(q => q.s < 4 || q.s === S.src), others = c.sources.filter(q => !alone.includes(q));
+  const otherSum = c.clean.map((a, ch) => a.map((_, k) => sum(others.map(q => q.y[ch][k]))));
+  const rows = [...alone.map(q => ({name: `source ${q.s + 1}, ρ ${q.rho.toFixed(1)}`, y: q.y, colour: SLOT[q.s], bin: q.bin})),
+    ...(others.length ? [{name: `the other ${others.length} inferred sources`, y: otherSum}] : []),
+    {name: S.rest ? "the rest of the galaxy, not inferred" : "the rest of the galaxy (off)", y: c.rest}, {name: S.noise ? `noise, draw ${S.seed}` : "noise (off)", y: c.noise}, {name: "data = sum of all", y: c.y}];
   const h = 64, gap = 10, t = 4, b = 38, H = t + rows.length * (h + gap) + b;
   let top = 3;
   rows.forEach(r => [r.y[S.ch], r.y[S.ch + 3]].forEach(a => { for (let k = c.b0; k < c.b1; k++) top = Math.max(top, Math.abs(a[k])); }));
@@ -640,14 +660,14 @@ function snrPanel(c) {
   rows.push({name: "window", colour: "var(--ink-2)", bar: c.windowSnr, mf: c.mf, tick: c.orthogonal});
   const values = rows.flatMap(r => [r.bar, r.mf, r.tick || r.bar]).filter(v => v > 0);
   const lo = 10 ** Math.floor(Math.log10(Math.min(1, ...values))), hi = 10 ** Math.ceil(Math.log10(Math.max(...values) * 1.2));
-  const l = 84, r = 54, rowH = 26, t = 6, H = t + rows.length * rowH + 30;
+  const l = 84, r = 54, rowH = rows.length > 9 ? 18 : 26, t = 6, H = t + rows.length * rowH + 30;
   const V = v => l + Math.log(clamp(v, lo, hi) / lo) / Math.log(hi / lo) * (W - l - r);
   let s = `<svg viewBox="0 0 ${W} ${H}" width="${W}" role="img" aria-label="source and window SNRs">`;
   for (let e = Math.log10(lo); e <= Math.log10(hi); e++) s += `<line x1="${V(10 ** e)}" x2="${V(10 ** e)}" y1="${t}" y2="${t + rows.length * rowH}" stroke="var(--grid)"/><text x="${V(10 ** e)}" y="${t + rows.length * rowH + 16}" text-anchor="middle">${sig(10 ** e)}</text>`;
   rows.forEach((q, i) => {
     const y = t + i * rowH, mid = y + rowH / 2;
     s += `<text class="lbl" x="${l - 8}" y="${mid + 4}" text-anchor="end">${q.name}</text>`;
-    s += `<rect x="${V(lo)}" y="${y + 6}" width="${V(q.bar) - V(lo)}" height="${rowH - 12}" rx="2" fill="${q.colour}" opacity="0.75"/>`;
+    s += `<rect x="${V(lo)}" y="${y + 4}" width="${V(q.bar) - V(lo)}" height="${rowH - 8}" rx="2" fill="${q.colour}" opacity="0.75"/>`;
     if (q.tick) s += `<line x1="${V(q.tick)}" x2="${V(q.tick)}" y1="${y + 2}" y2="${y + rowH - 2}" stroke="var(--ink)" stroke-width="1.5" stroke-dasharray="3 2"/>`;
     const m = V(q.mf);
     s += `<path d="M${m},${mid - 6} l6,6 l-6,6 l-6,-6 z" fill="var(--surface)" stroke="var(--ink)" stroke-width="1.5"/>`;
@@ -695,23 +715,26 @@ function table(rows, head) {
 function portCard() {
   const host = document.getElementById("p-port"), P = PG.port;
   if (!P) { host.innerHTML = "<p class='note'>This build skipped the port check (<code>--no-check</code>).</p>"; document.getElementById("n-port").innerHTML = ""; return; }
-  const NAMES = {window: "whole window, 4 sources (preprocess)", window_snr: "window SNR (snr)", source_snrs: "each source's SNR (source_snrs)", tokens: "the window's stft_tokens, patches 4 and 16"};
-  const rows = Object.keys(NAMES).map(k => [NAMES[k], ...["narrow", "full"].map(b => sig(P[b].worst[k], 2)), sig(P.full.tolerances[k], 1)]);
-  host.innerHTML = table(rows, ["worst disagreement with canna", "narrow", "full", "tolerance"]);
-  document.getElementById("n-port").innerHTML = `Every card above is computed in this page by a JavaScript port of jaxgb and canna. The build runs the port under node on the first ${P.full.windows} prior windows per band and stops on any disagreement past the tolerance. The source viewer's build checks each source's response, PSD and flow coordinates.`;
+  const NAMES = {window: "all the inferred sources (preprocess)", window_snr: "window SNR (snr)", source_snrs: "each source's SNR (source_snrs)", tokens: "the window's stft_tokens, patches 4 and 16"};
+  const rows = Object.keys(NAMES).map(k => [NAMES[k], ...Object.values(P).map(b => sig(b.worst[k], 2)), sig(PG.tolerances[k], 1)]);
+  host.innerHTML = table(rows, ["worst disagreement with canna", ...Object.keys(P).map(b => `subband ${b.slice(4)}`), "tolerance"]);
+  document.getElementById("n-port").innerHTML = `The inferred sources are computed in this page by a JavaScript port of jaxgb and canna. The build runs the port under node on the first ${P.band3.windows} prior windows per subband and stops on any disagreement past the tolerance. The rest of the galaxy is canna's own, stored in single precision. The source viewer's build checks each source's response, PSD and flow coordinates.`;
 }
 
 function meaning() {
   const P = PG.port;
-  const items = [`<b>Windows are crowded.</b> Four sources, in f₀ order, share response bins (shaded in the overview), so the flow must separate them, not just find one.`];
-  if (P) items.push(`<b>What this page draws is what canna computes.</b> The port agrees with canna to ${sig(Math.max(...Object.values(P.full.worst), ...Object.values(P.narrow.worst)), 1)} at worst, whole four-source windows included.`);
+  const items = [
+    `<b>How crowded a window is depends on the subband.</b> Over ${PG.crowding_windows} prior windows of subbands 1 to 5, the median number of inferred sources with SNR ≥ ${PG.visible} is ${Object.values(PG.crowding).map(b => b.visible_median).join(", ")}, and ${Object.values(PG.crowding).map(b => (100 * b.overlapping).toFixed(0) + "%").join(", ")} of them have response bins in common with another one.`,
+  ];
+  if (P) items.push(`<b>What this page draws is what canna computes.</b> The port agrees with canna to ${sig(Math.max(...Object.values(P).flatMap(b => Object.values(b.worst))), 1)} at worst, whole windows included.`);
   document.getElementById("meaning").innerHTML = items.map(t => `<li>${t}</li>`).join("");
 }
 
 function render() {
   const d = D(), P = S.patch, wb = d.window_bins, w = BANK[S.band][S.win], bank = bankSources();
   const noise = S.noise ? noiseFor(d) : bank.clean.map(a => new Float64Array(a.length));
-  const y = bank.clean.map((a, c) => a.map((v, k) => v + noise[c][k]));
+  const rest = S.rest ? bank.rest : bank.clean.map(a => new Float64Array(a.length));
+  const y = bank.clean.map((a, c) => a.map((v, k) => v + rest[c][k] + noise[c][k]));
   const sources = bank.sources.map(q => ({...q, mf: dot(y, q.y) / q.rho}));
   const windowSnr_ = windowSnr(bank.clean);
   // the source view: the picked source's response bins and a quarter of them either side, in whole tokens
@@ -721,7 +744,7 @@ function render() {
     b0 = Math.max(0, Math.floor((seg0 - d.n / 4) / P) * P);
     b1 = Math.min(wb, Math.ceil((seg0 + d.n + d.n / 4) / P) * P);
   }
-  const c = {d, P, f: w.f, start: bank.start, y, noise, clean: bank.clean, count: bank.count, sources, b0, b1,
+  const c = {d, P, f: w.f, start: bank.start, y, noise, rest, clean: bank.clean, count: bank.count, sources, b0, b1,
     windowSnr: windowSnr_, mf: dot(y, bank.clean) / windowSnr_, orthogonal: Math.sqrt(sum(sources.map(q => q.rho ** 2))), tokens: stftTokens(y, P)};
   tiles(c); overviewPanel(c); layerPanel(c); snrPanel(c); tokenPanel(c);
   portCard();
@@ -745,12 +768,11 @@ render();
 """
 
 
-def band_data(band: str) -> tuple[LisaGB, dict]:
-    """The band's B-size problem and the constants the page's port reads."""
-    problem = LisaGB(**load(f"{band}-B").problem)
+def band_data(problem: LisaGB) -> dict:
+    """The constants of a subband the page's port reads."""
     response = problem.response
     assert int(response.n) == problem.response_points
-    data = dict(
+    return dict(
         n=problem.response_points,
         t_obs=float(problem.t_obs),
         c=SPEED_OF_LIGHT,
@@ -761,25 +783,52 @@ def band_data(band: str) -> tuple[LisaGB, dict]:
         acc=float(problem.acceleration_noise),
         window_bins=problem.window_bins,
         stride=WINDOW_STRIDE,
+        n_sources=problem.n_sources,
     )
-    return problem, data
 
 
-def draw(problem: LisaGB, key: jax.Array) -> dict:
-    """One prior window as reports/prior draws it, so the keys match, its sources in f0 order as training sorts them."""
+def draw(problem: LisaGB, galaxies: jax.Array | None, key: jax.Array) -> dict:
+    """One prior window, its sources to infer in their slots' order, and the whitened rest of the galaxy."""
     key_f, key_p = jr.split(key)
-    f = sample_f(problem, key_f)
-    p = sample_physical(problem, key_p, f)
-    return dict(f=f, p=p[jnp.argsort(p[:, 0])])
+    f = sample_window(problem, key_f)
+    scene = sample_scene(problem, key_p, f, galaxies)
+    rest = scene.signal - clean_signal(problem, scene.p, f)
+    return dict(f=f, p=scene.p, rest=preprocess(problem, rest, f).T)
 
 
 def bank(problem: LisaGB) -> list[dict]:
-    """The page's prior windows: the prior reports' first BANK keys, so window i is their draw i."""
-    d = jax.lax.map(partial(draw, problem), jr.split(jr.key(0), WINDOWS)[:BANK])
+    """The page's prior windows, over one draw of the faint galaxy."""
+    galaxies = sample_galaxies(problem, jr.key(1), n=1)
+    d = jax.lax.map(partial(draw, problem, galaxies), jr.split(jr.key(0), BANK))
+    rest = np.asarray(d["rest"], np.float32)
     return [
-        dict(f=float(d["f"][i]), p=np.asarray(d["p"][i]).tolist())
+        dict(
+            f=float(d["f"][i]),
+            p=np.asarray(d["p"][i]).tolist(),
+            rest=base64.b64encode(rest[i].tobytes()).decode(),
+        )
         for i in range(BANK)
     ]
+
+
+def crowding(problem: LisaGB) -> dict:
+    """The visible inferred sources per window, and the share whose response shares bins with another's."""
+
+    def count(key: jax.Array) -> tuple[jax.Array, jax.Array]:
+        key_f, key_p = jr.split(key)
+        f = sample_window(problem, key_f)
+        p = sample_scene(problem, key_p, f).p
+        visible = source_snrs(problem, p, f) >= VISIBLE_SNR
+        bins = p[:, 0] * problem.t_obs
+        near = jnp.abs(bins[:, None] - bins) < problem.response_points
+        others = near & visible & ~jnp.eye(problem.n_sources, dtype=bool)
+        return jnp.sum(visible), jnp.sum(visible & jnp.any(others, axis=1))
+
+    visible, overlapping = jax.lax.map(count, jr.split(jr.key(2), CROWDING_WINDOWS))
+    return dict(
+        visible_median=float(np.median(visible)),
+        overlapping=float(np.sum(overlapping) / np.sum(visible)),
+    )
 
 
 def run_node(node: str, script: str):
@@ -839,7 +888,7 @@ def check_port(
         print(f"    {k:12s} {v:.1e}  (tolerance {TOLERANCES[k]:.0e})")
     failed = [k for k, v in worst.items() if not v < TOLERANCES[k]]
     assert not failed, f"{band}: the JavaScript port disagrees with canna on {failed}"
-    return dict(worst=worst, tolerances=TOLERANCES, windows=len(cases))
+    return dict(worst=worst, windows=len(cases))
 
 
 def main() -> None:
@@ -852,8 +901,15 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=FOLDER / "window-viewer.html")
     args = parser.parse_args()
 
-    bands = {band: band_data(band) for band in BANDS}
-    banks = {band: bank(problem) for band, (problem, _) in bands.items()}
+    config = load("B")
+    problems = {
+        f"band{i}": problem
+        for i, problem in subband_problems(config.n_sources, **config.problem).items()
+    }
+    bands = {band: band_data(problem) for band, problem in problems.items()}
+    banks = {band: bank(problem) for band, problem in problems.items()}
+    crowded = {band: crowding(problem) for band, problem in problems.items()}
+    print(json.dumps(crowded))
     port = None
     if args.no_check:
         checked = "Its port of canna was <b>not</b> checked for this build."
@@ -864,8 +920,8 @@ def main() -> None:
                 "node not found: load it (see window-viewer.sbatch) or pass --no-check"
             )
         port = {
-            band: check_port(band, problem, data, banks[band], node)
-            for band, (problem, data) in bands.items()
+            band: check_port(band, problem, bands[band], banks[band], node)
+            for band, problem in problems.items()
         }
         checked = (
             "Its port was checked under node against canna's <code>preprocess</code>,"
@@ -880,9 +936,20 @@ def main() -> None:
     )
     page = (
         PAGE.replace("__CORE__", JS_CORE)
-        .replace("__DATA__", json.dumps({band: data for band, (_, data) in bands.items()}))
+        .replace("__DATA__", json.dumps(bands))
         .replace("__BANK__", json.dumps(banks))
-        .replace("__PAGE__", json.dumps(dict(port=port)))
+        .replace(
+            "__PAGE__",
+            json.dumps(
+                dict(
+                    port=port,
+                    tolerances=TOLERANCES,
+                    crowding=crowded,
+                    crowding_windows=CROWDING_WINDOWS,
+                    visible=VISIBLE_SNR,
+                )
+            ),
+        )
         .replace("__SUB__", f"Built {date.today().isoformat()}. {checked}")
         .replace("__PARTS__", parts)
     )

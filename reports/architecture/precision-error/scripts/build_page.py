@@ -1,4 +1,4 @@
-"""Write precision-error.html from data/<run>-<platform>.json: each bf16 mode's error against float32, per block and in posterior widths.
+"""Write precision-error.html from data/<run>-band<b>-<platform>.json: each bf16 mode's error against float32, per block and in posterior widths.
 
 Stdlib only; run from the repo root:
     python reports/architecture/precision-error/scripts/build_page.py
@@ -30,9 +30,9 @@ def report(runs: dict) -> None:
             if mode == r["reference"]:
                 continue
             out = [row[-1][0] for row in r["decode"][mode]]
-            enc_k = r["encode"][mode]["k"][-1][0]
+            registers = r["encode"][mode]["registers"][-1][0]
             print(
-                f"  {mode}: output token rel err (median) per t {[f'{v:.2g}' for v in out]}, last-block k {enc_k:.2g}"
+                f"  {mode}: output token rel err (median) per t {[f'{v:.2g}' for v in out]}, registers {registers:.2g}"
             )
             for i, t in enumerate(r["t_grid"]):
                 vals = flat([obs[i] for obs in r["x1_over_width"][mode]])
@@ -115,14 +115,14 @@ svg text { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nu
 <main>
 <div id="err"></div>
 <h1>How much does bf16 move the flow?</h1>
-<p class="sub">The same trained parameters and inputs run through the network in each precision mode: <code>none</code> (float32, the reference), <code>attention</code> (bf16 attention cache and softmax-weighted values, float32 backbone) and <code>backbone</code> (bf16 backbone, the training default). A float64 backbone shows the reference's own floor. Errors are reported per block as relative token error and, at the output, in units of each source's posterior width. This page covers accuracy only; for speed and memory see <a href="../../benchmarks/step-time-memory/">step-time-memory</a>.</p>
+<p class="sub">The same trained parameters and inputs run through the network in each precision mode: <code>none</code> (float32, the reference) and <code>backbone</code> (bf16 backbone, the training default). A float64 backbone shows the reference's own floor. Errors are reported per block as relative token error and, at the output, in units of each source's posterior width. This page covers accuracy only; for speed and memory see <a href="../../benchmarks/step-time-memory/">step-time-memory</a>.</p>
 <div class="bar"><div><span class="k">Run</span><span class="seg" id="run"></span></div></div>
 <div id="smoke"></div>
 <div id="platform"></div>
 <div class="tiles" id="tiles"></div>
 <div class="card">
   <h2>Where in the network does the error enter?</h2>
-  <p class="note">‖h<sub>mode</sub> − h<sub>f32</sub>‖ / ‖h<sub>f32</sub>‖ per token, median (solid) and 90th percentile (dashed) over tokens, draws and injections. The source stream is shown after each decode block, starting from its input (block 0) and ending at the backbone's output. The bf16 unit roundoff, 2<sup>−8</sup> ≈ 0.004, is the dotted line.</p>
+  <p class="note">‖h<sub>mode</sub> − h<sub>f32</sub>‖ / ‖h<sub>f32</sub>‖ per token, median (solid) and 90th percentile (dashed) over tokens, draws and injections. The source stream is shown after each block, starting from its input (block 0) and ending at the backbone's output. The bf16 unit roundoff, 2<sup>−8</sup> ≈ 0.004, is the dotted line.</p>
   <div class="controls"><div><span class="k">t</span><span class="seg" id="t"></span></div></div>
   <div class="legend" id="lg-blocks"></div>
   <div id="p-blocks"></div>
@@ -138,7 +138,7 @@ svg text { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nu
 </div>
 <div class="card">
   <h2>Does it survive the sampler?</h2>
-  <p class="note">The default sampler (midpoint x-steps) from the same base draws in every mode. Left axis: the median over draws of |x<sub>mode</sub> − x<sub>f32</sub>| in posterior widths, per source and coordinate. The table gives the ratio of each mode's sample width (1.4826 × MAD) to the float32 sample width.</p>
+  <p class="note">The default sampler (Heun steps) from the same base draws in every mode. Left axis: the median over draws of |x<sub>mode</sub> − x<sub>f32</sub>| in posterior widths, per source and coordinate. The table gives the ratio of each mode's sample width (1.4826 × MAD) to the float32 sample width.</p>
   <div class="controls"><div><span class="k">Coordinate</span><span class="seg" id="coord2"></span></div></div>
   <div class="legend" id="lg-e2e"></div>
   <div id="p-e2e"></div>
@@ -146,7 +146,7 @@ svg text { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nu
 </div>
 <div class="card">
   <h2>Can a bf16 token tell a 1σ move apart?</h2>
-  <p class="note">At the truth (t = 0.99, x̂ = x), each coordinate in turn is moved by one posterior width. The plot shows the change this makes to that source's float32 decode-input token, divided by the error from rounding that token to bf16. Below 1 (dotted), a backbone-mode network cannot see the move in its input.</p>
+  <p class="note">At the truth (t = 0.99, x<sub>t</sub> = t x<sub>1</sub>), each coordinate in turn is moved by one posterior width. The plot shows the change this makes to that source's float32 token entering the first block, divided by the error from rounding that token to bf16. Below 1 (dotted), a backbone-mode network cannot see the move in its input.</p>
   <div class="legend" id="lg-token"></div>
   <div id="p-token"></div>
 </div>
@@ -160,7 +160,7 @@ window.onerror = (msg, src, line) => { const e = document.getElementById("err");
 const D = __DATA__;
 const RUNS = Object.keys(D.runs);
 const COORDS = D.coords;
-const MCOL = {none: "var(--ink-2)", attention: "var(--g0)", backbone: "var(--g1)", f64: "var(--g2)"};
+const MCOL = {none: "var(--ink-2)", backbone: "var(--g1)", f64: "var(--g2)"};
 const CCOL = ["var(--g0)", "var(--g1)", "var(--g2)", "var(--g3)", "var(--g4)", "var(--bad)", "var(--ink-2)", "var(--muted)"];
 const S = {run: RUNS[RUNS.length - 1], t: "3", t2: "3", coord: "all", coord2: "all"};
 const esc = s => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
@@ -222,7 +222,7 @@ function render() {
   const x1b = flat(r.x1_over_width.backbone.map(o => o[ti]));
   const e2eb = flat(r.e2e_displacement.backbone);
   document.getElementById("tiles").innerHTML = [
-    tile("Run", esc(r.config), `${esc(r.run)}, epoch ${r.epoch}, commit ${r.commit.slice(0, 7)}`),
+    tile("Run", esc(r.config), `subband ${r.subband}, ${Math.min(...r.f_mhz).toFixed(2)}–${Math.max(...r.f_mhz).toFixed(2)} mHz, ${esc(r.run)}, epoch ${r.epoch}, commit ${r.commit.slice(0, 7)}`),
     tile("Device", esc(r.platform), `${esc(r.device)}; float32 matmul precision ${esc(r.matmul_precision)}`),
     tile("backbone |Δx̂₁| at t = 0.99", fmt(median(x1b), 2) + " σ", `median over sources and coordinates; max ${fmt(Math.max(...x1b.filter(Number.isFinite)), 2)} σ`),
     tile("backbone after the sampler", fmt(median(e2eb), 2) + " σ", `median draw displacement; max ${fmt(Math.max(...e2eb.filter(Number.isFinite)), 2)} σ`),
@@ -231,13 +231,13 @@ function render() {
   // per-block relative error along the decode stream
   const t = Number(S.t);
   const nb = r.decode[r.reference][t].length;
-  const series = modes.flatMap(m => [0, 1].map(q => ({pts: r.decode[m][t].map((v, b) => [b, lg(v[q])]), color: MCOL[m], dash: q ? "6 4" : "", width: q ? 1.4 : 2, tip: b => `${m}, ${b === 0 ? "decode input" : b === nb - 1 ? "backbone output" : "after block " + b}: ${q ? "p90" : "median"} ${fmt(r.decode[m][t][b][q])}`})));
+  const series = modes.flatMap(m => [0, 1].map(q => ({pts: r.decode[m][t].map((v, b) => [b, lg(v[q])]), color: MCOL[m], dash: q ? "6 4" : "", width: q ? 1.4 : 2, tip: b => `${m}, ${b === 0 ? "input" : b === nb - 1 ? "backbone output" : "after block " + b}: ${q ? "p90" : "median"} ${fmt(r.decode[m][t][b][q])}`})));
   legend("lg-blocks", modes.map(m => [MCOL[m], "", m]).concat([["var(--ink-2)", "6 4", "90th percentile"]]));
-  chart(document.getElementById("p-blocks"), {label: "relative error per block", x: [0, nb - 1], y: logSpan(series.flatMap(s => s.pts.map(p => p[1])).concat([Math.log10(2 ** -8)])), ylog: true, xticks: Array.from({length: nb}, (_, i) => i), xfmt: b => b === 0 ? "in" : b === nb - 1 ? "out" : String(b), xlabel: "decode block", ylabel: "relative token error", hlines: [{y: Math.log10(2 ** -8), label: "2⁻⁸"}], series});
-  const nl = r.encode[r.reference].k.length;
-  document.getElementById("t-encode").innerHTML = `<table class="tbl"><tr><th>data stream (median / p90)</th>${Array.from({length: nl}, (_, l) => `<th>block ${l + 1}</th>`).join("")}</tr>` +
-    modes.flatMap(m => ["y", "k", "v"].map(key => `<tr><td>${m}, ${key === "y" ? "tokens entering" : key === "k" ? "cached keys" : "cached values"}</td>${r.encode[m][key].map(v => `<td>${fmt(v[0], 2)} / ${fmt(v[1], 2)}</td>`).join("")}</tr>`)).join("") +
-    `</table><p class="note">The data stream is encoded once per observation and cached for every sampler step, so its error is shared by every draw. This is the same relative token error, for the data tokens entering each block and for each block's cached keys and values.</p>`;
+  chart(document.getElementById("p-blocks"), {label: "relative error per block", x: [0, nb - 1], y: logSpan(series.flatMap(s => s.pts.map(p => p[1])).concat([Math.log10(2 ** -8)])), ylog: true, xticks: Array.from({length: nb}, (_, i) => i), xfmt: b => b === 0 ? "in" : b === nb - 1 ? "out" : String(b), xlabel: "block", ylabel: "relative token error", hlines: [{y: Math.log10(2 ** -8), label: "2⁻⁸"}], series});
+  const nl = r.encode[r.reference].data.length;
+  document.getElementById("t-encode").innerHTML = `<table class="tbl"><tr><th>data stream (median / p90)</th>${Array.from({length: nl}, (_, l) => `<th>${l ? "block " + l : "in"}</th>`).join("")}</tr>` +
+    modes.flatMap(m => ["data", "registers"].map(key => `<tr><td>${m}, ${key === "data" ? "data tokens" : "frame registers"}</td>${r.encode[m][key].map(v => `<td>${fmt(v[0], 2)} / ${fmt(v[1], 2)}</td>`).join("")}</tr>`)).join("") +
+    `</table><p class="note">The data and the frame registers never see the noisy point, so their error is shared by every draw of an observation. This is the same relative token error, for the tokens entering the first block and leaving each block. Nothing reads the data after the last block.</p>`;
 
   // x1 error per source in posterior widths, against SNR
   const t2 = Number(S.t2), pick = row => S.coord === "all" ? median(row) : row[Number(S.coord)];
@@ -274,7 +274,7 @@ MEANS = """
 <ul>
 <li><b>Read the output in widths, not as relative error.</b> A relative error of 10<sup>−3</sup> in x̂<sub>1</sub> does not matter at SNR 10, but it can be several posterior widths in f0 at SNR 1000. The second and third cards show which sources and coordinates cross 0.1 σ.</li>
 <li><b>A late-t error moves samples further than an early one.</b> The velocity is (x̂<sub>1</sub> − x)/(1 − t), so at late t a fixed x̂<sub>1</sub> error becomes a large velocity error. But the step toward x̂<sub>1</sub> shrinks to match, so the end-to-end card is the number that decides.</li>
-<li><b>The cached data stream is shared by every draw.</b> An error in the data stream's keys and values shifts every draw from that observation the same way, which shows up as a bias rather than as extra width.</li>
+<li><b>The data stream is shared by every draw.</b> An error in the data stream or the frame shifts every draw from that observation the same way, which shows up as a bias rather than as extra width.</li>
 <li><b>CPU numbers bound the casts, not the GPU's arithmetic.</b> Training runs bf16 on GPU tensor cores. Rerun on a GPU for the numbers that describe a trained run's own sampler.</li>
 </ul>
 """

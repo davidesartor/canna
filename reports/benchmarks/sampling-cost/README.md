@@ -1,5 +1,7 @@
 # Sampling cost: what one LISA posterior costs, flow against MCMC (2026-10-24)
 
+**2026-12-27:** Numbers from 2026-10-24 on the old narrow and full bands and the 10-22 network; the scripts now take the five subbands (`band1` ... `band5`) and everything here has to be rerun on them. The MCMC seconds are the old bands' chains too.
+
 > **Timed on the 10-22 network** (measured 2026-10-24, src at 54f11d7 or earlier, before the catalogue
 > prior, unordered sources, the x1 head and the per-source frame). The scripts follow HEAD and were
 > not rerun. The MCMC seconds are older chains and unaffected. The narrow rows use the old narrow band (32 response points, 128 bins, f₀ ≤ 1.26 mHz); since

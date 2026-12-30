@@ -13,8 +13,8 @@ REPORT = Path(__file__).parents[1]
 def settings() -> list[dict]:
     """Every data/<setting>.json, runs first, then mocks by band and mock."""
     out = [json.loads(p.read_text()) for p in sorted((REPORT / "data").glob("*.json"))]
-    # the current eval catalogue: 128 windows (512 sources at S = 4); older records (10 or 64 windows) are left out
-    out = [d for d in out if d["n_eval"] == 512]
+    # records of the retired two-band layout have no window count
+    out = [d for d in out if "n_windows" in d]
     return sorted(out, key=lambda d: (d["group"] != "run", d["setting"]))
 
 
@@ -90,32 +90,30 @@ tr.hl td { background: color-mix(in srgb, var(--warn) 18%, transparent); }
 <div class="top">
   <div class="bar"><span class="k">Setting</span><span class="seg" id="group"></span>
     <span id="runbar"><span class="seg" id="run"></span></span>
-    <span id="mockbar"><span class="k">Band</span><span class="seg" id="band"></span> <span class="k">Mock</span><span class="seg" id="mock"></span></span></div>
+    <span id="mockbar"><span class="k">Subband</span><span class="seg" id="band"></span> <span class="k">Mock</span><span class="seg" id="mock"></span></span></div>
   <div class="sib"><b>Posterior eval:</b>
     <a href="../test-power/test-power.html">test-power</a><a href="../sampler-convergence/sampler-convergence.html">sampler-convergence</a><a href="../robustness/robustness.html">robustness</a><a href="../mock-flows/mock-flows.html">mock-flows</a><a href="../reference-comparison/reference-comparison.html">reference-comparison</a><b>fisher-scorecard</b><a href="../calibration/calibration.html">calibration</a><a href="../data-space-checks/data-space-checks.html">data-space-checks</a><a href="../proper-scores/proper-scores.html">proper-scores</a></div>
 </div>
 <h1>Is the flow as sharp as the Fisher bound, and are its widths honest?</h1>
-<p class="sub">The eval's scorecard scores each source's f0 draws against the truth: width over the monochromatic Fisher bound, the offset in widths, and how often the truth lies inside the central 68% and 95%. Where the eval kept its draws, the width of every parameter is also compared with the repo's Fisher forecast.</p>
+<p class="sub">The eval's scorecard scores each source's f0 draws against the truth: width over the full Fisher forecast, the offset in widths, and how often the truth lies inside the central 68% and 95%. The width of every parameter is compared with the same forecast.</p>
 <div class="banner" id="banner"></div>
 <div class="tiles" id="tiles"></div>
 
 <div class="card">
   <h2>How wide is f0 against the Fisher bound?</h2>
-  <p class="note">One dot per source: the f0 width (1.4826 × MAD of its matched draws) over <code>ideal</code> = √3 / (π·SNR) bins, the monochromatic bound, against the source's SNR. Dashed line: 1.0. Dotted line: the fisher mock's median ratio (narrow band), so a flow at 1.0 is slightly sharper than a calibrated Gaussian. Horizontal ticks are the median per SNR band.</p>
-  <div class="legend" id="lg"></div>
+  <p class="note">One dot per source: the f0 width (1.4826 × MAD of its draws) over the width of the Fisher forecast's draws for the same source, against the source's SNR over the instrument and the unresolved sources. Dashed line: 1.0. Dotted line: the fisher mock's median in the same subband. Horizontal ticks are the median per SNR band.</p>
   <div id="p-width"></div>
 </div>
 
 <div class="card">
   <h2>Are the offsets consistent with the widths?</h2>
-  <p class="note">Left: pull = (median of the matched f0 draws − truth) / width, against SNR; a calibrated Gaussian has 68% of dots within ±1 and median |pull| 0.67. Right: all pulls as a histogram, against N(0, 1). Pulls use <code>match_sources</code>, which relabels each draw toward the truth, so they err on the optimistic side.</p>
+  <p class="note">Left: pull = (median of the f0 draws − truth) / width, against SNR; a calibrated Gaussian has 68% of dots within ±1 and median |pull| 0.67. Right: all pulls as a histogram, against N(0, 1).</p>
   <div class="two"><div id="p-pull"></div><div id="p-hist"></div></div>
 </div>
 
 <div class="card">
   <h2>Is the truth inside the credible intervals?</h2>
   <p class="note">Left: share of sources whose truth lies in the central 68% and 95% of their f0 draws, per SNR band, with 95% Wilson whiskers (sources in one window are treated as independent) and the nominal levels dashed. Right: the histogram of the truth's rank among the draws (flat when calibrated; U is too narrow, hump too wide), with the ±2σ binomial band.</p>
-  <div class="bar"><span class="k">Injections</span><span class="seg" id="subset"></span></div>
   <div class="two"><div id="p-cov"></div><div id="p-rank"></div></div>
 </div>
 
@@ -131,8 +129,8 @@ tr.hl td { background: color-mix(in srgb, var(--warn) 18%, transparent); }
 
 <div class="card">
   <h2>Does the scorecard see each mock's defect?</h2>
-  <p class="note">The mocks are a fixed check, not findings. Each row is one mock of the chosen band. Columns: median f0 width over <code>ideal</code> and in68 for sources below SNR 40 and at or above 100 (all injections), the f0 flow-over-Fisher median over the 64 eval injections, and whether each view flags the defect: <b>width</b> when the f0 flow/Fisher ratio is outside 0.8–1.25, <b>coverage</b> when overall in68 is outside 0.58–0.78.</p>
-  <div class="bar"><span class="k">Band</span><span class="seg" id="mband"></span></div>
+  <p class="note">The mocks are a fixed check, not findings. Each row is one mock of the chosen subband. Columns: median f0 width over the Fisher forecast and in68 for sources below SNR 40 and at or above 100, both over all sources, and whether each view flags the defect: <b>width</b> when the f0 ratio is outside 0.8–1.25, <b>coverage</b> when overall in68 is outside 0.58–0.78.</p>
+  <div class="bar"><span class="k">Subband</span><span class="seg" id="mband"></span></div>
   <div class="scroll"><table id="t-mock"></table></div>
 </div>
 
@@ -146,23 +144,22 @@ window.onerror = (msg, src, line) => { const e = document.getElementById("err");
 const D = __DATA__;
 const BY = Object.fromEntries(D.map(d => [d.setting, d]));
 const RUNS = D.filter(d => d.group === "run"), MOCKS = D.filter(d => d.group === "mock");
-const BANDS = ["narrow", "full"].filter(b => MOCKS.some(d => d.band === b)), MOCKNAMES = ["fisher", "wide", "narrow", "biased", "prior", "phases-prior", "loud-floor"].filter(m => MOCKS.some(d => d.mock === m));
+const BANDS = ["1", "2", "3", "4", "5"].filter(b => MOCKS.some(d => String(d.band) === b)), MOCKNAMES = ["fisher", "wide", "narrow", "biased", "prior", "phases-prior", "loud-floor"].filter(m => MOCKS.some(d => d.mock === m));
 const PARAMS = ["f0", "fdot", "A", "lon", "lat", "psi", "iota", "phi0"];
 const EDGES = [[0, 15], [15, 40], [40, 100], [100, Infinity]];
-const S = {group: RUNS.length ? "run" : "mock", run: RUNS.length ? RUNS[0].setting : "", band: BANDS[0], mock: "fisher", subset: "all", param: "f0", mband: BANDS[0]};
+const S = {group: RUNS.length ? "run" : "mock", run: RUNS.length ? RUNS[0].setting : "", band: BANDS[0], mock: "fisher", param: "f0", mband: BANDS[0]};
 const NS = "http://www.w3.org/2000/svg";
 const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
 const ok = v => v !== null && v !== undefined && Number.isFinite(v);
-const fmt = v => !ok(v) ? "–" : Math.abs(v) >= 1e4 ? v.toExponential(1) : Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : Math.abs(v) >= 0.1 ? v.toFixed(2) : v.toExponential(1);
+const fmt = v => !ok(v) ? "–" : v === 0 ? "0" : Math.abs(v) >= 1e4 ? v.toExponential(1) : Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : Math.abs(v) >= 0.1 ? v.toFixed(2) : v.toExponential(1);
 const med = v => { const s = v.filter(ok).sort((a, b) => a - b); if (!s.length) return NaN; const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
-const cur = () => S.group === "run" ? BY[S.run] : BY[`mock-${S.band}-${S.mock}`];
+const cur = () => S.group === "run" ? BY[S.run] : BY[`mock-band${S.band}-${S.mock}`];
 
 function rowsOf(d) {
   const r = d.rows, n = r.snr.length, out = [];
-  for (let i = 0; i < n; i++) out.push({snr: r.snr[i], width: r.width[i], ideal: r.ideal[i], offset: r.offset[i], rank: r.rank[i], in68: !!r.in68[i], in95: !!r.in95[i], eval: !!r.is_eval[i], inj: r.injection[i]});
+  for (let i = 0; i < n; i++) out.push({snr: r.snr[i], width: r.width[i], ideal: r.ideal[i], offset: r.offset[i], rank: r.rank[i], in68: !!r.in68[i], in95: !!r.in95[i], inj: r.injection[i]});
   return out;
 }
-const subsetRows = rows => S.subset === "all" ? rows : rows.filter(r => (S.subset === "eval") === r.eval);
 
 function svgEl(tag, attrs, text) {
   const e = document.createElementNS(NS, tag);
@@ -177,7 +174,7 @@ function niceTicks(lo, hi, n = 5) {
   return out;
 }
 // a chart frame with linear or log axes; returns scale functions and the svg
-function frame(host, {w = 480, h = 300, xlog, ylog, xdom, ydom, xlabel, ylabel}) {
+function frame(host, {w = 480, h = 300, xlog, ylog, xdom, ydom, xticks, xlabel, ylabel}) {
   const m = {l: 52, r: 12, t: 10, b: 38}, svg = svgEl("svg", {viewBox: `0 0 ${w} ${h}`, role: "img"});
   const tx = xlog ? Math.log10 : v => v, ty = ylog ? Math.log10 : v => v;
   const x = v => m.l + (tx(v) - tx(xdom[0])) / (tx(xdom[1]) - tx(xdom[0])) * (w - m.l - m.r);
@@ -185,13 +182,16 @@ function frame(host, {w = 480, h = 300, xlog, ylog, xdom, ydom, xlabel, ylabel})
   const ticks = (dom, log) => {
     if (!log) return niceTicks(dom[0], dom[1]);
     const out = []; for (let e = Math.ceil(Math.log10(dom[0]) - 1e-9); e <= Math.floor(Math.log10(dom[1]) + 1e-9); e++) out.push(Math.pow(10, e));
+    // under two decades, powers of ten alone leave the axis nearly unlabelled
+    if (Math.log10(dom[1] / dom[0]) < 2) for (let e = Math.floor(Math.log10(dom[0])); e <= Math.log10(dom[1]); e++)
+      for (const k of [2, 5]) { const t = k * Math.pow(10, e); if (t >= dom[0] && t <= dom[1]) out.push(t); }
     return out;
   };
   for (const t of ticks(ydom, ylog)) {
     svg.append(svgEl("line", {x1: m.l, x2: w - m.r, y1: y(t), y2: y(t), stroke: "var(--grid)"}));
     svg.append(svgEl("text", {x: m.l - 6, y: y(t) + 4, "text-anchor": "end"}, fmt(t)));
   }
-  for (const t of ticks(xdom, xlog)) {
+  for (const t of xticks ?? ticks(xdom, xlog)) {
     svg.append(svgEl("line", {x1: x(t), x2: x(t), y1: m.t, y2: h - m.b, stroke: "var(--grid)"}));
     svg.append(svgEl("text", {x: x(t), y: h - m.b + 14, "text-anchor": "middle"}, fmt(t)));
   }
@@ -214,9 +214,6 @@ function hline(f, v, dash, label, color = "var(--ref)") {
   f.g.append(svgEl("line", {x1: f.m.l, x2: f.w - f.m.r, y1: f.y(v), y2: f.y(v), stroke: color, "stroke-dasharray": dash, "stroke-width": 1}));
   if (label) f.svg.append(svgEl("text", {x: f.w - f.m.r - 2, y: f.y(v) - 3, "text-anchor": "end", class: "lbl"}, label));
 }
-function legend(items) {
-  document.getElementById("lg").innerHTML = items.map(([c, filled, t]) => `<span><svg width="12" height="12" viewBox="0 0 12 12" style="width:12px"><circle cx="6" cy="6" r="4" fill="${filled ? c : "none"}" stroke="${c}" stroke-width="1.5"/></svg>${t}</span>`).join("");
-}
 function wilson(k, n) {
   const z = 1.96, p = k / n, d = 1 + z * z / n, c = (p + z * z / (2 * n)) / d, h = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d;
   return [c - h, c + h];
@@ -237,11 +234,11 @@ function seg(id, items, key, after) {
   host.innerHTML = items.map(([v, t]) => `<button type="button" data-v="${esc(v)}" aria-pressed="${String(S[key]) === String(v)}">${t}</button>`).join("");
   host.onclick = e => { const b = e.target.closest("button"); if (b) { S[key] = b.dataset.v; writeHash(); render(); } };
 }
-function writeHash() { history.replaceState(null, "", "#" + new URLSearchParams({g: S.group, run: S.run, band: S.band, mock: S.mock, subset: S.subset, param: S.param, mband: S.mband})); }
+function writeHash() { history.replaceState(null, "", "#" + new URLSearchParams({g: S.group, run: S.run, band: S.band, mock: S.mock, param: S.param, mband: S.mband})); }
 function readHash() {
   const h = new URLSearchParams(location.hash.slice(1)), set = (k, key, ok2) => { const v = h.get(k); if (v && ok2(v)) S[key] = v; };
   set("g", "group", v => v === "run" ? RUNS.length : MOCKS.length); set("run", "run", v => BY[v]); set("band", "band", v => BANDS.includes(v));
-  set("mock", "mock", v => MOCKNAMES.includes(v)); set("subset", "subset", v => ["all", "eval", "random"].includes(v)); set("param", "param", v => PARAMS.includes(v)); set("mband", "mband", v => BANDS.includes(v));
+  set("mock", "mock", v => MOCKNAMES.includes(v)); set("param", "param", v => PARAMS.includes(v)); set("mband", "mband", v => BANDS.includes(v));
 }
 
 function controls() {
@@ -250,10 +247,9 @@ function controls() {
   seg("group", groups, "group");
   document.getElementById("runbar").style.display = S.group === "run" ? "" : "none";
   document.getElementById("mockbar").style.display = S.group === "mock" ? "" : "none";
-  seg("run", RUNS.map(d => [d.setting, `${esc(d.run)} · epoch ${d.epoch} · ${d.ode_steps} steps`]), "run");
+  seg("run", RUNS.map(d => [d.setting, `${esc(d.run)} · subband ${d.band} · epoch ${d.epoch} · ${d.ode_steps} steps`]), "run");
   seg("band", BANDS.map(b => [b, b]), "band");
   seg("mock", MOCKNAMES.map(m => [m, m]), "mock");
-  seg("subset", [["all", "all"], ["eval", "64 eval"], ["random", "random"]], "subset");
   seg("param", PARAMS.map(p => [p, p]), "param");
   seg("mband", BANDS.map(b => [b, b]), "mband");
 }
@@ -261,29 +257,27 @@ function controls() {
 function render() {
   controls();
   const d = cur(); if (!d) return;
-  const rows = rowsOf(d), sub = subsetRows(rows);
+  const rows = rowsOf(d);
   const banner = document.getElementById("banner");
   banner.style.display = "";
   banner.innerHTML = d.group === "run"
-    ? `<b>Smoke run.</b> ${esc(d.run)} is a 2,000-step narrow-XS pipeline test stopped at epoch ${d.epoch}: its widths are near the prior's and say nothing about a trained flow. Real findings need the narrow-B and full-B runs.`
-    : `<b>Mock flow.</b> A linearised-Gaussian stand-in for a posterior (<code>${esc(d.mock)}</code>, ${esc(d.band)} band), run through the repo's own eval. It is a fixed check that each view sees what it should, not a result about any flow.`;
+    ? `<b>Run.</b> ${esc(d.run)}, subband ${d.band}: ${d.n_windows} eval windows × ${d.n_sources} sources.`
+    : `<b>Mock flow.</b> A linearised-Gaussian stand-in for a posterior (<code>${esc(d.mock)}</code>, subband ${d.band}), run through the repo's own eval. It is a fixed check that each view sees what it should, not a result about any flow.`;
   const found = rows.filter(r => r.width < 1).length / rows.length;
   const tile = (k, v, s) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="d">${s}</div></div>`;
   document.getElementById("tiles").innerHTML =
-    tile("Sources scored", rows.length, `${d.n_eval} eval rows + ${d.n_rows - d.n_eval} random`) +
-    tile("Median f0 width / ideal", fmt(med(rows.map(r => r.width / r.ideal))), "1.0 = monochromatic bound") +
+    tile("Sources scored", rows.length, `${d.n_windows} windows × ${d.n_sources}`) +
+    tile("Median f0 width / Fisher", fmt(med(rows.map(r => r.width / r.ideal))), "1.0 = the Fisher forecast") +
     tile("Overall in68 / in95", `${(100 * rows.filter(r => r.in68).length / rows.length).toFixed(0)}% / ${(100 * rows.filter(r => r.in95).length / rows.length).toFixed(0)}%`, "nominal 68% / 95%") +
-    tile("Found (width < 1 bin)", `${(100 * found).toFixed(0)}%`, d.fisher ? "draws kept: Fisher card on" : "no draws.npz: Fisher card off");
+    tile("Found (width < 1 bin)", `${(100 * found).toFixed(0)}%`, "of all sources");
 
-  // width over ideal
-  legend([["var(--s2)", true, "eval injections"], ["var(--s1)", false, "random injections"]]);
+  // width over the Fisher forecast
   const ok1 = rows.filter(r => r.width > 0 && r.ideal > 0);
-  const ratios = ok1.map(r => r.width / r.ideal), refRow = BY["mock-narrow-fisher"];
+  const ratios = ok1.map(r => r.width / r.ideal), refRow = BY[`mock-band${d.band}-fisher`];
   const xdom = logDom(rows.map(r => r.snr), 1.1), ydom = logDom([...ratios, 0.9, 1.3], 1.3);
-  let f = frame(document.getElementById("p-width"), {xlog: true, ylog: true, xdom, ydom, xlabel: "source SNR", ylabel: "f0 width / ideal"});
-  hline(f, 1, "5 4", "ideal 1.0"); if (refRow) hline(f, med(rowsOf(refRow).map(r => r.width / r.ideal)), "1 3", "fisher mock");
-  for (const r of ok1.filter(r => !r.eval)) f.g.append(dot(f, r.snr, r.width / r.ideal, 0, "var(--s1)", false, `inj ${r.inj}, SNR ${fmt(r.snr)}: width ${fmt(r.width)} bins, ×ideal ${fmt(r.width / r.ideal)}`));
-  for (const r of ok1.filter(r => r.eval)) f.g.append(dot(f, r.snr, r.width / r.ideal, 0, "var(--s2)", true, `eval inj ${r.inj}, SNR ${fmt(r.snr)}: width ${fmt(r.width)} bins, ×ideal ${fmt(r.width / r.ideal)}`));
+  let f = frame(document.getElementById("p-width"), {w: 980, h: 340, xlog: true, ylog: true, xdom, ydom, xlabel: "source SNR", ylabel: "f0 width / Fisher width"});
+  hline(f, 1, "5 4", "Fisher 1.0"); if (refRow) hline(f, med(rowsOf(refRow).map(r => r.width / r.ideal)), "1 3", "fisher mock");
+  for (const r of ok1) f.g.append(dot(f, r.snr, r.width / r.ideal, 0, "var(--s1)", false, `window ${r.inj}, SNR ${fmt(r.snr)}: width ${fmt(r.width)} bins, ×Fisher ${fmt(r.width / r.ideal)}`));
   bandTicks(f, ok1, r => r.width / r.ideal, "var(--ink)");
 
   // pulls
@@ -291,8 +285,7 @@ function render() {
   const zlim = Math.max(3, Math.min(8, Math.max(...pr.map(r => Math.abs(r.z))) * 1.05));
   f = frame(document.getElementById("p-pull"), {xlog: true, xdom, ydom: [-zlim, zlim], xlabel: "source SNR", ylabel: "pull = offset / width"});
   hline(f, 0, "", ""); hline(f, 1, "5 4", "±1"); hline(f, -1, "5 4", "");
-  for (const r of pr.filter(r => !r.eval)) f.g.append(dot(f, r.snr, Math.max(-zlim, Math.min(zlim, r.z)), 0, "var(--s1)", false, `inj ${r.inj}, SNR ${fmt(r.snr)}: pull ${r.z.toFixed(2)}`));
-  for (const r of pr.filter(r => r.eval)) f.g.append(dot(f, r.snr, Math.max(-zlim, Math.min(zlim, r.z)), 0, "var(--s2)", true, `eval inj ${r.inj}, SNR ${fmt(r.snr)}: pull ${r.z.toFixed(2)}`));
+  for (const r of pr) f.g.append(dot(f, r.snr, Math.max(-zlim, Math.min(zlim, r.z)), 0, "var(--s1)", false, `window ${r.inj}, SNR ${fmt(r.snr)}: pull ${r.z.toFixed(2)}`));
   const nb = 24, lo = -4, hi = 4, cnt = new Array(nb).fill(0);
   for (const r of pr) { const k = Math.floor((Math.max(lo, Math.min(hi - 1e-9, r.z)) - lo) / (hi - lo) * nb); cnt[k]++; }
   const dens = cnt.map(c => c / pr.length / ((hi - lo) / nb));
@@ -302,9 +295,9 @@ function render() {
   f.g.append(svgEl("path", {d: path, fill: "none", stroke: "var(--ink)", "stroke-width": 1.5}));
 
   // coverage and ranks
-  const nbands = EDGES.map((e, i) => sub.filter(r => bandOf(r.snr) === i));
+  const nbands = EDGES.map((e, i) => rows.filter(r => bandOf(r.snr) === i));
   const used = nbands.map((m, i) => [m, i]).filter(([m]) => m.length);
-  f = frame(document.getElementById("p-cov"), {xdom: [0, used.length], ydom: [0, 1.05], xlabel: "source SNR band (n)", ylabel: "coverage"});
+  f = frame(document.getElementById("p-cov"), {xdom: [0, used.length], xticks: [], ydom: [0, 1.05], xlabel: "source SNR band (n)", ylabel: "coverage"});
   hline(f, 0.68, "5 4", ""); hline(f, 0.95, "5 4", "");
   used.forEach(([m, i], j) => {
     for (const [k, key, col] of [[0, "in68", "var(--s1)"], [1, "in95", "var(--s3)"]]) {
@@ -319,9 +312,9 @@ function render() {
     f.svg.append(svgEl("text", {x: f.x(j + 0.5), y: f.h - f.m.b + 14, "text-anchor": "middle"}, `${lo2}–${isFinite(hi2) ? hi2 : "∞"} (${m.length})`));
   });
   f.svg.append(svgEl("text", {x: f.m.l + 4, y: f.m.t + 10, class: "lbl"}, "blue in68, green in95"));
-  const nr = 10, rc = new Array(nr).fill(0); for (const r of sub) rc[Math.min(nr - 1, Math.floor(r.rank * nr))]++;
-  const ex = sub.length / nr, sd = Math.sqrt(sub.length * 0.1 * 0.9);
-  f = frame(document.getElementById("p-rank"), {xdom: [0, 1], ydom: [0, Math.max(...rc, ex + 2 * sd) * 1.1], xlabel: `rank of the truth among the draws (${sub.length} sources)`, ylabel: "count"});
+  const nr = 10, rc = new Array(nr).fill(0); for (const r of rows) rc[Math.min(nr - 1, Math.floor(r.rank * nr))]++;
+  const ex = rows.length / nr, sd = Math.sqrt(rows.length * 0.1 * 0.9);
+  f = frame(document.getElementById("p-rank"), {xdom: [0, 1], ydom: [0, Math.max(...rc, ex + 2 * sd) * 1.1], xlabel: `rank of the truth among the draws (${rows.length} sources)`, ylabel: "count"});
   f.g.append(svgEl("rect", {x: f.m.l, width: f.w - f.m.l - f.m.r, y: f.y(ex + 2 * sd), height: f.y(ex - 2 * sd) - f.y(ex + 2 * sd), fill: "var(--grid)", "fill-opacity": 0.7}));
   hline(f, ex, "5 4", "");
   rc.forEach((c, k) => { const b = svgEl("rect", {x: f.x(k / nr) + 1, width: f.x(1 / nr) - f.x(0) - 2, y: f.y(c), height: f.y(0) - f.y(c), fill: "var(--s1)", "fill-opacity": 0.8}); b.append(svgEl("title", {}, `rank ${(k / nr).toFixed(1)}–${((k + 1) / nr).toFixed(1)}: ${c}`)); f.g.append(b); });
@@ -332,20 +325,12 @@ function render() {
 }
 
 function fisherCard(d) {
-  const note = document.getElementById("n-fisher"), body = document.getElementById("fisher-body");
-  if (!d.fisher) {
-    note.textContent = "This setting's eval dir has no draws.npz, so there is no flow-over-Fisher comparison. Re-running the eval with draws kept (or a later run that has them) fills this card.";
-    body.style.display = "none"; return;
-  }
-  body.style.display = "";
-  note.innerHTML = "Per source and parameter on the 64 eval-grid injections: the flow's width (1.4826 × MAD of its <code>matched</code> draws, angles wrapped around the truth) over the width of the repo's <code>fisher_samples</code> forecast, against the source's SNR. 1.0 means as sharp as the Fisher forecast; below 1 is sharper than it; a floor shows as the ratio rising with SNR. <code>fisher</code> is centred on the truth and is a width yardstick only, not a calibrated reference.";
+  document.getElementById("n-fisher").innerHTML = "Per source and parameter: the flow's width (1.4826 × MAD of its draws, angles wrapped around the truth) over the width of the repo's <code>fisher_samples</code> forecast, against the source's SNR. 1.0 means as sharp as the Fisher forecast; below 1 is sharper than it; a floor shows as the ratio rising with SNR. The forecast is centred on the truth: a width yardstick only, not a calibrated reference.";
   const k = PARAMS.indexOf(S.param), pts = [];
   d.fisher.snr.forEach((row, i) => row.forEach((s, j) => pts.push({snr: s, ratio: d.fisher.ratio[i][j][k], i, j})));
-  const f = frame(document.getElementById("p-fisher"), {xlog: true, ylog: true, xdom: logDom(pts.map(p => p.snr), 1.1), ydom: logDom([...pts.map(p => p.ratio), 0.8, 1.25], 1.3), xlabel: "source SNR", ylabel: `${S.param} width / Fisher width`});
+  const f = frame(document.getElementById("p-fisher"), {w: 980, h: 340, xlog: true, ylog: true, xdom: logDom(pts.map(p => p.snr), 1.1), ydom: logDom([...pts.map(p => p.ratio), 0.8, 1.25], 1.3), xlabel: "source SNR", ylabel: `${S.param} width / Fisher width`});
   hline(f, 1, "5 4", "Fisher 1.0");
-  const colors = ["var(--s1)", "var(--s2)", "var(--s3)", "var(--ink-2)"];
-  for (const p of pts) f.g.append(dot(f, p.snr, p.ratio, 0, colors[p.j], true, `eval inj ${p.i}, source ${p.j}, SNR ${fmt(p.snr)}: ${fmt(p.ratio)}× Fisher`));
-  f.svg.append(svgEl("text", {x: f.m.l + 4, y: f.m.t + 10, class: "lbl"}, "colour = source slot (loudest first)"));
+  for (const p of pts) f.g.append(dot(f, p.snr, p.ratio, 0, "var(--s1)", false, `window ${p.i}, slot ${p.j}, SNR ${fmt(p.snr)}: ${fmt(p.ratio)}× Fisher`));
   const t = document.getElementById("t-fisher");
   t.innerHTML = "<tr><th>median flow / Fisher</th>" + PARAMS.map(p => `<th>${p}</th>`).join("") + "</tr>" +
     [["SNR &lt; 100", "low"], ["SNR ≥ 100", "loud"], ["all", "all"]].map(([l, key]) => `<tr><td>${l}</td>${PARAMS.map(p => `<td>${fmt(d.fisher.median_ratio[p][key])}</td>`).join("")}</tr>`).join("");
@@ -357,24 +342,23 @@ function bandRow(d, lo, hi) {
   return {ratio: med(rows.map(r => r.width / r.ideal)), in68: rows.filter(r => r.in68).length / (rows.length || NaN)};
 }
 function mockTable() {
-  const t = document.getElementById("t-mock"), rows = MOCKNAMES.map(m => BY[`mock-${S.mband}-${m}`]).filter(Boolean);
-  const head = "<tr><th>mock</th><th>width/ideal SNR&lt;40</th><th>width/ideal ≥100</th><th>in68 SNR&lt;40</th><th>in68 ≥100</th><th>overall in68</th><th>f0 flow/Fisher</th><th>width view flags</th><th>coverage view flags</th></tr>";
+  const t = document.getElementById("t-mock"), rows = MOCKNAMES.map(m => BY[`mock-band${S.mband}-${m}`]).filter(Boolean);
+  const head = "<tr><th>mock</th><th>width/Fisher SNR&lt;40</th><th>width/Fisher ≥100</th><th>in68 SNR&lt;40</th><th>in68 ≥100</th><th>overall in68</th><th>overall width/Fisher</th><th>width view flags</th><th>coverage view flags</th></tr>";
   const body = rows.map(d => {
     const lowB = bandRow(d, 0, 40), hiB = bandRow(d, 100, Infinity), o68 = overall(d, "in68");
-    const fr = d.fisher ? d.fisher.median_ratio.f0.all : NaN, w = ok(fr) && (fr < 0.8 || fr > 1.25), c = o68 < 0.58 || o68 > 0.78;
+    const fr = d.fisher.median_ratio.f0.all, w = ok(fr) && (fr < 0.8 || fr > 1.25), c = o68 < 0.58 || o68 > 0.78;
     return `<tr${d.mock === "loud-floor" ? ' class="hl"' : ""}><td>${d.mock}</td><td>${fmt(lowB.ratio)}</td><td>${fmt(hiB.ratio)}</td><td>${fmt(lowB.in68)}</td><td>${fmt(hiB.in68)}</td><td>${fmt(o68)}</td><td>${fmt(fr)}</td><td class="${w ? "yes" : "no"}">${w ? "yes" : "no"}</td><td class="${c ? "yes" : "no"}">${c ? "yes" : "no"}</td></tr>`;
   }).join("");
   t.innerHTML = head + body;
 }
 function caveats(d) {
-  const fm = BY["mock-narrow-fisher"], pm = BY["mock-narrow-prior"], lm = BY["mock-narrow-loud-floor"], bm = BY["mock-narrow-biased"];
-  const li = [];
-  if (fm) li.push(`<b>The ideal is the monochromatic bound.</b> The narrow fisher mock, which carries the repo's full Fisher forecast plus the prior, sits at ${fmt(med(rowsOf(fm).map(r => r.width / r.ideal)))}× it over all sources${rowsOf(fm).some(r => r.snr >= 100) ? ` (SNR ≥ 100: ${fmt(bandRow(fm, 100, Infinity).ratio)}×)` : " (no source reaches SNR 100, or even 15: the mocks ran with visible_snr = 0, so they are read at faint SNR only)"}. At faint SNR the width is the prior's, not the bound's, so a ratio away from 1.0 is not a defect there. Full band: ${BY["mock-full-fisher"] ? fmt(med(rowsOf(BY["mock-full-fisher"]).map(r => r.width / r.ideal))) + "× over all sources" : "n/a"}.`);
-  if (pm) li.push(`<b><code>rank</code> and <code>offset</code> are optimistic.</b> <code>match_sources</code> relabels each draw toward the truth. The prior mock ignores the data yet scores overall in68 ${fmt(overall(pm, "in68"))} and in95 ${fmt(overall(pm, "in95"))}; only its width (${fmt(med(rowsOf(pm).map(r => r.width / r.ideal)))}× ideal) shows it. Coverage that looks nominal on a wide posterior proves nothing.`);
-  li.push("<b><code>fisher</code> is centred on the truth.</b> It is a width yardstick, never a calibrated reference: a flow cannot know the truth, and the fisher mock (centred on the data's MAP) is the calibrated stand-in.");
-  if (lm) li.push(rowsOf(lm).some(r => r.snr >= 100) ? `<b>Coverage hides a width floor.</b> Loud-floor reads conservative (overall in68 ${fmt(overall(lm, "in68"))}), but its width over ideal reaches ${fmt(bandRow(lm, 100, Infinity).ratio)}× at SNR ≥ 100 and its f0 flow/Fisher ${fmt(lm.fisher.median_ratio.f0.loud)}×. A real flow with such a floor would pass a coverage-only reading.` : "<b>Loud-floor is not exercised.</b> Its width cap starts at source SNR 18.4 and no eval source reaches it, so it equals the fisher mock here; rerun the mocks once loud sources exist.");
-  if (bm) li.push(`<b>A shift shows in pulls and coverage, not in width.</b> The biased mock keeps its width at ${fmt(med(rowsOf(bm).map(r => r.width / r.ideal)))}× ideal and drops overall in68 to ${fmt(overall(bm, "in68"))}.`);
-  li.push("<b>Sources are not independent.</b> Four sources share a window, and the 64 eval injections are 8 windows × 8 SNR ranks, a stratified set: whiskers and the rank band assume independent sources.");
+  const mock = m => BY[`mock-band${d.band}-${m}`], width = m => fmt(med(rowsOf(mock(m)).map(r => r.width / r.ideal))), li = [];
+  if (mock("fisher")) li.push(`<b>1.0 is the forecast, not the posterior.</b> The fisher mock, a Gaussian posterior centred on the data's own optimum, sits at ${width("fisher")}× in this subband. Where the prior sets the width, a ratio away from 1.0 is not a defect.`);
+  if (mock("prior")) li.push(`<b>Coverage alone proves nothing.</b> The prior mock ignores the data and still scores overall in68 ${fmt(overall(mock("prior"), "in68"))} and in95 ${fmt(overall(mock("prior"), "in95"))}; its width (${width("prior")}×) shows it.`);
+  const lm = mock("loud-floor");
+  if (lm && rowsOf(lm).some(r => r.snr >= 100)) li.push(`<b>Coverage hides a width floor.</b> Loud-floor scores overall in68 ${fmt(overall(lm, "in68"))}, while its width reaches ${fmt(bandRow(lm, 100, Infinity).ratio)}× at SNR ≥ 100.`);
+  if (mock("biased")) li.push(`<b>A shift shows in pulls and coverage, not in width.</b> The biased mock keeps its width at ${width("biased")}× and scores overall in68 ${fmt(overall(mock("biased"), "in68"))}.`);
+  li.push(`<b>Sources are not independent.</b> ${d.n_sources} sources share a window: the whiskers and the rank band assume independent ones, so they are too narrow.`);
   document.getElementById("caveats").innerHTML = li.map(x => `<li>${x}</li>`).join("");
 }
 

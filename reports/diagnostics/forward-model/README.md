@@ -2,32 +2,51 @@
 
 ## Takeaways
 
-- **The simulator is right where the flow-vs-MCMC comparison needs it.**
-  - **TDI.** JaxGB's TDI-1.5 X matches Babak et al.'s equal-arm X to 1.6 × 10⁻⁴ up to 3 mHz.
-    The gap grows as f₀³, to a 5.6 × 10⁻³ median in 9–11 mHz and 1.0 × 10⁻² at worst. The
-    powers agree to 0.33%.
-  - **Units.** The sky-averaged sensitivity over Robson et al.'s curve is flat at 1/2 below
-    4 mHz: 0.4954–0.4992, slope −0.0013.
-  - **Noise.** The noise generator is a standard complex Gaussian at the whitening PSD.
-    ⟨n|n⟩ against χ²(4096) gives KS p = 0.83; Re against N(0, 1/2) gives p = 0.43.
-  - **Response truncation.** `response_points` keeps each source's SNR to 4.5 × 10⁻⁵ but not
-    its spectrum's shape: the median error is 5.6% (narrow-B, R = 64) and 3.9% (full-B, R = 128),
-    falling as R<sup>−0.54</sup> and R<sup>−0.55</sup>.
-  - The residual has median SNR 0.00091 on narrow-B and 0.00065 on full-B; it exceeds 1 for 0.12% of the sources of each. Training, injections and the
-    MCMC reference share that response, so it bounds realism, not the comparison.
+Errors are one standard error. Maxima grow with the number of draws, so quantiles carry the tails.
+
+- **TDI.** JaxGB's TDI-1.5 X matches Babak et al.'s equal-arm X, and the gap grows as f₀^3.0034
+  (± 0.0003). Relative difference over 81,920 sources:
+
+  | f₀ | median | 99% | 99.9% | max |
+  |---|---|---|---|---|
+  | ≤ 3 mHz | (1.50 ± 0.01) × 10⁻⁵ | (1.420 ± 0.005) × 10⁻⁴ | (1.504 ± 0.005) × 10⁻⁴ | 1.8 × 10⁻⁴ |
+  | 9–11 mHz | (4.88 ± 0.04) × 10⁻³ | (7.49 ± 0.06) × 10⁻³ | (8.14 ± 0.08) × 10⁻³ | 8.8 × 10⁻³ |
+  | all subbands | – | (8.2 ± 0.2) × 10⁻³ | (1.53 ± 0.06) × 10⁻² | 2.4 × 10⁻² |
+
+  The powers differ by at most (0.32 ± 0.01)% at the 99.9% quantile, 0.74% at worst. "All
+  subbands" counts each subband equally.
+- **Units.** The sky-averaged sensitivity over Robson et al.'s curve is flat at 1/2 below 4 mHz:
+  0.496153 to 0.499986 (± 0.000001), log-log slope −0.001278 (± 0.000001) over 0.2–2.1 mHz.
+- **Noise.** Over 10⁶ pure-noise windows, Var Re z = 0.50001 ± 0.00002 and E|z|² = 1.00004 ±
+  0.00002. ⟨n|n⟩ against χ²(2048) gives KS p = 0.12, Re z against N(0, 1/2) p = 0.16. The largest
+  deviation is a correlation of adjacent bins of (1.4 ± 0.4) × 10⁻⁴, 3.2 standard errors among
+  some twenty statistics; an independent seed gives (−0.5 ± 0.4) × 10⁻⁴.
+- **Response truncation.** `response_points` keeps each source's SNR (to 1.4 × 10⁻⁴ at worst)
+  but not its spectrum's shape, most coarsely in the low subbands.
+
+  | subband (R) | error, median | error, 99% | residual SNR, median | residual SNR > 1 |
+  |---|---|---|---|---|
+  | 1 (16) | 28.78 ± 0.02% | 38.00 ± 0.04% | 0.889 ± 0.002 | 38.0 ± 0.2% |
+  | 2 (32) | 10.63 ± 0.02% | 18.30 ± 0.05% | 0.689 ± 0.004 | 24.1 ± 0.2% |
+  | 3 (64) | 6.18 ± 0.01% | 11.97 ± 0.02% | 0.143 ± 0.005 | 12.1 ± 0.1% |
+  | 4 (128) | 4.241 ± 0.009% | 8.40 ± 0.02% | 0.0416 ± 0.0004 | 9.2 ± 0.1% |
+  | 5 (256) | 2.979 ± 0.007% | 6.12 ± 0.07% | 0.0215 ± 0.0001 | 3.85 ± 0.06% |
+
+  The median error falls roughly as R^−0.55 to R^−0.61. Training, injections and the MCMC
+  reference share this response, so it bounds realism, not the flow-vs-MCMC comparison.
 
 ## What the page shows
 
 [`forward-model.html`](forward-model.html) is one self-contained page (no CDN, works from
-`file://`). Every card has a question as its title; the band picker lives in the URL hash, and a
-red banner shows any script error.
+`file://`). Every card has a question as its title; the subband picker lives in the URL hash, and
+a red banner shows any script error.
 
 - **Does jaxgb's TDI match the standard equal-arm X?** The relative difference and power ratio
-  per source against f₀.
+  per source against f₀, with binned quantiles and a table of tail quantiles.
 - **Are the sensitivity's units right?** The sky-averaged sensitivity over Robson's curve, per
   frequency.
-- **What does truncating the response cost?** Per band, each source's error against its bin
-  offset, and the ladder in R.
+- **What does truncating the response cost?** Per subband, each source's error against its bin
+  offset, the ladder in R, and a table over all subbands.
 - **Is the noise the Gaussian the likelihood assumes?** The noise generator's moments,
   cross-correlations, PSD tilt and KS tests.
 - **What this means.** The takeaways above, computed from the same data.
@@ -35,40 +54,42 @@ red banner shows any script error.
 ## Method
 
 - [`scripts/forward_model.py`](scripts/forward_model.py) records three checks:
-  - **TDI.** jaxgb's X against Babak et al. 2021 eq. 14, built from the same link envelopes for
-    8192 sources in 2048 windows centred log-uniformly over the band (the catalogue's f₀ marginal
-    leaves 9–11 mHz empty).
-  - **Sky average.** 256 isotropic skies at 16 frequencies over Robson et al. 2019 eq. 13.
-  - **Noise generator.** 3000 pure-noise windows of 1024 bins: moments, cross-correlations, PSD
-    tilt, ⟨n|n⟩ against χ²(4096), and two KS tests.
-- [`scripts/response_points.py`](scripts/response_points.py) draws 4096 prior sources per band.
-  It compares each band's R-bin response with a 16384-point one, and repeats that on a ladder
-  R = 2⁵ … 2¹³.
+  - **TDI.** jaxgb's X against Babak et al. 2021 eq. 14, built from the same link envelopes, for
+    the 4 loudest sources of 4,096 windows per subband. Errors are batch means over 32 blocks of
+    windows.
+  - **Sky average.** 65,536 scrambled-Sobol sky directions at 16 frequencies, ψ averaged exactly,
+    over Robson et al. 2019 eq. 13. Errors are the scatter of 16 independent scrambles.
+  - **Noise generator.** 10⁶ pure-noise windows of 512 bins. Errors are batch means over 100 blocks.
+- [`scripts/response_points.py`](scripts/response_points.py) draws 131,072 prior sources per
+  subband, in windows from `sample_window`, and compares the subband's R-bin response with a
+  16,384-point one. The first 8,192 repeat that on a ladder R = 2⁴ … 2¹³. Errors are batch means
+  over 32 blocks.
 - [`scripts/build_forward_model.py`](scripts/build_forward_model.py) needs only numpy: it
   summarizes `data/` into the page.
 
 ## How to rebuild
 
-From the repo root, on Unity. The records are JAX jobs, the page is not:
+From the repo root, on Unity. The records are GPU jobs, the page is not:
 
 ```bash
-sbatch --partition=cpu,cpu-preempt --account=pi_mehuber_umass_edu --qos=normal \
-    reports/diagnostics/forward-model/scripts/forward-model.sbatch     # forward-model.json, tdi.npz, sky.npz
-sbatch --partition=cpu,cpu-preempt --account=pi_mehuber_umass_edu --qos=normal \
-    reports/diagnostics/forward-model/scripts/response-points.sbatch   # response-points.{json,npz}
+# forward-model.json, tdi.npz, sky.npz (about 3 min)
+sbatch -p gpu,gpu-preempt --account=pi_mehuber_umass_edu --qos=normal --gres=gpu:1080_ti:1 reports/diagnostics/forward-model/scripts/forward-model.sbatch
+# response-points.{json,npz} (about 9 min)
+sbatch -p gpu,gpu-preempt --account=pi_mehuber_umass_edu --qos=normal --gres=gpu:1080_ti:1 reports/diagnostics/forward-model/scripts/response-points.sbatch
 uv run --frozen python reports/diagnostics/forward-model/scripts/build_forward_model.py
 ```
 
-`smoke` as the first argument of either sbatch cuts the counts.
+`smoke` as the first argument of either sbatch cuts the counts and writes to `data/smoke/`.
 
 ## Data
 
-Both records were written at src commit `eaf9fff` with `src/` dirty (this narrow-band change; jobs 66469682 and 66469681, 2026-11-01).
+Both records were written at commit `9f9ffdd` with `src/` clean, on a GTX 1080 Ti (jobs 4098361
+and 4098362).
 
 | file | written by | holds |
 |---|---|---|
-| `data/forward-model.json` | `forward_model.py` | the TDI, sky-average and noise-generator summary numbers, with the commit, seeds and counts |
-| `data/tdi.npz` | `forward_model.py` | per-source f₀, TDI relative difference and power ratio |
-| `data/sky.npz` | `forward_model.py` | the sky-averaged sensitivity over Robson's curve, per frequency |
-| `data/response-points.json` | `response_points.py` | the truncation summary per band (`{band}_…`), with the commit and seed |
-| `data/response-points.npz` | `response_points.py` | per-source f₀, ḟ, bin offset, ρ, residual ρ, relative error, outside power and the ladder errors |
+| `data/forward-model.json` | `forward_model.py` | the TDI, sky-average and noise-generator numbers with their standard errors, the commit, seeds and counts |
+| `data/tdi.npz` | `forward_model.py` | a subsample of per-source f₀, TDI relative difference and power ratio; binned quantiles over all sources |
+| `data/sky.npz` | `forward_model.py` | the sky-averaged sensitivity over Robson's curve, per frequency, with errors |
+| `data/response-points.json` | `response_points.py` | the truncation summary per subband (`band{b}_…`) with standard errors, the commit and seed |
+| `data/response-points.npz` | `response_points.py` | 4,096 sources per subband (f₀, ḟ, bin offset, ρ, residual ρ, relative error, outside power), error quantiles against bin offset, and 256 ladder sources |

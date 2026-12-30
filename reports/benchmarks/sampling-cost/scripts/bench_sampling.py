@@ -1,10 +1,10 @@
-"""Wall time of the flow's posterior sampler per window, for every band x size at its run config.
+"""Wall time of the flow's posterior sampler per window, for every subband x size at its run config.
 
 A fresh network (the weights do not change the cost), one observation per repeat. One JSON line per
 (config, draws) to the output file, skipped when already there.
 
 Run from the repo root (see sampling.sbatch):
-    .venv/bin/python reports/benchmarks/sampling-cost/scripts/bench_sampling.py out.jsonl --configs narrow-XS full-B
+    .venv/bin/python reports/benchmarks/sampling-cost/scripts/bench_sampling.py out.jsonl --configs band1-XS band5-B
 """
 
 import argparse
@@ -15,6 +15,7 @@ from pathlib import Path
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 import jax.random as jr
 
 from canna.lisa import config
@@ -30,14 +31,17 @@ def wall(fn, *args) -> float:
 
 def bench(name: str, n_draws: int, repeats: int) -> dict:
     """First call (compile included) and the steady per-window time of n_draws posterior draws."""
-    cfg = config.load(name)
-    problem, _, state = setup(cfg)
+    band, size = name.split("-")
+    cfg = config.load(size)
+    problems, _, state = setup(cfg)
+    # the subband's window size sets the cost
+    problem = problems[int(band[4:])]
     flow = state.flow
     run = lambda z, y, f: sample_posterior(problem, flow, z, y, f, cfg.ode_steps)
 
     def window(key):
         key_obs, key_z = jr.split(key)
-        obs = train_sample(problem, key_obs)
+        obs = train_sample(problem, key_obs, jnp.zeros(1))
         z = jr.normal(key_z, (n_draws, problem.n_sources, 8))
         return z, obs.y, obs.f
 
@@ -45,7 +49,7 @@ def bench(name: str, n_draws: int, repeats: int) -> dict:
     first_s = wall(run, *window(keys[0]))
     seconds = [wall(run, *window(key)) for key in keys[1:]]
     return dict(
-        config=cfg.name,
+        config=name,
         chip=jax.devices()[0].device_kind,
         bf16=cfg.bf16,
         draws=n_draws,

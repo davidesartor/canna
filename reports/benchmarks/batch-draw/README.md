@@ -1,5 +1,7 @@
 # Batch draw: whether simulating the training batch slows LISA training (2026-10-24)
 
+**2026-12-27:** Numbers from 2026-10-24 on the old narrow and full bands and the 10-22 network; the scripts now take the five subbands (`band1` ... `band5`) and everything here has to be rerun on them.
+
 > **Timed on the 10-22 network** (measured 2026-10-24, src at 54f11d7 or earlier, before the catalogue
 > prior, unordered sources, the x1 head and the per-source frame). The scripts follow HEAD and were
 > not rerun. At HEAD `paths()` draws the base draws with `jr.normal` and x1 by `physical_to_flow`, so

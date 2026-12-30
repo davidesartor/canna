@@ -1,7 +1,7 @@
 """Mock flows: the lisa eval pipeline with the flow's sampler swapped for stand-in posteriors with known defects.
 
-Usage: PYTHONPATH=src python reports/posterior-eval/mock-flows/scripts/mock_eval.py <band> [--mocks a,b] [--n-validation N] [--n-random N]
-Writes data/<band>/<mock>/{eval.yaml, draws.npz, scorecard.npz, mock.json}.
+Usage: PYTHONPATH=src python reports/posterior-eval/mock-flows/scripts/mock_eval.py <subband 1-5> [--mocks a,b] [--n-validation N]
+Writes data/band<b>/<mock>/{eval.yaml, draws.npz, scorecard.npz, mock.json}.
 """
 
 import argparse
@@ -24,29 +24,31 @@ from canna.lisa import validate
 from canna.lisa.chart import flow_to_physical, physical_to_flow, sample_flow
 from canna.lisa.injections import (
     N_POSTERIOR,
-    N_PRIOR_DRAWS,
+    eval_galaxies,
     eval_injections,
     fisher_samples,
+    prior_precision,
     scaled_inverse,
-    sort_by_f0,
 )
-from canna.lisa.problem import LisaGB, window_power
+from canna.lisa.problem import SUBBANDS, LisaGB, subband_problems, window_power
 from canna.lisa.samples import load as load_samples
 from canna.lisa.samples import pack_draws, pack_validation, unpack
-from canna.lisa.scorecard import N_DRAWS as SCORE_DRAWS
 from canna.lisa.scorecard import SNR_BANDS, score
 from canna.lisa.simulator import (
     clean_signal,
     sample_observation,
-    sample_physical,
+    sample_scene,
     sample_window,
-    snr,
     source_snrs,
 )
 
 REPORT = Path(__file__).parents[1]
 MOCKS = ("fisher", "wide", "narrow", "biased", "prior", "phases-prior", "loud-floor")
 WIDE, NARROW = 3.0, 0.5
+# prior draws behind the Gaussian prior: many more than subband 3's 512 coordinates, or its inverse is biased
+N_PRIOR_DRAWS = 8192
+# scenes simulated at once
+CHUNK = 128
 # B's loud-f0 floor (research log F44, F48): the monochromatic Fisher f0 width sqrt(3) / (pi SNR) reaches it at SNR 18.4
 FLOOR_BINS = 0.03
 FLOOR_SNR = float(np.sqrt(3) / (np.pi * FLOOR_BINS))
@@ -55,25 +57,35 @@ DESCRIPTIONS = {
     "wide": f"fisher with every width x{WIDE:g} (same centre and correlations).",
     "narrow": f"fisher with every width x{NARROW:g} (same centre and correlations).",
     "biased": "fisher with every source's f0 centre shifted by +1 marginal posterior sigma.",
-    "prior": "Draws from the prior for the same window f, ignoring the data (the flow's own standard-normal base draws, an identity flow).",
+    "prior": "Draws from the prior for the same window f, ignoring the data.",
     "phases-prior": "fisher with the phases of z+ and z- redrawn uniform on the circle, radii kept: the phases come out as the prior (research log F52).",
     "loud-floor": f"fisher with each source's widths stopped shrinking at SNR {FLOOR_SNR:.1f} (f0 floor {FLOOR_BINS} bins, B's loud-f0 floor, F44/F48), capped at the prior width: quiet sources exact, loud ones up to ~{1000 / FLOOR_SNR:.0f}x too wide.",
 }
 
 
+def prior_draw(
+    problem: LisaGB,
+    key: Key[Array, ""],
+    f: Float[Array, ""],
+    galaxies: Complex[Array, "G B 3"] | None,
+) -> Float[Array, "S 8"]:
+    """The inferred sources of a fresh scene at f, in flow coordinates and their slots' order."""
+    return physical_to_flow(problem, sample_scene(problem, key, f, galaxies).p, f)
+
+
+@eqx.filter_jit
 def flow_prior(
-    problem: LisaGB, seed: int
+    problem: LisaGB, seed: int, galaxies: Complex[Array, "G B 3"] | None
 ) -> tuple[Float[Array, " P"], Float[Array, "P P"]]:
-    """Mean and covariance of N_PRIOR_DRAWS prior draws in flow coordinates, sources by f0 and flattened."""
-    key_pick, key_window, _ = jr.split(jr.key(seed), 3)
-    windows = jax.vmap(partial(sample_window, problem))(jr.split(key_window, N_PRIOR_DRAWS))
-    latents = sort_by_f0(
-        jax.vmap(partial(sample_physical, problem))(
-            jr.split(key_pick, N_PRIOR_DRAWS), windows
-        )
-    )
-    x = jax.vmap(partial(physical_to_flow, problem))(latents, windows)
-    flat = rearrange(x, "n s d -> n (s d)")
+    """Mean and covariance of N_PRIOR_DRAWS prior draws in flow coordinates, flattened."""
+
+    def draw(key: Key[Array, ""]) -> Float[Array, "S 8"]:
+        key_window, key_scene = jr.split(key)
+        return prior_draw(problem, key_scene, sample_window(problem, key_window), galaxies)
+
+    # stream 8 of the seed: training, eval, validation and eval_galaxies hold others
+    keys = jr.split(jr.fold_in(jr.key(seed), 8), N_PRIOR_DRAWS)
+    flat = rearrange(jax.lax.map(draw, keys, batch_size=CHUNK), "n s d -> n (s d)")
     return flat.mean(0), jnp.cov(flat.T)
 
 
@@ -107,10 +119,11 @@ def mock_draw(
     f: Float[Array, ""],
     centre: Float[Array, " P"],
     root: Float[Array, "P P"],
+    galaxies: Complex[Array, "G B 3"] | None,
 ) -> Float[Array, "S 8"]:
     """One mock draw in flow coordinates from the (already reshaped) Gaussian centre + root z."""
     if mock == "prior":
-        return sample_flow(problem, key, f)
+        return prior_draw(problem, key, f, galaxies)
     z = jr.normal(jr.fold_in(key, 100), centre.shape, centre.dtype)
     x = (centre + root @ z).reshape(problem.n_sources, 8)
     if mock == "phases-prior":
@@ -137,8 +150,9 @@ def mock_draws(
     centre: Float[Array, " P"],
     cov: Float[Array, "P P"],
     prior_sd: Float[Array, " P"],
+    galaxies: Complex[Array, "G B 3"] | None,
 ) -> Float[Array, "N S 8"]:
-    """The mock's draws for one observation, in physical units with sources by f0, like eval's."""
+    """The mock's draws for one observation, in physical units, each source in its own slot."""
     sd = jnp.sqrt(jnp.diag(cov))
     w, v = jnp.linalg.eigh(cov / jnp.outer(sd, sd))
     root = sd[:, None] * v * jnp.sqrt(jnp.maximum(w, 0.0))
@@ -158,11 +172,11 @@ def mock_draws(
         )
         factor = jnp.repeat(jnp.maximum(centre_snr / FLOOR_SNR, 1.0), 8)
         scale = jnp.maximum(1.0, jnp.minimum(factor, prior_sd / sd))
-    x = jax.vmap(mock_draw, in_axes=(None, None, 0, None, None, None))(
-        problem, mock, keys, f, centre + shift, scale[:, None] * root
+    draw = lambda key: mock_draw(
+        problem, mock, key, f, centre + shift, scale[:, None] * root, galaxies
     )
-    physical = jax.vmap(partial(flow_to_physical, problem), in_axes=(0, None))(x, f)
-    return sort_by_f0(physical)
+    x = jax.lax.map(draw, keys, batch_size=CHUNK)
+    return jax.vmap(partial(flow_to_physical, problem), in_axes=(0, None))(x, f)
 
 
 @eqx.filter_jit
@@ -173,7 +187,7 @@ def observe(
     f: Float[Array, ""],
     prior: tuple,
 ):
-    """The noisy observation and its Gaussian posterior."""
+    """The inferred sources alone over the instrument's noise, and their Gaussian posterior."""
     o = sample_observation(problem, key_n, latent, f)
     return o, *gaussian_posterior(
         problem, physical_to_flow(problem, latent, f), o, f, *prior
@@ -181,11 +195,16 @@ def observe(
 
 
 @eqx.filter_jit
-def validation_injection(problem: LisaGB, key: Key[Array, ""], prior: tuple):
+def validation_injection(
+    problem: LisaGB,
+    key: Key[Array, ""],
+    prior: tuple,
+    galaxies: Complex[Array, "G B 3"] | None,
+):
     """validate_injection's prior injection and keys, without the flow."""
     key_f, key_p, key_n, key_u, key_tarp = jr.split(key, 5)
     f = sample_window(problem, key_f)
-    truth = sort_by_f0(sample_physical(problem, key_p, f))
+    truth = sample_scene(problem, key_p, f, galaxies).p
     o, centre, cov = observe(problem, key_n, truth, f, prior)
     return (
         f,
@@ -201,14 +220,13 @@ def validation_injection(problem: LisaGB, key: Key[Array, ""], prior: tuple):
 quantities = eqx.filter_jit(validate.quantities)
 
 
-def write_eval_yaml(out: Path, n_random: int, n_validation: int) -> None:
+def write_eval_yaml(out: Path, n_validation: int) -> None:
     settings = dict(
         epoch=-1,
         weights="mock",
         ode_steps=0,
         bf16="none",
         backend=jax.default_backend(),
-        n_random=n_random,
         n_validation=n_validation,
     )
     with open(out / "eval.yaml", "w") as file:
@@ -216,7 +234,7 @@ def write_eval_yaml(out: Path, n_random: int, n_validation: int) -> None:
 
 
 def width_ratios(problem: LisaGB, d: dict) -> dict:
-    """Mock width over the repo's Fisher-forecast width (1.4826 MAD), per flow coordinate and true-SNR band."""
+    """Mock width over the repo's Fisher-forecast width (1.4826 MAD), per flow coordinate and SNR band."""
     to_flow = jax.vmap(jax.vmap(partial(physical_to_flow, problem), in_axes=(0, None)))
     widths = []
     for key in ("draws", "fisher"):
@@ -236,14 +254,14 @@ def width_ratios(problem: LisaGB, d: dict) -> dict:
 
 
 def scorecard_checks(rows: dict) -> dict:
-    """The scorecard summary's columns per true-SNR band, as numbers."""
+    """The scorecard summary's columns per SNR band, as numbers."""
     out = {}
     for lo, hi in [*SNR_BANDS, (0, np.inf)]:
         m = (rows["snr"] >= lo) & (rows["snr"] < hi)
         label = f"{lo:g}-{hi:g}" if np.isfinite(hi) else (f">={lo:g}" if lo else "all")
         out[label] = dict(
             n=int(m.sum()),
-            width_over_ideal=float(np.median(rows["width"][m] / rows["ideal"][m])),
+            width_over_fisher=float(np.median(rows["width"][m] / rows["ideal"][m])),
             offset_over_width=float(np.median(rows["offset"][m] / rows["width"][m])),
             in68=float(rows["in68"][m].mean()),
             in95=float(rows["in95"][m].mean()),
@@ -294,120 +312,91 @@ def validation_checks(out: Path) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("band", choices=("narrow", "full"))
+    parser.add_argument("band", type=int, choices=tuple(SUBBANDS))
     parser.add_argument("--mocks", default=",".join(MOCKS))
     parser.add_argument("--n-validation", type=int, default=200)
-    parser.add_argument("--n-random", type=int, default=None)
     args = parser.parse_args()
     mocks = args.mocks.split(",")
     assert set(mocks) <= set(MOCKS), mocks
 
-    # the problem and seed a run of this band trains and evaluates with; the size does not enter
-    config = run_config.load(f"{args.band}-B")
-    problem = LisaGB(**config.problem)
-    seed, n_validation = config.seed, args.n_validation
-    n_random = config.n_random if args.n_random is None else args.n_random
-    outs = {m: REPORT / "data" / args.band / m for m in mocks}
+    # the problem and seed a run trains and evaluates with; the size does not enter
+    config = run_config.load("B")
+    band, seed, n_validation = args.band, config.seed, args.n_validation
+    problem = subband_problems(config.n_sources, **config.problem)[band]
+    outs = {m: REPORT / "data" / f"band{band}" / m for m in mocks}
     for out in outs.values():
         out.mkdir(parents=True, exist_ok=True)
     print(
-        f"{args.band}: mocks {mocks}, n_random {n_random}, n_validation {n_validation}, backend {jax.default_backend()}",
+        f"subband {band}: mocks {mocks}, n_validation {n_validation}, backend {jax.default_backend()}",
         flush=True,
     )
     start = time.perf_counter()
 
-    prior_mean, prior_cov = flow_prior(problem, seed)
+    galaxies = eval_galaxies(problem, seed)
+    prior_mean, prior_cov = flow_prior(problem, seed, galaxies)
     prior = (prior_mean, scaled_inverse(prior_cov))
     prior_sd = jnp.sqrt(jnp.diag(prior_cov))
 
-    # eval.py: the eval injections and their Fisher forecasts
-    latents, windows, snrs, noise_keys, prior_prec_p = eval_injections(problem, seed)
-    n_eval = len(windows)
-    # scorecard.py: the same, then n_random plain prior draws on the seed's stream 4
-    key_window, key_pick, key_noise = jr.split(jr.fold_in(jr.key(seed), 4), 3)
-    random_windows = jax.vmap(partial(sample_window, problem))(
-        jr.split(key_window, n_random)
-    )
-    random_latents = sort_by_f0(
-        jax.vmap(partial(sample_physical, problem))(
-            jr.split(key_pick, n_random), random_windows
-        )
-    )
-    score_latents = jnp.concatenate([latents, random_latents])
-    score_windows = jnp.concatenate([windows, random_windows])
-    score_keys = jnp.concatenate([noise_keys, jr.split(key_noise, n_random)])
-    print(
-        f"candidates and prior ready, {time.perf_counter() - start:.0f} s", flush=True
-    )
+    # eval.evaluate: the eval injections, their Fisher forecasts and scores, without the unresolved sources
+    injections = eval_injections(problem, seed)
+    prior_prec_p = prior_precision(problem, seed)
+    truth, source_snr = np.asarray(injections.p), np.asarray(injections.snr)
+    n_eval = len(truth)
+    print(f"injections and prior ready, {time.perf_counter() - start:.0f} s", flush=True)
 
-    # the eval injections are the scorecard's first n_eval: one loop, 1024 draws there, 256 elsewhere
-    draws = {m: [] for m in mocks}
-    rows = {m: [] for m in mocks}
-    fisher, source_snr, injection, is_eval = [], [], [], []
-    for n, key_n in enumerate(score_keys):
-        latent, f = score_latents[n], score_windows[n]
+    draws, rows, fisher = {m: [] for m in mocks}, {m: [] for m in mocks}, []
+    for j, key_n in enumerate(injections.noise_key):
+        latent, f = injections.p[j], injections.f[j]
         _, centre, cov = observe(problem, key_n, latent, f, prior)
-        keys = jr.split(key_n, N_POSTERIOR)
+        fisher.append(fisher_samples(problem, latent, f, key_n, prior_prec_p))
+        keys = jr.split(jr.fold_in(key_n, 1), N_POSTERIOR)
         for m in mocks:
-            if n < n_eval:
-                d = np.asarray(mock_draws(problem, m, keys, f, centre, cov, prior_sd))
-                draws[m].append(d)
-                d = d[:SCORE_DRAWS]
-            else:
-                d = np.asarray(
-                    mock_draws(problem, m, keys[:SCORE_DRAWS], f, centre, cov, prior_sd)
-                )
-            rows[m].append(score(problem, d, np.asarray(latent), f))
-        if n < n_eval:
-            fisher.append(fisher_samples(problem, latent, f, key_n, prior_prec_p))
-            source_snr.append(np.asarray(snr(problem, latent[:, None, :], f)))
-        injection += [n] * problem.n_sources
-        is_eval += [n < n_eval] * problem.n_sources
-        if (n + 1) % 20 == 0 or n + 1 == n_eval:
+            d = np.asarray(
+                mock_draws(problem, m, keys, f, centre, cov, prior_sd, galaxies)
+            )
+            draws[m].append(d)
+            rows[m].append(score(problem, d, fisher[-1], truth[j], source_snr[j], f))
+        if (j + 1) % 10 == 0 or j + 1 == n_eval:
             print(
-                f"[{n + 1}/{len(score_keys)}] scorecard injections, {time.perf_counter() - start:.0f} s",
+                f"[{j + 1}/{n_eval}] eval injections, {time.perf_counter() - start:.0f} s",
                 flush=True,
             )
 
     checks, cards = {m: {} for m in mocks}, {}
     for m in mocks:
         out = outs[m]
-        write_eval_yaml(out, n_random, n_validation)
+        write_eval_yaml(out, n_validation)
         d = dict(
-            draws=np.stack(draws[m]),
+            draws=np.stack(draws.pop(m)),
             fisher=np.stack(fisher),
-            truth=np.asarray(latents),
-            f=np.asarray(windows),
-            snr=snrs,
-            source_snr=np.stack(source_snr),
+            truth=truth,
+            f=np.asarray(injections.f),
+            snr=source_snr[:, 0],
+            source_snr=source_snr,
             epoch=-1,
         )
         np.savez(out / "draws.npz", **pack_draws(d))
         checks[m]["width_over_fisher"] = width_ratios(problem, d)
-        r = {k: np.concatenate([row[k] for row in rows[m]]) for k in rows[m][0]}
-        r["injection"], r["is_eval"] = np.array(injection), np.array(is_eval)
+        card = {k: np.concatenate([row[k] for row in rows[m]]) for k in rows[m][0]}
+        card["injection"] = np.repeat(np.arange(n_eval), problem.n_sources)
         cards[m] = dict(
             epoch=-1,
             ode_steps=0,
-            n_random=n_random,
             t_obs=problem.t_obs,
-            **{f"card_{k}": v for k, v in r.items()},
+            **{f"card_{k}": v for k, v in card.items()},
         )
-        checks[m]["scorecard"] = scorecard_checks(r)
-    print(
-        f"draws.npz saved, {time.perf_counter() - start:.0f} s",
-        flush=True,
-    )
+        checks[m]["scorecard"] = scorecard_checks(card)
+    print(f"draws.npz saved, {time.perf_counter() - start:.0f} s", flush=True)
 
     # validate.sample: n_validation plain prior injections, 127 draws each, every test quantity
     samples = {m: [] for m in mocks}
     for j, key in enumerate(jr.split(jr.fold_in(jr.key(seed), 1), n_validation)):
-        f, truth, o, centre, cov, keys, tarp_ref = validation_injection(
-            problem, key, prior
+        f, latent, o, centre, cov, keys, tarp_ref = validation_injection(
+            problem, key, prior, galaxies
         )
         for m in mocks:
-            d = mock_draws(problem, m, keys, f, centre, cov, prior_sd)
-            q = quantities(problem, jnp.concat([truth[None], d]), o, f)
+            d = mock_draws(problem, m, keys, f, centre, cov, prior_sd, galaxies)
+            q = quantities(problem, jnp.concat([latent[None], d]), o, f)
             samples[m].append(
                 jax.tree.map(np.asarray, dict(f=f, tarp_ref=tarp_ref, **q))
             )
@@ -422,21 +411,20 @@ def main() -> None:
         rows_v = {
             k: np.stack([s[k] for s in samples[m]]) for k in sorted(samples[m][0])
         }
-        print(f"\n===== {args.band} / {m} =====", flush=True)
+        print(f"\n===== subband {band} / {m} =====", flush=True)
         validation = pack_validation(rows_v)
-        validation |= validate.summarise(unpack(validation), seed, f"{args.band} / {m}")
+        validation |= validate.summarise(unpack(validation), seed, f"subband {band} / {m}")
         np.savez(out / "scorecard.npz", **cards[m], **validation)
         checks[m]["validation"] = validation_checks(out)
         record = dict(
             mock=m,
-            band=args.band,
+            band=band,
+            n_sources=problem.n_sources,
             description=DESCRIPTIONS[m],
             seed=seed,
             problem=config.problem,
             n_eval=n_eval,
             eval_draws=N_POSTERIOR,
-            n_random=n_random,
-            score_draws=SCORE_DRAWS,
             n_validation=n_validation,
             validation_draws=validate.N_DRAWS,
             wide=WIDE,

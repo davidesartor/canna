@@ -62,7 +62,7 @@ PAGE = r"""<!doctype html>
   color-scheme: light;
   --page: #f9f9f7; --surface: #fcfcfb; --ink: #0b0b0b; --ink-2: #52514e; --muted: #898781;
   --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,0.10); --ref: #52514e; --warn-bg: #fdf3dc; --warn: #7a5200;
-  --c0: #2a78d6; --c1: #eb6834; --c2: #1baf7a; --c3: #eda100;
+  --c0: #2a78d6; --c1: #eb6834; --c2: #1baf7a; --c3: #eda100; --c4: #4a3aa7; --c5: #e34948;
   --heat: 42, 120, 214;
 }
 @media (prefers-color-scheme: dark) {
@@ -70,7 +70,7 @@ PAGE = r"""<!doctype html>
     color-scheme: dark;
     --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
     --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10); --ref: #c3c2b7; --warn-bg: #3a2c0a; --warn: #f0c870;
-    --c0: #3987e5; --c1: #d95926; --c2: #199e70; --c3: #c98500;
+    --c0: #3987e5; --c1: #d95926; --c2: #199e70; --c3: #c98500; --c4: #9085e9; --c5: #e66767;
     --heat: 57, 135, 229;
   }
 }
@@ -111,7 +111,7 @@ svg text { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nu
 <main>
 <div id="err"></div>
 <h1>Where do the source slots attend?</h1>
-<p class="sub">Each block's softmax for the source-slot queries of a trained LisaFlow at one network call, recomputed from the block's own q and k on fresh training observations at fixed path times t. Keys are the source slots, the sink tokens and the data tokens; what the data tokens are worth to the output is in <a href="__DEP__">data dependence</a>.</p>
+<p class="sub">Each block's softmax for the source-slot queries of a trained LisaFlow at one network call, recomputed from the block's own q and k on fresh training observations at fixed path times t. Keys are the data tokens, the registers (one per slot, which carry the frame and read only the data), the source slots and the sink tokens; what the data tokens are worth to the output is in <a href="__DEP__">data dependence</a>.</p>
 <div class="bar">
   <div><span class="k">Run</span><span class="seg" id="run"></span></div>
   <div><span class="k">t</span><span class="seg" id="t"></span></div>
@@ -121,7 +121,7 @@ svg text { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nu
 <p class="meta" id="meta"></p>
 <div class="card">
   <h2>Where does a slot's attention go, block by block?</h2>
-  <p class="note">At the selected t: each block's attention mass from a slot to itself, to the other slots, to the sinks and to the data tokens. Mean over observations, slots and the selected heads.</p>
+  <p class="note">At the selected t: each block's attention mass from a slot to itself, to the other slots, to its own register, to the other slots' registers, to the sinks and to the data tokens. Mean over observations, slots and the selected heads.</p>
   <div class="legend" id="lg-mass"></div>
   <div id="p-mass"></div><div class="tip"></div>
 </div>
@@ -152,7 +152,7 @@ svg text { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nu
 </div>
 <div class="card">
   <h2>What does one observation's attention look like?</h2>
-  <p class="note">One observation at the selected t and block: each slot's attention per data token, mean over heads (darker is more, scaled to the block's largest weight). Ticks above a row mark its own source's tokens, the triangle its f0 token.</p>
+  <p class="note">One observation at the selected t and block: each slot's attention per data token (at most 16 slots, evenly spaced from the loudest to the faintest), mean over heads (darker is more, scaled to the block's largest weight). Ticks above a row mark its own source's tokens, the triangle its f0 token.</p>
   <div class="controls"><div><span class="k">Block</span><span class="seg" id="block"></span></div></div>
   <div id="p-example"></div><div class="tip"></div>
 </div>
@@ -229,8 +229,8 @@ function stacked(id, o) {
   host.innerHTML = s + "</svg>";
 }
 const headPick = arr => S.head === "mean" ? mean(arr) : arr[Number(S.head)];
-// [L][H][S] -> per block, slot-mean of the selected heads
-const perBlock = (A, f = v => v) => A.map(hs => headPick(hs.map(ss => mean(ss.map(f)))));
+// [L][H] -> per block, the selected heads
+const perBlock = (A, f = v => v) => A.map(hs => headPick(hs.map(f)));
 function draw() {
   const R = RUNS.find(r => r.tag === S.run), L = R.blocks, ti = Math.min(S.t, R.t_grid.length - 1), P = R.per_t[ti];
   const tl = R.t_grid.map(String), blocks = Array.from({length: L}, (_, l) => l);
@@ -242,18 +242,18 @@ function draw() {
   seg("block", blocks.map(l => [l, String(l)]), "block", true);
   document.getElementById("banner").innerHTML = R.smoke
     ? `<div class="banner"><b>Smoke run: ${R.steps.toLocaleString()} of ${R.total_steps.toLocaleString()} steps.</b> A pipeline check, not a finding: these maps belong to a barely trained network.</div>` : "";
-  document.getElementById("meta").textContent = `${R.config}, commit ${R.commit.slice(0, 7)}, ${R.weights} weights at epoch ${R.epoch} (${R.steps.toLocaleString()} steps), bf16 ${R.bf16}; ${R.blocks} blocks × ${R.heads} heads, ${R.slots} slots, ${R.sinks} sinks, ${R.tokens} data tokens of ${R.patch} bins; ${R.observations} observations per t on ${R.device} in ${R.seconds} s. Recomputed weights reproduce each block's x stream to ${Math.max(...R.check_block).toExponential(1)} of its largest entry, and the tapped flow the plain one to ${R.check_output.toExponential(1)} of the output's (bf16 rounding is ~4e-3).`;
+  document.getElementById("meta").textContent = `Subband ${R.subband} near ${R.f_mhz.toFixed(1)} mHz, ${R.config}, commit ${R.commit.slice(0, 7)}, ${R.weights} weights at epoch ${R.epoch} (${R.steps.toLocaleString()} steps), bf16 ${R.bf16}; ${R.blocks} blocks × ${R.heads} heads, ${R.slots} slots, ${R.sinks} sinks, ${R.tokens} data tokens of ${R.patch} bins; ${R.observations} observations per t on ${R.device} in ${R.seconds} s. Recomputed weights reproduce each block's x stream to ${Math.max(...R.check_block).toExponential(1)} of its largest entry, and the tapped flow's target the plain one's to ${R.check_output.toExponential(1)} of the output's (bf16 rounding is ~4e-3).`;
   document.getElementById("bp").textContent = Math.round(100 * R.band_power) + "%";
   const blockLegend = id => legend(id, [...blocks.map(l => [depth(l, L), "", `block ${l}`])]);
 
   // mass per block
-  const parts = [["self", "var(--c0)"], ["other slots", "var(--c1)"], ["sinks", "var(--c2)"], ["data", "var(--c3)"]];
+  const parts = [["self", "var(--c0)"], ["other slots", "var(--c1)"], ["own register", "var(--c4)"], ["other registers", "var(--c5)"], ["sinks", "var(--c2)"], ["data", "var(--c3)"]];
   legend("lg-mass", parts.map(([n, c]) => [c, "", n, "box"]));
   stacked("p-mass", {label: "attention mass per block", xlabel: `block (t = ${R.t_grid[ti]})`, ylabel: "attention mass", ticks: [0, 0.25, 0.5, 0.75, 1], parts,
-    rows: blocks.map(l => [String(l), [0, 1, 2, 3].map(j => headPick(P.mass[l].map(ss => mean(ss.map(m => m[j])))))])});
+    rows: blocks.map(l => [String(l), parts.map((_, j) => headPick(P.mass[l].map(m => m[j])))])});
 
   // own-band share vs t
-  const base = mean(R.baseline.map(b => b[S.part])), pname = S.part ? "other sources' bands" : "own band";
+  const base = R.baseline[S.part], pname = S.part ? "other sources' bands" : "own band";
   legend("lg-own", [...blocks.map(l => [depth(l, L), "", `block ${l}`]), ["var(--ref)", "4 3", "uniform"]]);
   chart("p-own", {label: "own-band share vs t", x: tl, xlabel: "path time t", ylabel: `data attention on ${pname}`, ticks: [0, 0.25, 0.5, 0.75, 1], mark: ti,
     series: [{color: "var(--ref)", dash: "4 3", pts: tl.map((_, k) => [k, base, ""])},
@@ -262,7 +262,7 @@ function draw() {
   // sink mass vs t
   blockLegend("lg-sink");
   chart("p-sink", {label: "sink mass vs t", x: tl, xlabel: "path time t", ylabel: "attention mass on sinks", ticks: [0, 0.25, 0.5, 0.75, 1], mark: ti,
-    series: blocks.map(l => ({color: depth(l, L), pts: R.per_t.map((p, k) => { const v = perBlock(p.mass, m => m[2])[l]; return [k, v, `<b>block ${l}</b>, t ${p.t}: ${f3(v)} on the sinks`]; })}))});
+    series: blocks.map(l => ({color: depth(l, L), pts: R.per_t.map((p, k) => { const v = perBlock(p.mass, m => m[4])[l]; return [k, v, `<b>block ${l}</b>, t ${p.t}: ${f3(v)} on the sinks`]; })}))});
 
   // entropy heatmap
   const E = S.ent === "data" ? P.data_entropy : P.entropy, host = document.getElementById("p-ent");
@@ -270,14 +270,14 @@ function draw() {
   let s = `<svg viewBox="0 0 ${W} ${H}" width="${W}" role="img" aria-label="entropy per block and head">`;
   E.forEach((hs, l) => {
     s += `<text x="${lft - 6}" y="${l * ch + ch / 2 + 4}" text-anchor="end">block ${l}</text>`;
-    hs.forEach((ss, h) => { const v = mean(ss); s += `<rect x="${lft + h * cw + 1}" y="${l * ch + 1}" width="${cw - 2}" height="${ch - 2}" rx="2" fill="rgba(var(--heat), ${(1 - v).toFixed(3)})" stroke="var(--grid)" data-tip="<b>block ${l}, head ${h}</b>: entropy ${f3(v)}"/>`; });
+    hs.forEach((v, h) => { s += `<rect x="${lft + h * cw + 1}" y="${l * ch + 1}" width="${cw - 2}" height="${ch - 2}" rx="2" fill="rgba(var(--heat), ${(1 - v).toFixed(3)})" stroke="var(--grid)" data-tip="<b>block ${l}, head ${h}</b>: entropy ${f3(v)}"/>`; });
   });
   for (let h = 0; h < R.heads; h++) s += `<text x="${lft + (h + 0.5) * cw}" y="${L * ch + 14}" text-anchor="middle">${h}</text>`;
   s += `<text x="${lft + R.heads * cw / 2}" y="${H - 2}" text-anchor="middle">head</text></svg>`;
   host.innerHTML = s;
 
   // own-band share by SNR
-  const edges = R.snr_edges, bins = edges.slice(0, -1).map((e, i) => `${e}–${edges[i + 1]}`);
+  const edges = R.snr_edges, bins = edges.slice(0, -1).map((e, i) => i === edges.length - 2 ? `≥${e}` : `${e}–${edges[i + 1]}`);
   blockLegend("lg-snr");
   chart("p-snr", {label: "own-band share by SNR", x: bins, xlabel: `source SNR (t = ${R.t_grid[ti]})`, ylabel: "data attention on own band", ticks: [0, 0.25, 0.5, 0.75, 1],
     series: blocks.map(l => ({color: depth(l, L), pts: P.split_snr.map((g, k) => { const v = g ? headPick(g[l]) : null; return [k, v, `<b>block ${l}</b>, SNR ${bins[k]}: ${f3(v)}`]; })}))});
@@ -289,11 +289,11 @@ function draw() {
   let s2 = `<svg viewBox="0 0 ${W2} ${H2}" width="${W2}" role="img" aria-label="attention map">`;
   ex.forEach((row, si) => {
     const y0 = si * (rowH + band + 8) + 6;
-    s2 += `<text x="${lft - 6}" y="${y0 + band + rowH / 2 + 4}" text-anchor="end">slot ${si}</text>`;
+    s2 += `<text x="${lft - 6}" y="${y0 + band + rowH / 2 + 4}" text-anchor="end">slot ${X0.slots[si]}</text>`;
     X0.own[si].forEach((o, c) => { if (o) s2 += `<rect x="${lft + c * cw2}" y="${y0}" width="${Math.max(cw2 - 0.5, 1)}" height="${band - 1}" fill="var(--ink-2)"/>`; });
     const fx = lft + (X0.f0_token[si] + 0.5) * cw2;
     s2 += `<path d="M${fx - 4} ${y0 - 5}L${fx + 4} ${y0 - 5}L${fx} ${y0 + 1}Z" fill="var(--ink)"/>`;
-    row.forEach((v, c) => s2 += `<rect x="${lft + c * cw2}" y="${y0 + band + 1}" width="${cw2 + 0.3}" height="${rowH}" fill="rgba(var(--heat), ${Math.sqrt(v / peak).toFixed(3)})" data-tip="slot ${si} (SNR ${X0.snr[si].toFixed(0)}), token ${c}: weight ${(v * R.example_unit).toFixed(4)}"/>`);
+    row.forEach((v, c) => s2 += `<rect x="${lft + c * cw2}" y="${y0 + band + 1}" width="${cw2 + 0.3}" height="${rowH}" fill="rgba(var(--heat), ${Math.sqrt(v / peak).toFixed(3)})" data-tip="slot ${X0.slots[si]} (SNR ${X0.snr[si].toFixed(1)}), token ${c}: weight ${(v * R.example_unit).toFixed(4)}"/>`);
   });
   s2 += `<text x="${lft}" y="${H2 - 4}">token 0</text><text x="${W2 - 8}" y="${H2 - 4}" text-anchor="end">${M} tokens</text></svg>`;
   hx.innerHTML = s2;

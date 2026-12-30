@@ -25,8 +25,8 @@
 path time t, and a head or the mean over heads. A banner flags any run under 50k steps as a smoke
 run.
 
-1. **Where does a slot's attention go, block by block?** Stacked mass per block: self, other
-   slots, sinks and data, at the selected t.
+1. **Where does a slot's attention go, block by block?** Stacked mass per block at the selected t:
+   self, other slots, its own frame register, other registers, sinks and data.
 2. **Does each slot attend to its own source's tokens?** The share of the data attention on the
    tokens holding 95% of the slot's own source's power (or on the other sources' tokens) against
    t, one line per block. The uniform baseline is dashed.
@@ -50,28 +50,24 @@ The URL hash `#run=<tag>` selects a run. The velocity's actual sensitivity to th
 [the velocity probe](../data-dependence/scripts/velocity_probe.py).
 It runs on the run's commit (`slurm/run-src.sh`). `src/` is not modified.
 
-- **Tapping.** The weights are tapped in memory only:
-  - The flow's `MMDiT` backbone is swapped (`eqx.tree_at`) for a `TappedMMDiT`. It holds the same
-    blocks, and its decode is a Python loop over them instead of a scan.
-  - Before each block's real `decode`, the probe recomputes that block's softmax with the block's
-    own modules. Those are its modulation, `heads` (q/k/v projections, rms norm, qk gain, RoPE on
-    the slots) and the sink stream. The logits are computed in float32, as in `MMDiTBlock.decode`.
-  - From those weights it rebuilds the block's x update: the GTA rotation back, `out_proj_x` with
-    its gate, and the MLP. It records the largest gap to what `decode` returned. It also records
-    the gap between the tapped flow's output and the plain flow's. Both gaps are relative to the
-  largest |entry|.
-- **Observations.** 64 fresh training observations from `train_sample` (keys 400–403 × 16), at
-  t ∈ {0.1, 0.5, 0.9, 0.99, 0.999, 0.9999}, one network call each (the data in `data/` was tapped
-  on the sampler's second, self-conditioned pass of the earlier network).
-- **Keys.** They are ordered [slots, sinks, data tokens]. Only the slot query rows are kept.
-  - **Mass**: self, the other slots, sinks and data.
+- **Tapping.** The weights are tapped in memory only. The flow's `OneWayMMDiT` is swapped
+  (`eqx.tree_at`) for a `TappedMMDiT` that holds the same blocks and loops over them in Python. For
+  each block it recomputes the source queries' softmax from the block's own modules, rebuilds the
+  block's source update from those weights, and records the largest gap to what the block returned.
+  It also records the gap between the tapped and the plain flow's output. Both gaps are relative to
+  the largest |entry|.
+- **Subbands.** One record per subband holding at least 5% of the run's windows.
+- **Observations.** 64 fresh training observations (`train_batch`, keys 400–403 × 16) at
+  t ∈ {0.1, 0.5, 0.9, 0.99, 0.999, 0.9999}, one network call each.
+- **Keys.** They are ordered [data tokens, registers, slots, sinks]. Only the slot query rows are kept.
+  - **Mass**: self, the other slots, the slot's own register, the other registers, sinks and data.
   - **Data share**: the data attention renormalised over the tokens. It is split into the slot's
     own band, the other sources' bands and the rest. A source's band is the tokens touching the
     fewest bins that hold 95% of its whitened power, as in data-dependence.
   - **Baseline**: each set's token fraction.
   - **Entropy**: over all keys / log(#keys), and over the data share / log(#tokens).
-- Slots match sources by index: x_t comes from `train_sample`, whose paths end on the target's
-  sources loudest first.
+- Slots match sources by index: both are ordered by falling SNR over the instrument and the
+  unresolved sources. Every number is a mean over observations and slots, except the SNR split.
 
 ## How to rebuild
 
@@ -85,27 +81,27 @@ An XS or S run fits the CPU partition:
     sbatch $CANNA_SBATCH_CPU reports/architecture/attention-maps/scripts/attention_maps.sbatch <run>
 
 The optional arguments are `[tag] [training]`, as for data-dependence. The job writes
-`data/<tag>.json`, then rebuilds the page. To rebuild the page alone (stdlib only):
+`data/<tag>-band<b>.json`, then rebuilds the page. To rebuild the page alone (stdlib only):
 
     uv run --frozen --no-sync python reports/architecture/attention-maps/scripts/build_page.py
 
 ## Data
 
-`data/<tag>.json`, one per probed run. It holds:
-- the run's identity: `run`, `config`, `commit`, `epoch`, `steps`, `total_steps`, `weights`,
+`data/<tag>-band<b>.json`, one per probed run and subband. It holds:
+- the run's identity: `run`, `subband`, `f_mhz`, `config`, `commit`, `epoch`, `steps`, `total_steps`, `weights`,
   `bf16`, `device` and `seconds`;
 - the shapes: `blocks`, `heads`, `slots`, `sinks`, `tokens` and `patch`;
 - the grids: `t_grid`, `snr_edges`, `band_power` and `rings`;
 - the checks, relative to the largest |entry|: `check_block` [block] and `check_output`;
-- `baseline` [slot, own/other/rest];
+- `baseline` [own/other/rest];
 - `per_t[t]`, with:
-  - `mass` [block, head, slot, self/others/sinks/data];
-  - `split` [block, head, slot, 3];
+  - `mass` [block, head, self/others/own register/other registers/sinks/data];
+  - `split` [block, head, 3];
   - `split_snr[i]` [block, head];
-  - `entropy` and `data_entropy` [block, head, slot];
+  - `entropy` and `data_entropy` [block, head];
   - `enrichment` [block, head, ring], data attention density by distance from the f0 token,
     over uniform;
-  - `example` [block, slot, token], observation 0, head mean, in units of `example_unit`;
+  - `example` [block, slot, token], observation 0 and at most 16 slots, head mean, in units of `example_unit`;
 - `example`: observation 0's `snr`, `f0_token` and `own` mask.
 
 | record | run | steps | job |

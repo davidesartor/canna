@@ -2,7 +2,7 @@
 
 Each size is one jitted, vmapped call, timed as the best of 5 after a warm-up (compile) call; a
 size that runs out of memory, or whose call takes over 20 s, ends that sweep. Observations and
-training batches are swept at 1, 4 and 16 sources per observation. The JSON is rewritten after
+training batches are swept at 1, 4 and 16 sources to infer, on top of the faint galaxy. The JSON is rewritten after
 every record, so a job killed mid-sweep keeps what it measured.
 
 Run from the repo root:
@@ -21,11 +21,13 @@ import jax.random as jr
 from einops import rearrange
 
 from canna.lisa import config
-from canna.lisa.problem import LisaGB
+from canna.lisa.problem import SUBBANDS, subband_problems
 from canna.lisa.simulator import (
+    add_noise,
     preprocess,
-    sample_observation,
+    sample_galaxies,
     sample_physical,
+    sample_scene,
     sample_window,
     source_segments,
 )
@@ -49,19 +51,19 @@ def timed(fn, *args, repeats: int = 5) -> tuple[float, float]:
     return best, max(first - best, 0.0)
 
 
-def observation(problem, key):
+def observation(problem, galaxies, key):
     key_f, key_p, key_o = jr.split(key, 3)
     f = sample_window(problem, key_f)
-    p = sample_physical(problem, key_p, f)
-    return preprocess(problem, sample_observation(problem, key_o, p, f), f)
+    signal = sample_scene(problem, key_p, f, galaxies).signal
+    return preprocess(problem, add_noise(problem, key_o, signal, f), f)
 
 
-def training_batch(problem, cfg, observations, key):
-    """train_epoch's batch draw: `observations` windows, cfg.draws stratified (x0, t) draws each."""
+def training_batch(problem, galaxies, cfg, observations, key):
+    """train_epoch's batch draw: `observations` windows, cfg.draws stratified (z0, t) draws each."""
     samples = observations * cfg.draws
     key_batch, key_perm, key_u = jr.split(key, 3)
     u = (jr.permutation(key_perm, samples) + jr.uniform(key_u, (samples,))) / samples
-    sample = lambda k, uk: train_sample(problem, k, uk)
+    sample = lambda k, uk: train_sample(problem, k, uk, galaxies)
     return jax.vmap(sample)(
         jr.split(key_batch, observations), rearrange(u, "(b k) -> b k", k=cfg.draws)
     )
@@ -109,9 +111,10 @@ def main(out: str, sizes: list[int]) -> None:
         xla_flags=os.environ.get("XLA_FLAGS", ""),
     )
     print(f"device: {label}  x64: {jax.config.jax_enable_x64}", flush=True)
-    for name in ("narrow-B", "full-B"):
-        cfg = config.load(name)
-        problem = LisaGB(**cfg.problem)
+    for band in SUBBANDS:
+        name = f"band{band}-B"
+        cfg = config.load("B")
+        problem = subband_problems(cfg.n_sources, **cfg.problem)[band]
         print(
             f"\n{name}: response_points={problem.response_points} window_bins={problem.window_bins}"
             f" draws={cfg.draws}",
@@ -143,12 +146,13 @@ def main(out: str, sizes: list[int]) -> None:
         )
 
         for sources in SOURCES:
-            problem = LisaGB(**cfg.problem | dict(n_sources=sources))
+            problem = subband_problems(dict.fromkeys(SUBBANDS, sources), **cfg.problem)[band]
+            galaxies = sample_galaxies(problem, jr.key(4))
             print(f"\n{name}, {sources} sources", flush=True)
             obs = lambda n: (
                 jax.jit(
-                    lambda k: jax.vmap(observation, in_axes=(None, 0))(
-                        problem, jr.split(k, n)
+                    lambda k: jax.vmap(observation, in_axes=(None, None, 0))(
+                        problem, galaxies, jr.split(k, n)
                     )
                 ),
                 (jr.key(2),),
@@ -166,7 +170,7 @@ def main(out: str, sizes: list[int]) -> None:
                 sources=sources,
             )
             batch = lambda n: (
-                jax.jit(lambda k: training_batch(problem, cfg, n, k)),
+                jax.jit(lambda k: training_batch(problem, galaxies, cfg, n, k)),
                 (jr.key(3),),
                 n,
             )

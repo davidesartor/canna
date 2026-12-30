@@ -1,17 +1,14 @@
-"""Label-free f0 widths of long MCMC traces (long_chain.py / long_chain_prior.py) against the prior, the packed
+"""Label-free f0 widths of long MCMC traces (long_chain.py) against the prior, the packed
 reference and the flow. Post-processing only: reads traces, runs no chain.
 
-Why: the traces are f0-sorted per draw. Once faint sources roam the window they cross the loud ones, so a loud
-source's f0 rank mixes with its neighbours and its rank width blows up (compare_prior_start.py read 70-316x the
-reference). Here a loud source (SNR >= 7) takes, per draw, the slot nearest its true f0; a faint one (SNR < 3, where
-the posterior is the prior) keeps its rank and is compared with the f0-ordered prior width of the same window, as in
+Why: the traces are sorted by snr per draw, so sources of similar snr can swap ranks and a rank width blows up. Here a loud source (SNR >= 7) takes, per draw, the slot nearest its true f0; a faint one (SNR < 3, where
+the posterior is the prior) keeps its rank and is compared with the snr-ordered prior width of the same window, as in
 paper/scripts/import_faint.py. Widths are 1.4826 MAD in frequency bins, per quarter of the chain (both/all seeds
 and walkers pooled) to show drift, plus per seed over the second half. "found" is the share of draws with any slot
 within FOUND_BINS of the source's true f0 (the posterior weight of the source being localised), with the prior's
 share as the chance baseline. fold() already returns f0 in bins; the raw prior draws are in Hz.
 
-Usage (from ~/canna-oneshot, LISA_CONFIG + LISA_PROBLEM set):
-  PYTHONPATH=src python label_free_widths.py <out.json> <trace dir> <run> <eval>
+Usage (a CPU job, from the repo root): label_free_widths.py <out.json> <trace dir> <run> <eval tag> --band <b>
 """
 
 import argparse
@@ -24,9 +21,8 @@ import jax.random as jr
 import numpy as np
 
 from canna.lisa import config as run_config
-from canna.lisa.injections import sort_by_f0
 from canna.lisa.mcmc import fold, load_reference
-from canna.lisa.problem import LisaGB
+from canna.lisa.problem import subband_problems
 from canna.lisa.samples import load
 from canna.lisa.simulator import sample_physical
 
@@ -36,13 +32,14 @@ parser.add_argument("traces", type=Path)
 parser.add_argument("run")
 parser.add_argument("eval")
 parser.add_argument("--runs", type=Path, default=Path("outputs/runs"))
+parser.add_argument("--band", type=int, default=5, help="the subband")
 args = parser.parse_args()
 
 config = run_config.load()
-problem = LisaGB(**config.problem)
+problem = subband_problems(config.n_sources, **config.problem)[args.band]
 T = problem.t_obs
 ref = load_reference(problem, config.seed)
-draws = load(args.runs / args.run / "eval" / args.eval / "draws.npz")
+draws = load(args.runs / args.run / "eval" / args.eval / f"band{args.band}" / "draws.npz")
 prior_draw = jax.jit(jax.vmap(partial(sample_physical, problem), in_axes=(0, None)))
 mad = lambda a: 1.4826 * np.median(np.abs(a - np.median(a, 0)), 0)
 FAINT, LOUD = 3.0, 7.0
@@ -67,7 +64,7 @@ def found(absolute, truth_f0):
 records = []
 for j in sorted({int(p.stem.removeprefix("inj").split("_")[0]) for p in args.traces.glob("inj*_seed*.npz")}):
     files = sorted(args.traces.glob(f"inj{j}_seed*.npz"))
-    seeds = [np.load(f)["trace"][..., 0] for f in files]  # [W, T, S] f0 offsets from the f0-sorted truth
+    seeds = [np.load(f)["trace"][..., 0] for f in files]  # [W, T, S] f0 offsets from the truth, loudest first
     t0 = np.load(files[0])
     truth_f0, snr = t0["truth_folded"][:, 0], np.asarray(t0["snr"])
     n_t = seeds[0].shape[1]
@@ -78,15 +75,15 @@ for j in sorted({int(p.stem.removeprefix("inj").split("_")[0]) for p in args.tra
         found_q.append(found(part + truth_f0, truth_f0))
     per_seed = [widths(x[:, n_t // 2:].reshape(-1, x.shape[2]), truth_f0, snr) for x in seeds]
 
-    truth = draws["truth"][j]
+    truth = draws["truth"][j][:len(snr)]
     ft = np.stack([fold(truth[s][None], truth[s], T)[0] for s in range(len(truth))])
     rel = lambda a: np.stack([fold(a[:, s], truth[s], T) for s in range(len(truth))], 1)[..., 0] - ft[:, 0]
-    w_ref = widths(rel(ref["mcmc"][j]), ft[:, 0], snr)
-    w_flow = widths(rel(draws["draws"][j]), ft[:, 0], snr)
-    p = np.asarray(sort_by_f0(prior_draw(jr.split(jr.key(j), 4096), draws["f"][j])))
+    w_ref = widths(rel(ref["mcmc"][j][:, :len(snr)]), ft[:, 0], snr)
+    w_flow = widths(rel(draws["draws"][j][:, :len(snr)]), ft[:, 0], snr)
+    p = np.asarray(prior_draw(jr.split(jr.key(j), 4096), draws["f"][j]))[:, :len(snr)]
     w_prior = mad(p[..., 0] * T)
-    f_ref = found(rel(ref["mcmc"][j]) + ft[:, 0], ft[:, 0])
-    f_flow = found(rel(draws["draws"][j]) + ft[:, 0], ft[:, 0])
+    f_ref = found(rel(ref["mcmc"][j][:, :len(snr)]) + ft[:, 0], ft[:, 0])
+    f_flow = found(rel(draws["draws"][j][:, :len(snr)]) + ft[:, 0], ft[:, 0])
     f_prior = found(p[..., 0] * T, ft[:, 0])
     records.append(dict(injection=j, seeds=len(files), snr=snr.tolist(),
                         chain_quarters=[q.tolist() for q in quarters], chain_seeds_late=[s.tolist() for s in per_seed],
@@ -105,6 +102,6 @@ for j in sorted({int(p.stem.removeprefix("inj").split("_")[0]) for p in args.tra
                   + " | found chain Q1-4 " + " ".join(f"{m(q):4.2f}" for q in found_q)
                   + f" ref {m(f_ref):4.2f} flow {m(f_flow):4.2f} prior {m(f_prior):4.2f}", flush=True)
 
-Path(args.out).write_text(json.dumps(dict(run=args.run, eval=args.eval, traces=str(args.traces), faint_snr=FAINT,
+Path(args.out).write_text(json.dumps(dict(run=args.run, band=args.band, eval=args.eval, traces=str(args.traces), faint_snr=FAINT,
                                           loud_snr=LOUD, found_bins=FOUND_BINS, injections=records), indent=1))
 print(f"wrote {args.out}")

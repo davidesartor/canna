@@ -27,7 +27,6 @@ from canna.lisa.physics import (
     SOURCE_INTERCEPT,
     SOURCE_SLOPE,
     SPEED_OF_LIGHT,
-    sample_sources,
 )
 from canna.lisa.problem import (
     WINDOW_STRIDE,
@@ -35,7 +34,8 @@ from canna.lisa.problem import (
     amplitude_unit,
     f0_window,
     noise_psd,
-    sample_f,
+    subband_problems,
+    window_centre,
     window_freqs,
     window_start,
 )
@@ -43,16 +43,16 @@ from canna.lisa.simulator import (
     clean_signal,
     preprocess,
     sample_physical,
+    sample_window,
     snr,
     source_segments,
     source_snrs,
 )
 
 FOLDER = Path(__file__).parents[1]
-BANDS = ("narrow", "full")
 PATCHES = (4, 16)
-WINDOWS = 8192
-BANK = 128
+# prior windows per subband, the window viewer's
+BANK = 32
 # worst disagreement allowed between the port and canna, over every checked source
 TOLERANCES = dict(
     snap=1e-14,
@@ -217,17 +217,14 @@ function windowStart(f, D) {
   return rint((f * D.t_obs - D.window_bins / 2) / D.stride) * D.stride;
 }
 
-// sample_f's snap of a centre frequency fc onto the window grid
+// window_centre: a centre frequency fc snapped onto the window grid
 function snapWindow(fc, D) {
-  const index = Math.min(Math.max(rint((fc * D.t_obs - D.window_bins / 2) / D.stride), D.index_range[0]), D.index_range[1]);
-  return (index * D.stride + D.window_bins / 2) / D.t_obs;
+  return (windowStart(fc, D) + D.window_bins / 2) / D.t_obs;
 }
 
 function f0Window(f, D) {
   const start = windowStart(f, D);
-  const low = Math.max(start + D.guard, D.f0_range[0] * D.t_obs);
-  const high = Math.min(start + D.window_bins - D.guard, D.f0_range[1] * D.t_obs);
-  return [low / D.t_obs, high / D.t_obs];
+  return [(start + D.guard) / D.t_obs, (start + D.window_bins - D.guard) / D.t_obs];
 }
 
 // canna.lisa.physics.log10_fdot_mean: the prior's mean log10 fdot at f0
@@ -285,9 +282,7 @@ function stftTokens(y, P) {
 
 // LisaFlow.source_bins: f0's bin from the window start, from its flow coordinate
 function sourceBins(xf, f, D) {
-  const start = windowStart(f, D);
-  const low = Math.max(D.guard, D.f0_range[0] * D.t_obs - start);
-  const high = Math.min(D.window_bins - D.guard, D.f0_range[1] * D.t_obs - start);
+  const start = windowStart(f, D), low = D.guard, high = D.window_bins - D.guard;
   const half = 0.5 * Math.log1p((high - low) / (start + low));
   const centre = Math.sqrt((start + low) * (start + high));
   const offset = (start * (low + high) + low * high) / (centre + start);
@@ -302,9 +297,7 @@ function physicalToFlow(p, f, D) {
   const v = [Math.cos(lat) * Math.cos(lon), Math.cos(lat) * Math.sin(lon), Math.sin(lat)];
   const [gx, gy, gz] = D.eq_to_gal.map(row => row[0] * v[0] + row[1] * v[1] + row[2] * v[2]);
   const l = Math.atan2(gy, gx), b = Math.atan2(gz, Math.hypot(gx, gy));
-  if (D.phase_reference === "middle") {
-    phi0 = phi0 - Math.PI * f0 * D.t_obs - Math.PI * fdot * D.t_obs ** 2 / 4;
-  }
+  phi0 = phi0 - Math.PI * f0 * D.t_obs - Math.PI * fdot * D.t_obs ** 2 / 4;
   const pp = phi0 + 2 * psi, pm = phi0 - 2 * psi;
   const rp = Math.asinh(amp / unit * (1 - Math.sin(iota)) ** 2 / 4);
   const rm = Math.asinh(amp / unit * (1 + Math.sin(iota)) ** 2 / 4);
@@ -456,7 +449,7 @@ table.t th { color: var(--ink-2); font-weight: 600; }
 <p class="sub">One galactic binary of <code>LisaGB</code> and how each of its parameters moves the signal <code>LisaFlow</code> reads. Each parameter block has its own coordinates, and its sliders follow them: moving one slider holds the others of every block. The effect card draws the signal with ghosts one step down and up the picked slider; the address bar keeps the state. Several sources and the noise in one window: the <a href="../window-viewer/window-viewer.html">window viewer</a>. __SUB__</p>
 <div class="layout">
 <aside class="card side">
-  <div class="row"><span class="k">Band</span><span class="seg" id="band"></span></div>
+  <div class="row"><span class="k">Subband</span><span class="seg" id="band"></span></div>
   <div class="row"><span class="k">Start from</span><span class="seg" id="start"></span></div>
   <div class="k" style="color:var(--ink-2);font-size:13px">Prior window</div>
   <div class="winrow"><button type="button" class="plain" id="prev" aria-label="previous window">‹</button><span class="num" id="winlabel"></span><button type="button" class="plain" id="next" aria-label="next window">›</button><button type="button" class="plain" id="rand">random</button></div>
@@ -485,17 +478,17 @@ table.t th { color: var(--ink-2); font-weight: 600; }
   </div>
   <div class="card">
     <h2>What must the flow predict, and which phase do the data carry?</h2>
-    <p class="note">The 8 flow coordinates of the source (<code>physical_to_flow</code>). f₀ is log-scaled onto this window's prior range, and log₁₀ ḟ is standardised by the prior's mean and std at f₀. The sky is galactic (l, b), each over its prior std. The orientation is the helicity amplitudes z<sub>±</sub> = A(1 ∓ sin ι)²/4 · e<sup>i(φ₀ ± 2ψ)</sup> in units of <code>amplitude_unit</code>(f) = √(S̄(f)/T), about SNR 1, each radius warped |z| → asinh|z|. The phases are taken at __REFERENCE__. The signal is linear in z₊ and z₋, so each dial is drawn as strong as its share of |z₊| + |z₋|.</p>
+    <p class="note">The 8 flow coordinates of the source (<code>physical_to_flow</code>). f₀ is log-scaled onto this window's prior range, and log₁₀ ḟ is standardised by the prior's mean and std at f₀. The sky is galactic (l, b), each over its prior std. The orientation is the helicity amplitudes z<sub>±</sub> = A(1 ∓ sin ι)²/4 · e<sup>i(φ₀ ± 2ψ)</sup> in units of <code>amplitude_unit</code>(f) = √(S̄(f)/T), about SNR 1, each radius warped |z| → asinh|z|. The phases are taken at mid-observation (φ₀ − πf₀T − πḟT²/4). The signal is linear in z₊ and z₋, so each dial is drawn as strong as its share of |z₊| + |z₋|.</p>
     <div class="flowrow"><div id="p-flow"></div><div id="p-dials"></div></div>
   </div>
   <div class="card">
     <h2>Does the rotary position alone favour the tokens around the source?</h2>
-    <p class="note">The source token sits at f₀'s bin (<code>source_bins</code>), and each data token at its centre bin, patch·n + (patch − 1)/2. Both are counted from the window start, on the same axis. The line shows what the rotation alone does to a score at each data token: the mean over the __PAIRS__ frequency pairs of cos 2πΔ/period, with Δ the token's bin minus f₀'s. The periods are log-spaced from 2 bins to 2 × the window.</p>
+    <p class="note">The source token sits at f₀'s bin (<code>source_bins</code>), and each data token at its centre bin, patch·n + (patch − 1)/2. Both are absolute frequencies in Hz to the network, drawn here in bins from the window start. The line shows what the rotation alone does to a score at each data token: the mean over the __PAIRS__ frequency pairs of cos 2πΔ/period, with Δ the token's bin minus f₀'s. The periods are log-spaced from 2 to 2048 bins, the same in every subband.</p>
     <div id="p-rope"></div>
   </div>
   <div class="card">
     <h2>Do the φ₀ and ι takeaways hold at this source?</h2>
-    <p class="note">Each row changes this source and measures the relative change of its whitened window, max|Δỹ|/max|ỹ|. Face-on (sin ι = +1) the data carry only φ₋ = φ₀ − 2ψ, face-off (sin ι = −1) only φ₊ = φ₀ + 2ψ: turning ψ by 0.3 and φ₀ by ±0.6 holds one of them. The build checks the same at one fixed source per band and stops unless the ≈ 0 rows are below 10⁻⁹ and the others above 0.1.</p>
+    <p class="note">Each row changes this source and measures the relative change of its whitened window, max|Δỹ|/max|ỹ|. Face-on (sin ι = +1) the data carry only φ₋ = φ₀ − 2ψ, face-off (sin ι = −1) only φ₊ = φ₀ + 2ψ: turning ψ by 0.3 and φ₀ by ±0.6 holds one of them. The build checks the same at one fixed source per subband and stops unless the ≈ 0 rows are below 10⁻⁹ and the others above 0.1.</p>
     <div id="p-takeaways"></div>
   </div>
   <div class="card">
@@ -520,7 +513,7 @@ const PATCH_CHOICES = [2, 4, 8, 16, 32, 64];
 const OBLIQUITY = 23.4392911 * DEG;
 const EQ_TO_ECL = [[1, 0, 0], [0, Math.cos(OBLIQUITY), Math.sin(OBLIQUITY)], [0, -Math.sin(OBLIQUITY), Math.cos(OBLIQUITY)]];
 const IDENTITY = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
-const S = {band: "full", start: "bank", win: 0, src: 0, hold: 1, fsys: "fdot", sky: "eq", amp: "snr", rep: "white", eff: "f0", ch: 0, patch: 16, view: 1, f: null, p: null};
+const S = {band: "band3", start: "bank", win: 0, src: 0, hold: 1, fsys: "fdot", sky: "eq", amp: "snr", rep: "white", eff: "f0", ch: 0, patch: 16, view: 1, f: null, p: null};
 const D = () => DATA[S.band];
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 const wrap = v => ((v % TAU) + TAU) % TAU;
@@ -543,7 +536,7 @@ const fdotOf = () => S.p.fdot;
 // the fdot sliders span the prior's mean at f0 ± fdot_sigmas stds
 const fdotRange = f0 => [-1, 1].map(k => 10 ** (log10FdotMean(f0, D()) + k * D().fdot_sigmas * D().fdot_std));
 const fdotScore = () => (Math.log10(S.p.fdot) - log10FdotMean(S.p.f0, D())) / D().fdot_std;
-const phaseShift = () => D().phase_reference === "middle" ? Math.PI * S.p.f0 * D().t_obs + Math.PI * fdotOf() * D().t_obs ** 2 / 4 : 0;
+const phaseShift = () => Math.PI * S.p.f0 * D().t_obs + Math.PI * fdotOf() * D().t_obs ** 2 / 4;
 const helicity = () => physicalToFlow(physical(ampOf()), S.f, D()).slice(4);
 function setHelicity([up, vp, um, vm]) {
   const a = Math.sqrt(Math.sinh(Math.hypot(up, vp))), b = Math.sqrt(Math.sinh(Math.hypot(um, vm)));
@@ -634,7 +627,7 @@ function move(bi, i, v) {
   BLOCKS.forEach((b, j) => { b.sys().set(held[j]); settle(); });
 }
 
-// the picked source of the picked prior window, as reports/prior drew it; rho is its own snr
+// the picked source of the picked prior window; rho is its own snr
 function loadSource() {
   const w = BANK[S.band][S.win], p = w.p[S.src];
   S.p = {f0: p[0], fdot: p[1], rho: w.snr[S.src], lon: wrap(p[3]), lat: p[4], psi: wrap(p[5]), iota: p[6], phi0: wrap(p[7])};
@@ -686,9 +679,13 @@ BLOCKS.forEach((b, bi) => {
   seg(b.seg, Object.entries(SYSTEMS[b.key]).map(([k, sys]) => [k, sys.name]), b.key, () => { buildSliders(bi); buildEff(); });
   buildSliders(bi);
 });
-seg("band", [["narrow", "narrow"], ["full", "full"]], "band", () => { S.win = clamp(S.win, 0, BANK[S.band].length - 1); load(); });
-seg("start", [["bank", "prior window"], ["defaults", "band defaults"]], "start", load);
-seg("src", [0, 1, 2, 3].map(s => [s, s + 1]), "src", () => { S.start = "bank"; loadSource(); });
+function buildSrc() {
+  S.src = clamp(S.src, 0, D().n_sources - 1);
+  seg("src", Array.from({length: D().n_sources}, (_, s) => [s, s + 1]), "src", () => { S.start = "bank"; loadSource(); });
+}
+seg("band", Object.keys(DATA).map(b => [b, b.slice(4)]), "band", () => { buildSrc(); load(); });
+seg("start", [["bank", "prior window"], ["defaults", "subband defaults"]], "start", load);
+buildSrc();
 seg("hold", [[1, "fixed"], [0, "follows f₀"]], "hold");
 seg("rep", [["h", "h̃ Re/Im"], ["abs", "|h̃|"], ["white", "whitened"], ["tokens", "STFT tokens"], ["time", "time domain"]], "rep");
 seg("ch", [[0, "A"], [1, "E"], [2, "T"]], "ch");
@@ -705,10 +702,11 @@ document.getElementById("reset").addEventListener("click", () => { load(); remar
 const HASH = ["band", "start", "win", "src", "hold", "fsys", "sky", "amp", "rep", "eff", "ch", "patch", "view"];
 function readHash() {
   const q = new URLSearchParams(location.hash.slice(1)), ok = (k, list) => list.map(String).includes(q.get(k));
-  if (ok("band", ["narrow", "full"])) S.band = q.get("band");
+  if (ok("band", Object.keys(DATA))) S.band = q.get("band");
   if (ok("start", ["bank", "defaults"])) S.start = q.get("start");
   if (q.has("win")) S.win = clamp(Math.round(Number(q.get("win")) - 1) || 0, 0, BANK[S.band].length - 1);
-  if (ok("src", [1, 2, 3, 4])) S.src = Number(q.get("src")) - 1;
+  S.src = Math.round(Number(q.get("src")) - 1) || 0;
+  buildSrc();
   for (const k of ["fsys", "sky", "amp"]) if (ok(k, Object.keys(SYSTEMS[k]))) S[k] = q.get(k);
   if (ok("rep", ["h", "abs", "white", "tokens", "time"])) S.rep = q.get("rep");
   if (q.has("eff") && q.get("eff") in KEY_BLOCK) S.eff = q.get("eff");
@@ -787,10 +785,10 @@ function tiles(c) {
     tile("SNR", S.p.rho.toFixed(1), "matched filter, this source alone"),
     tile("ḟ", sci(fd), `Hz/s: a drift of ḟT² = ${(fd * d.t_obs ** 2).toFixed(2)} bins`),
     tile("A", sci(c.now.amp), `${(c.now.amp / u).toFixed(1)} amplitude units`),
-    tile("φ₀ charted", deg(wrap(c.phi)), d.phase_reference === "middle" ? "the phase at mid-observation" : "the phase at t = 0"),
+    tile("φ₀ charted", deg(wrap(c.phi)), "the phase at mid-observation"),
     tile("Tokens", `${wb / P} × ${9 * P}`, `asinh|z|, Re and Im gated, of 3 channels × ${P} samples`),
   ].join("");
-  document.getElementById("winlabel").textContent = S.start === "bank" ? `draw ${S.win + 1} of ${BANK[S.band].length}` : "band defaults";
+  document.getElementById("winlabel").textContent = S.start === "bank" ? `draw ${S.win + 1} of ${BANK[S.band].length}` : "subband defaults";
 }
 
 // the signal the picked representation draws, for one whitened window
@@ -980,21 +978,21 @@ function takeawayCard(c) {
 function portCard() {
   const host = document.getElementById("p-port"), P = PG.port;
   if (!P) { host.innerHTML = "<p class='note'>This build skipped the port check (<code>--no-check</code>).</p>"; document.getElementById("n-port").innerHTML = ""; return; }
-  const NAMES = {snap: "window snap (sample_f)", windows: "f₀ window, amplitude_unit", tdi: "TDI A, E, T (get_tdi)", psd: "noise_psd", preprocess: "whitened source (preprocess)", snr: "source SNR (snr)", flow: "flow coordinates (physical_to_flow)", source_bins: "source_bins [bins]", tokens: "stft_tokens"};
-  const rows = Object.keys(NAMES).map(k => [NAMES[k], ...["narrow", "full"].map(b => sig(P[b].worst[k], 2)), sig(P.full.tolerances[k], 1)]);
-  host.innerHTML = table(rows, ["worst disagreement with canna", "narrow", "full", "tolerance"]);
-  document.getElementById("n-port").innerHTML = `Every card above is computed in this page by a JavaScript port of jaxgb and canna. The build runs the port under node on ${P.full.sources} prior sources per band and stops on any disagreement past the tolerance. The window viewer's build checks whole four-source windows.`;
+  const NAMES = {snap: "window snap (window_centre)", windows: "f₀ window, amplitude_unit", tdi: "TDI A, E, T (get_tdi)", psd: "noise_psd", preprocess: "whitened source (preprocess)", snr: "source SNR (snr)", flow: "flow coordinates (physical_to_flow)", source_bins: "source_bins [bins]", tokens: "stft_tokens"};
+  const rows = Object.keys(NAMES).map(k => [NAMES[k], ...Object.values(P).map(b => sig(b.worst[k], 2)), sig(PG.tolerances[k], 1)]);
+  host.innerHTML = table(rows, ["worst disagreement with canna", ...Object.keys(P).map(b => `subband ${b.slice(4)}`), "tolerance"]);
+  document.getElementById("n-port").innerHTML = `Every card above is computed in this page by a JavaScript port of jaxgb and canna. The build runs the port under node on ${P.band3.sources} prior sources per subband and stops on any disagreement past the tolerance. The window viewer's build checks whole windows.`;
 }
 
 function meaning() {
   const P = PG.port;
   const items = [
-    `<b>φ₀ is a global rotation and nothing else.</b> It turns the phase of every bin, and so the hue of every token's phase pixel, by the same angle, and leaves every asinh|z| pixel alone${P ? ` (|ỹ| moves by ${sig(P.full.invariance.phi0_modulus, 1)})` : ""}.`,
+    `<b>φ₀ is a global rotation and nothing else.</b> It turns the phase of every bin, and so the hue of every token's phase pixel, by the same angle, and leaves every asinh|z| pixel alone${P ? ` (|ỹ| moves by ${sig(P.band3.invariance.phi0_modulus, 1)})` : ""}.`,
     `<b>ι picks which phase combination the data carry.</b> The signal is A(1 + sin ι)² e<sup>−iφ₋</sup> + A(1 − sin ι)² e<sup>−iφ₊</sup>, with φ± = φ₀ ± 2ψ. Going from face-on to face-off moves the phase the signal follows from φ₋ to φ₊: the dials' weights.`,
-    `<b>The source and the data share one frequency axis.</b> RoPE places the source token at f₀'s bin and each data token at its centre bin, both counted from the window start. The rotation alone already favours the tokens around the source.`,
+    `<b>The source and the data share one frequency axis.</b> RoPE places the source token at f₀ and each data token at its centre bin's frequency. The rotation alone already favours the tokens around the source.`,
     `<b>A token is a slice of the observation in time.</b> Each token's <code>patch</code> bins are taken back to the time domain. The source's Doppler sidebands become a slow winding of phase down the column.`,
   ];
-  if (P) items.push(`<b>What this page draws is what canna computes.</b> The port agrees with canna to ${sig(Math.max(...Object.values(P.full.worst), ...Object.values(P.narrow.worst)), 1)} at worst.`);
+  if (P) items.push(`<b>What this page draws is what canna computes.</b> The port agrees with canna to ${sig(Math.max(...Object.values(P).flatMap(b => Object.values(b.worst))), 1)} at worst.`);
   document.getElementById("meaning").innerHTML = items.map(t => `<li>${t}</li>`).join("");
 }
 
@@ -1061,14 +1059,11 @@ render();
 """
 
 
-def band_data(band: str) -> tuple[LisaGB, LisaFlow, dict]:
-    """The band's B-size problem and flow, and the constants the page's port reads."""
-    config = load(f"{band}-B")
-    problem = LisaGB(**config.problem)
-    flow = LisaFlow(problem, **config.network, key=jr.key(0))
+def band_data(problem: LisaGB, flow: LisaFlow) -> dict:
+    """The constants of a subband the page's port reads."""
     response = problem.response
     assert int(response.n) == problem.response_points
-    data = dict(
+    return dict(
         n=problem.response_points,
         t_obs=float(problem.t_obs),
         c=SPEED_OF_LIGHT,
@@ -1078,9 +1073,9 @@ def band_data(band: str) -> tuple[LisaGB, LisaFlow, dict]:
         oms=float(problem.oms_noise),
         acc=float(problem.acceleration_noise),
         window_bins=problem.window_bins,
-        guard=problem.response_points // 2,
+        guard=problem.f0_bins[0],
+        n_sources=problem.n_sources,
         stride=WINDOW_STRIDE,
-        index_range=list(problem.window_index_range),
         f0_range=[float(v) for v in problem.f0_range],
         snr_range=list(SNR_RANGE),
         fdot_mean=[float(SOURCE_INTERCEPT[0]), float(SOURCE_SLOPE[0])],
@@ -1088,24 +1083,21 @@ def band_data(band: str) -> tuple[LisaGB, LisaFlow, dict]:
         fdot_sigmas=FDOT_SIGMAS,
         eq_to_gal=EQUATORIAL_TO_GALACTIC.tolist(),
         galactic_scale=[float(v) for v in GALACTIC_SCALE],
-        phase_reference=problem.phase_reference,
         rope_periods=[period * problem.t_obs for period in flow.rope_periods],
     )
-    return problem, flow, data
 
 
 def draw(problem: LisaGB, key: jax.Array) -> dict:
-    """One prior window as reports/prior draws it, so the keys match, its sources in f0 order as training sorts them."""
+    """One prior window and its sources to infer, by falling snr, keyed as the window viewer's."""
     key_f, key_p = jr.split(key)
-    f = sample_f(problem, key_f)
+    f = sample_window(problem, key_f)
     p = sample_physical(problem, key_p, f)
-    p = p[jnp.argsort(p[:, 0])]
     return dict(f=f, p=p, snr=source_snrs(problem, p, f))
 
 
 def bank(problem: LisaGB) -> list[dict]:
-    """The page's prior windows: the prior reports' first BANK keys, so window i is their draw i."""
-    d = jax.lax.map(partial(draw, problem), jr.split(jr.key(0), WINDOWS)[:BANK])
+    """The page's prior windows."""
+    d = jax.lax.map(partial(draw, problem), jr.split(jr.key(0), BANK))
     return [
         dict(
             f=float(d["f"][i]),
@@ -1133,15 +1125,15 @@ def check_port(
     band: str, problem: LisaGB, flow: LisaFlow, data: dict, node: str
 ) -> dict:
     """The page's port against canna for prior sources, under node; stops on any disagreement."""
-    f_lo, f_hi = problem.f0_range
     cases = []
     for seed in range(3):
         key_f, key_p = jr.split(jr.key(seed))
-        f = sample_f(problem, key_f)
-        f_centre = float(sample_sources(key_f, f_lo, f_hi, 1)[0, 0])
+        log_lo, log_hi = np.log(problem.f0_range)
+        f_centre = jnp.exp(jr.uniform(key_f, minval=log_lo, maxval=log_hi))
+        f = window_centre(problem, f_centre)
         p = sample_physical(problem, key_p, f)
         cases += [
-            (f_centre, float(f), np.asarray(p[s]).tolist())
+            (float(f_centre), float(f), np.asarray(p[s]).tolist())
             for s in (0, problem.n_sources - 1)
         ]
     script = (
@@ -1174,7 +1166,7 @@ def check_port(
             preprocess=rel(np.array(r["y"]).T, np.asarray(y)),
             snr=abs(r["snr"] - rho) / rho,
             flow=float(np.max(np.abs(np.array(r["flow"]) - np.asarray(x)))),
-            source_bins=abs(r["bins"] - float(flow.source_bins(x[0], f))),
+            source_bins=abs(r["bins"] - float(flow.source_bins(problem, x[0], f))),
             tokens=max(
                 float(
                     np.max(
@@ -1209,7 +1201,7 @@ def check_port(
         min(inv["face_on_plus_fixed"], inv["face_off_minus_fixed"], inv["phi0_bins"])
         > 0.1
     )
-    return dict(worst=worst, tolerances=TOLERANCES, invariance=inv, sources=len(cases))
+    return dict(worst=worst, invariance=inv, sources=len(cases))
 
 
 def main() -> None:
@@ -1222,8 +1214,15 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=FOLDER / "source-viewer.html")
     args = parser.parse_args()
 
-    bands = {band: band_data(band) for band in BANDS}
-    banks = {band: bank(problem) for band, (problem, _, _) in bands.items()}
+    config = load("B")
+    problems = {
+        f"band{i}": problem
+        for i, problem in subband_problems(config.n_sources, **config.problem).items()
+    }
+    # source_bins and the RoPE periods are the same at every size and subband
+    flow = LisaFlow(problems["band3"], **load("XS").network, key=jr.key(0))
+    bands = {band: band_data(problem, flow) for band, problem in problems.items()}
+    banks = {band: bank(problem) for band, problem in problems.items()}
     port = None
     if args.no_check:
         checked = "Its port of canna was <b>not</b> checked for this build."
@@ -1234,8 +1233,8 @@ def main() -> None:
                 "node not found: load it (see source-viewer.sbatch) or pass --no-check"
             )
         port = {
-            band: check_port(band, problem, flow, data, node)
-            for band, (problem, flow, data) in bands.items()
+            band: check_port(band, problem, flow, bands[band], node)
+            for band, problem in problems.items()
         }
         checked = (
             "Its port was checked under node against jaxgb's <code>get_tdi</code> and canna's"
@@ -1243,22 +1242,13 @@ def main() -> None:
             " <code>source_bins</code> and <code>physical_to_flow</code>."
         )
 
-    full = bands["full"][2]
-    reference = (
-        "mid-observation (φ₀ − πf₀T − πḟT²/4)"
-        if full["phase_reference"] == "middle"
-        else "the start of the observation"
-    )
     page = (
         PAGE.replace("__CORE__", JS_CORE)
-        .replace(
-            "__DATA__", json.dumps({band: data for band, (_, _, data) in bands.items()})
-        )
+        .replace("__DATA__", json.dumps(bands))
         .replace("__BANK__", json.dumps(banks))
-        .replace("__PAGE__", json.dumps(dict(port=port)))
+        .replace("__PAGE__", json.dumps(dict(port=port, tolerances=TOLERANCES)))
         .replace("__SUB__", f"Built {date.today().isoformat()}. {checked}")
-        .replace("__PAIRS__", str(len(full["rope_periods"])))
-        .replace("__REFERENCE__", reference)
+        .replace("__PAIRS__", str(len(flow.rope_periods)))
     )
     args.out.write_text(page)
     print(f"wrote {args.out} ({args.out.stat().st_size / 1e3:.0f} kB)")

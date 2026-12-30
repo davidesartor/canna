@@ -1,13 +1,10 @@
 """Where a trained LisaFlow's source tokens attend: per block and head, against path time t and SNR.
 
-The MMDiT does not expose its attention weights, so its decode is swapped (in memory only) for a
-python loop over the same blocks that recomputes each block's softmax from the block's own
-modulation, q/k projections, rms norm, qk gain and RoPE, then runs the block's real decode. The
-recomputed weights are checked against it: the x stream they imply must match the block's.
-On fresh training observations at fixed t (one network call), each
-source slot's mass on itself, the other slots, the sinks and the data tokens; the data mass on the
-tokens holding its own source's band (95% of its power), the other sources' bands and the rest;
-entropies; and one observation's full map. build_page.py, beside this script, makes the page.
+The backbone does not expose its attention weights, so it is swapped (in memory only) for a python
+loop over the same blocks that recomputes each block's softmax for the source queries from the
+block's own streams, then runs the real block. The recomputed weights are checked: the source tokens
+they imply must match the block's. On fresh training observations at fixed t, one network call each.
+One record per subband the run trained on, data/<tag>-band<b>.json; build_page.py makes the page.
 
 Run from the repo root on the run's commit (slurm/run-src.sh), as attention_maps.sbatch does:
     LISA_RUN=<run> uv run --extra cuda --frozen python reports/architecture/attention-maps/scripts/attention_maps.py [tag]
@@ -17,7 +14,6 @@ import json
 import sys
 import time
 import warnings
-from functools import partial
 from pathlib import Path
 
 warnings.filterwarnings("ignore")
@@ -27,26 +23,31 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 from einops import rearrange, reduce
-from jaxtyping import Array, Float, Key
+from jaxtyping import Array, Complex, Float, Key
 
 from canna.lisa import config
 from canna.lisa.network import LisaFlow
 from canna.lisa.problem import LisaGB, window_power, window_start
 from canna.lisa.simulator import (
-    sample_physical,
+    sample_galaxies,
+    sample_scene,
     sample_window,
     source_segments,
-    source_snrs,
+    subband_shares,
 )
-from canna.lisa.train import load_trained, train_sample
-from canna.networks import MMDiT
-from canna.networks.mmdit import MMDiTBlock, rotate
+from canna.lisa.train import load_trained, train_batch
+from canna.networks.one_way import OneWayBlock, Rope, Tokens, add_still, rotate
 
 REPORT = Path(__file__).parents[1]
 T_GRID = (0.1, 0.5, 0.9, 0.99, 0.999, 0.9999)
-SNR_EDGES = (7.0, 20.0, 60.0, 200.0, 1000.0)
+SNR_EDGES = (0.0, 3.0, 10.0, 30.0, 100.0, 1000.0)
 BAND_POWER = 0.95
 BATCHES, BATCH = 4, 16
+GALAXIES = 4
+# a run's subbands holding less than this share of its windows are not probed
+LEAST_SHARE = 0.05
+# the example map shows at most this many of the slots
+EXAMPLE_SLOTS = 16
 # the example map's weights as integers in these units
 EXAMPLE_UNIT = 1e-4
 
@@ -55,122 +56,82 @@ TAP: list = []
 
 
 def block_attention(
-    block: MMDiTBlock,
-    x: Float[Array, "N D"],
-    c: Float[Array, " D"],
-    kv: tuple[Float[Array, "M H K"], Float[Array, "M H K"]],
-    rope,
-    s: Float[Array, "R D"] | None,
-) -> tuple[Float[Array, "H Q U"], Float[Array, "N D"]]:
-    """MMDiTBlock.decode's softmax over [x, sinks, data] keys for the x and sink queries, and the x it implies."""
-    attention = block.attention
-    n = x.shape[-2]
-    hx, gate = block.mod_x_attn(x, c)
-    q, k, v = attention.heads(attention.qkv_proj_x, hx, rope)
-    if s is not None:
-        hs, _ = block.mod_s_attn(s, c)
-        qkv_s = attention.heads(attention.qkv_proj_s, hs)
-        q, k, v = (jnp.concat([a, b]) for a, b in zip((q, k, v), qkv_s))
-    out_dtype = v.dtype
-    q, k, v = (a.astype(attention.attention_dtype or out_dtype) for a in (q, k, v))
-    logits = jnp.concat(
-        [
-            jnp.einsum("nhk,mhk->hnm", q, k, preferred_element_type=jnp.float32),
-            jnp.einsum("nhk,mhk->hnm", q, kv[0], preferred_element_type=jnp.float32),
-        ],
-        axis=-1,
-    )
+    block: OneWayBlock,
+    tokens: Tokens,
+    c_y: Float[Array, " D"],
+    c_x: Float[Array, " D"],
+    rope_y: Rope,
+    rope_x: Rope,
+) -> tuple[Float[Array, "H S U"], Float[Array, "S D"]]:
+    """The block's softmax of the source queries over its [data, registers, sources, sinks] keys, and the source tokens it implies."""
+    streams = (block.data, block.registers, block.sources, block.sinks)
+    modulations = [s.modulate_by(c) for s, c in zip(streams, (c_y, c_y, c_x, c_x))]
+    heads = [
+        s.heads(z, m, block.qk_gain) for s, z, m in zip(streams, tokens, modulations)
+    ]
+    rope = tuple(map(jnp.concat, zip(rope_y, rope_x)))
+    x = tokens[2]
+    k = rotate(jnp.concat([h[1] for h in heads]), rope)
+    v = jnp.concat([h[2] for h in heads])
+    q = rotate(heads[2][0], tuple(angle[: x.shape[0]] for angle in rope_x))
+    logits = jnp.einsum("nhk,mhk->hnm", q, k, preferred_element_type=jnp.float32)
     weights = jax.nn.softmax(logits * q.shape[-1] ** -0.5, axis=-1)
-
-    # the x stream's update from these weights, as decode makes it
-    w = weights[:, :n].astype(v.dtype)
-    own = k.shape[0]
-    h = jnp.einsum("hnm,mhk->nhk", w[..., :n], v[:n]) + jnp.einsum(
-        "hnm,mhk->nhk", w[..., own:], kv[1]
-    )
-    if rope is not None:
-        h = rotate(h, rope[0], -rope[1])
-    h = h + jnp.einsum("hnm,mhk->nhk", w[..., n:own], v[n:own])
-    x = (
-        x
-        + jax.vmap(attention.out_proj_x)(
-            rearrange(h.astype(out_dtype), "n h d -> n (h d)")
-        )
-        * gate
-    )
-    hx, gate = block.mod_x_mlp(x, c)
-    return weights, x + jax.vmap(block.mlp_x)(hx) * gate
+    h = jnp.einsum("hnm,mhk->nhk", weights.astype(v.dtype), v)
+    implied = block.sources.update(x, rearrange(h, "n h k -> n (h k)"), modulations[2])
+    return weights, implied
 
 
 class TappedMMDiT(eqx.Module):
-    """MMDiT's encode and decode, decode as a python loop over the blocks that records each block's attention in TAP."""
+    """OneWayMMDiT as a python loop over its blocks that records each block's source attention in TAP."""
 
-    blocks: MMDiTBlock
-    last: MMDiTBlock
+    blocks: OneWayBlock
 
-    def encode(self, y, c, rope=None):
-        return MMDiT.encode(self, y, c, rope)
-
-    def decode(self, x, c, cache, rope=None, s=None):
+    def __call__(self, tokens, c_y, c_x, rope_y, rope_x):
+        rope_y = add_still(rope_y, tokens[1].shape[0])
+        rope_x = add_still(rope_x, tokens[3].shape[0])
         params, static = eqx.partition(self.blocks, eqx.is_array)
-        n_layers = cache[0].shape[0]
-        for i in range(n_layers):
-            block = (
-                self.last
-                if i == n_layers - 1
-                else eqx.combine(jax.tree.map(lambda a: a[i], params), static)
-            )
-            kv = (cache[0][i], cache[1][i])
-            weights, x_implied = block_attention(block, x, c, kv, rope, s)
-            x, s = block.decode(x, c, kv, rope, s)
-            x32 = x.astype(jnp.float32)
-            gap = jnp.max(jnp.abs(x_implied.astype(jnp.float32) - x32))
-            TAP.append((weights, gap / jnp.max(jnp.abs(x32))))
-        return x
+        for i in range(self.blocks.qk_gain.shape[0]):
+            block = eqx.combine(jax.tree.map(lambda a: a[i], params), static)
+            inputs = (tokens, c_y, c_x, rope_y, rope_x)
+            weights, implied = block_attention(block, *inputs)
+            tokens = block(*inputs)
+            x = tokens[2].astype(jnp.float32)
+            gap = jnp.max(jnp.abs(implied.astype(jnp.float32) - x))
+            TAP.append((weights, gap / jnp.max(jnp.abs(x))))
+        return tokens[1], tokens[2]
 
 
 def tapped(
-    flow: LisaFlow,
-    plain: LisaFlow,
-    xt: Float[Array, "S X"],
-    t: Float[Array, ""],
-    y: Float[Array, "F 6"],
-    f: Float[Array, ""],
+    flow: LisaFlow, plain: LisaFlow, *inputs
 ) -> tuple[Float[Array, "L H S U"], Float[Array, " L"], Float[Array, ""]]:
-    """One network call at (xt, t): every block's source-query weights, the relative x-check per block, the relative output check."""
-    cache = flow.encode(y, f)
+    """One network call: every block's source-query weights, the relative check per block, the relative output check."""
     TAP.clear()
-    out = flow(xt, t, y, f, cache)
-    weights = jnp.stack([w for w, _ in TAP])[:, :, : xt.shape[0]]
-    checks = jnp.stack([c for _, c in TAP])
+    _, m = flow(*inputs)
+    weights, checks = (jnp.stack(a) for a in zip(*TAP))
     TAP.clear()
-    reference = plain(xt, t, y, f, plain.encode(y, f))
-    return weights, checks, jnp.max(jnp.abs(out - reference)) / jnp.max(jnp.abs(reference))
+    _, reference = plain(*inputs)
+    return weights, checks, jnp.max(jnp.abs(m - reference)) / jnp.max(jnp.abs(reference))
 
 
 def source_bands(
-    problem: LisaGB, key: Key[Array, ""]
+    problem: LisaGB, key: Key[Array, ""], galaxies: Complex[Array, "G B 3"] | None
 ) -> tuple[Float[Array, " S"], Float[Array, "S F"], Float[Array, " S"]]:
     """train_sample's sources for this key: their snr, whitened power per window bin and f0 bin."""
-    key_c, key_p = jr.split(key, 5)[:2]
+    key_c, key_p = jr.split(key, 4)[:2]
     f = sample_window(problem, key_c)
-    p = sample_physical(problem, key_p, f)
-    idxs, segments = source_segments(problem, p, f)
+    scene = sample_scene(problem, key_p, f, galaxies)
+    idxs, segments = source_segments(problem, scene.p, f)
+    inside = (idxs >= 0) & (idxs < problem.window_bins)
+    bins = jnp.clip(idxs, 0, problem.window_bins - 1)
     power = reduce(
-        2
-        * jnp.abs(segments) ** 2
-        / window_power(problem, f)[jnp.clip(idxs, 0, problem.window_bins - 1)],
-        "s n c -> s n",
-        "sum",
+        2 * jnp.abs(segments) ** 2 / window_power(problem, f)[bins], "s n c -> s n", "sum"
     )
     rows = jnp.arange(problem.n_sources)[:, None]
-    dense = (
-        jnp.zeros((problem.n_sources, problem.window_bins)).at[rows, idxs].add(power)
-    )
+    dense = jnp.zeros((problem.n_sources, problem.window_bins))
     return (
-        source_snrs(problem, p, f),
-        dense,
-        p[:, 0] * problem.t_obs - window_start(problem, f),
+        scene.snr,
+        dense.at[rows, bins].add(power * inside),
+        scene.p[:, 0] * problem.t_obs - window_start(problem, f),
     )
 
 
@@ -185,34 +146,32 @@ def band_masks(power: np.ndarray) -> np.ndarray:
     return mask
 
 
-def main(tag: str | None) -> None:
-    cfg = config.load_run()
-    out = REPORT / "data" / f"{tag or cfg.run}.json"
-    problem, plain, epoch = load_trained(cfg)
-    backbone = plain.backbone
-    flow = eqx.tree_at(
-        lambda m: m.backbone, plain, TappedMMDiT(backbone.blocks, backbone.last)
-    )
+def probe_subband(cfg: config.Config, band: int, problem: LisaGB, plain: LisaFlow) -> dict:
+    """The record of one subband."""
+    flow = eqx.tree_at(lambda m: m.backbone, plain, TappedMMDiT(plain.backbone.blocks))
     n_slots, patch = problem.n_sources, plain.patch
-    n_sinks = 0 if plain.s_slot is None else plain.s_slot.shape[0]
+    n_sinks = plain.sink_slot.shape[0]
     n_tokens = problem.window_bins // patch
     started = time.perf_counter()
 
+    galaxies = sample_galaxies(problem, jr.key(399), GALAXIES)
     draws = jax.jit(
-        jax.vmap(
-            lambda key, t: train_sample(problem, key, jnp.full((1,), t)),
-            in_axes=(0, None),
+        lambda key, t: train_batch(problem, key, jnp.full((BATCH, 1), t), galaxies)
+    )
+    # train_batch splits its key into the observations'
+    bands = jax.jit(
+        lambda key: jax.vmap(lambda k: source_bands(problem, k, galaxies))(
+            jr.split(key, BATCH)
         )
     )
-    bands = jax.jit(jax.vmap(partial(source_bands, problem)))
 
     @eqx.filter_jit
     def probe(flow, plain, xt, t, y, f):
-        return jax.vmap(
-            lambda xt, y, f: tapped(flow, plain, xt, t, y, f)
-        )(xt, y, f)
+        return jax.vmap(lambda xt, y, f: tapped(flow, plain, problem, xt, t, y, f))(
+            xt, y, f
+        )
 
-    keys = [jr.split(jr.key(400 + k), BATCH) for k in range(BATCHES)]
+    keys = [jr.key(400 + k) for k in range(BATCHES)]
     snr, power, f0_bin = (
         np.concatenate(a) for a in zip(*(map(np.asarray, bands(k)) for k in keys))
     )
@@ -226,34 +185,34 @@ def main(tag: str | None) -> None:
         1,
     )
     snr_bin = np.clip(np.digitize(snr, SNR_EDGES) - 1, 0, len(SNR_EDGES) - 2)
-    rings = [0, 1]
-    while rings[-1] < n_tokens:
-        rings.append(2 * rings[-1])
-    offset = np.abs(np.arange(n_tokens) - np.floor(f0_bin / patch)[..., None])
-    ring = np.clip(np.searchsorted(rings, offset, side="right") - 1, 0, len(rings) - 2)
-    ring_counts = np.stack([(ring == r).sum(-1) for r in range(len(rings) - 1)], -1)
+    shown = np.unique(np.linspace(0, n_slots - 1, min(n_slots, EXAMPLE_SLOTS)).round().astype(int))
 
-    per_t, checks, outputs = [], [], []
+    per_t, checks, outputs, centres = [], [], [], []
     for t in T_GRID:
         parts = []
-        for batch_keys in keys:
-            b = draws(batch_keys, t)
-            W, check, output = probe(flow, plain, b.xt[:, 0], jnp.asarray(t), b.y, b.f)
+        for key in keys:
+            b = draws(key, t)
+            xt = (1 - t) * b.z0[:, 0] + t * b.x1
+            W, check, output = probe(flow, plain, xt, jnp.asarray(t), b.y, b.f)
             parts.append(np.asarray(W, np.float64))
             checks.append(np.asarray(check))
             outputs.append(np.asarray(output))
-        # W: [obs, block, head, slot, key] over keys [slots, sinks, data tokens]
+            centres.append(np.asarray(b.f))
+        # W: [obs, block, head, slot, key] over keys [data tokens, registers, slots, sinks]
         W = np.concatenate(parts)
         eye = np.eye(n_slots, dtype=bool)
-        sources = W[..., :n_slots]
-        self_mass = (sources * eye).sum(-1)
-        data = W[..., n_slots + n_sinks :]
+        data, registers, sources, sinks = np.split(
+            W, np.cumsum([n_tokens, n_slots, n_slots]), axis=-1
+        )
         data_mass = data.sum(-1)
+        # the order of `parts` in build_page.py
         mass = np.stack(
             [
-                self_mass,
-                sources.sum(-1) - self_mass,
-                W[..., n_slots : n_slots + n_sinks].sum(-1),
+                (sources * eye).sum(-1),
+                (sources * ~eye).sum(-1),
+                (registers * eye).sum(-1),
+                (registers * ~eye).sum(-1),
+                sinks.sum(-1),
                 data_mass,
             ],
             -1,
@@ -265,45 +224,41 @@ def main(tag: str | None) -> None:
         )
         split = np.concatenate([split, 1 - split.sum(-1, keepdims=True)], -1)
         entropy = lambda p, n: -(p * np.log(np.maximum(p, 1e-30))).sum(-1) / np.log(n)
-        ring_share = np.stack(
-            [(share * spread(ring == r)).sum(-1) for r in range(len(rings) - 1)], -1
-        )
-        enrichment = ring_share / np.maximum(spread(ring_counts), 1) * n_tokens
-        present = np.broadcast_to(spread(ring_counts) > 0, enrichment.shape)
+        # means over the observations and slots: [block, head, ...]
+        average = lambda a: a.mean((0, 3)).round(5).tolist()
         per_t.append(
             dict(
                 t=t,
-                mass=mass.mean(0).tolist(),
-                split=split.mean(0).tolist(),
+                mass=average(mass),
+                split=average(split),
                 split_snr=[
                     (
                         rearrange(split[..., 0], "n l h s -> n s l h")[snr_bin == i]
                         .mean(0)
+                        .round(5)
                         .tolist()
                         if (snr_bin == i).any()
                         else None
                     )
                     for i in range(len(SNR_EDGES) - 1)
                 ],
-                entropy=entropy(W, W.shape[-1]).mean(0).tolist(),
-                data_entropy=entropy(share, n_tokens).mean(0).tolist(),
-                enrichment=(
-                    np.where(present, enrichment, 0).sum((0, 3))
-                    / np.maximum(present.sum((0, 3)), 1)
-                ).tolist(),
+                entropy=average(entropy(W, W.shape[-1])),
+                data_entropy=average(entropy(share, n_tokens)),
                 # one observation's data weights, mean over heads: [block, slot, token]
-                example=np.rint(data[0].mean(1) / EXAMPLE_UNIT).astype(int).tolist(),
+                example=np.rint(data[0].mean(1)[:, shown] / EXAMPLE_UNIT)
+                .astype(int)
+                .tolist(),
             )
         )
         print(f"t {t}: {time.perf_counter() - started:.0f} s", flush=True)
 
     baseline = np.stack([own.mean(-1), others.mean(-1)], -1)
-    record = dict(
+    return dict(
         run=cfg.run,
+        subband=band,
+        f_mhz=float(np.median(centres)) * 1e3,
         config=cfg.name,
         commit=cfg.commit,
-        epoch=epoch,
-        steps=epoch * cfg.log_interval,
         total_steps=cfg.total_steps,
         weights=cfg.weights,
         bf16=cfg.bf16,
@@ -319,43 +274,43 @@ def main(tag: str | None) -> None:
         t_grid=list(T_GRID),
         snr_edges=list(SNR_EDGES),
         band_power=BAND_POWER,
-        rings=rings,
         example_unit=EXAMPLE_UNIT,
         # max |x| gap per block between the recomputed weights' x and decode's, and the tapped vs plain output, each over max |x|
         check_block=np.max(np.concatenate(checks), 0).tolist(),
         check_output=float(np.max(np.concatenate(outputs))),
         baseline=np.concatenate([baseline, 1 - baseline.sum(-1, keepdims=True)], -1)
-        .mean(0)
+        .mean((0, 1))
         .tolist(),
         per_t=per_t,
         example=dict(
-            snr=snr[0].tolist(),
-            f0_token=np.floor(f0_bin[0] / patch).astype(int).tolist(),
-            own=own[0].astype(int).tolist(),
+            slots=shown.tolist(),
+            snr=snr[0, shown].tolist(),
+            f0_token=np.floor(f0_bin[0, shown] / patch).astype(int).tolist(),
+            own=own[0, shown].astype(int).tolist(),
         ),
     )
-    with open(out, "w") as fh:
-        json.dump(record, fh)
 
-    print(
-        f"{cfg.name} {cfg.run} epoch {epoch} ({cfg.weights}), {len(snr)} obs -> {out}"
-    )
-    print(
-        f"check (relative to max |x|): block x gap {np.round(record['check_block'], 5)}, output gap {record['check_output']:.2e}"
-    )
-    print("own-band token fraction per slot", baseline[..., 0].mean(0).round(3))
-    for r in per_t:
-        m = np.asarray(r["mass"]).mean((1, 2))
-        s = np.asarray(r["split"])[..., 0].mean((1, 2))
-        e = np.asarray(r["entropy"]).mean((1, 2))
+
+def main(tag: str | None) -> None:
+    cfg = config.load_run()
+    problems, plain, epoch = load_trained(cfg)
+    for (band, problem), held in zip(problems.items(), subband_shares(problems)):
+        if held < LEAST_SHARE:
+            continue
+        record = probe_subband(cfg, band, problem, plain)
+        record |= dict(epoch=epoch, steps=epoch * cfg.log_interval)
+        out = REPORT / "data" / f"{tag or cfg.run}-band{band}.json"
+        out.write_text(json.dumps(record))
+        print(f"{cfg.name} {cfg.run} epoch {epoch} ({cfg.weights}), subband {band} -> {out}")
         print(
-            f"t {r['t']}: per block [self, others, sinks, data] "
-            + " | ".join(" ".join(f"{v:.2f}" for v in row) for row in m)
-            + "  own-band share "
-            + " ".join(f"{v:.2f}" for v in s)
-            + "  entropy "
-            + " ".join(f"{v:.2f}" for v in e)
+            f"check: block gap {np.round(record['check_block'], 5)}, output gap {record['check_output']:.2e}"
         )
+        for r in record["per_t"]:
+            rows = np.asarray(r["mass"]).mean(1)
+            print(
+                f"t {r['t']}: per block [self, others, own register, others', sinks, data] "
+                + " | ".join(" ".join(f"{v:.2f}" for v in row) for row in rows)
+            )
 
 
 if __name__ == "__main__":

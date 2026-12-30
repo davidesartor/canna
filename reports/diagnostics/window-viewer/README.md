@@ -1,14 +1,14 @@
-# The LisaGB window viewer: several sources and noise in one window, 2026-10-30
+# The LisaGB window viewer: the sources and noise of one window, 2026-12-29
 
 ## Takeaways
 
 - **Sources share response bins, so the flow must separate them, not just find one.**
 - **What the page draws is what canna computes.** The page's JavaScript port agrees with canna to
-  2 × 10⁻¹¹ at worst, whole four-source windows included.
+  4.3 × 10⁻¹⁰ on the whitened window and 9.5 × 10⁻¹⁰ on the tokens at worst, over whole windows.
 
 ## What the page shows
 
-`window-viewer.html` is one self-contained page (about 400 kB, no CDN, works from `file://`),
+`window-viewer.html` is one self-contained page (about 1.9 MB, no CDN, works from `file://`),
 written by the sbatch below. Every card has a question as its title. The state (band, window,
 source, every picker) lives in the URL hash, and a red banner shows any script error. One source
 and how each of its parameters moves the signal is the
@@ -16,9 +16,10 @@ and how each of its parameters moves the signal is the
 
 The side panel picks:
 
-- the band (narrow-B: 256 bins, 64 response points; full-B: 512 bins, 128 points);
-- one of 128 prior windows per band, with ‹ › and random;
-- the source in that window, in f₀ order.
+- the subband (1 to 5: windows of 32 / 64 / 128 / 256 / 512 bins, twice R);
+- one of 32 prior windows per subband, with ‹ › and random;
+- the source in that window, among the 4 / 32 / 64 / 32 / 4 inferred ones, ranked by SNR over the
+  instrument and the unresolved sources. Every SNR shown is over the instrument alone.
 
 A top row picks the channel, the token patch, the source/window view and the noise (off, or a
 seeded draw with "New draw"). Tiles give the window, each source's SNR, the window's SNR against
@@ -40,22 +41,22 @@ The cards:
 
 ## Method
 
-[`scripts/build_window_viewer.py`](scripts/build_window_viewer.py) loads the `narrow-B` and
-`full-B` problems with `config.load`. It inlines the per-band constants, jaxgb's orbit, a
-JavaScript port and each band's bank of windows.
+[`scripts/build_window_viewer.py`](scripts/build_window_viewer.py) loads the five
+subbands' problems from the `B` config. It inlines the per-subband constants, jaxgb's orbit, a
+JavaScript port and each subband's bank of windows.
 
 **The port.** It covers:
 
 - jaxgb's `JaxGB.get_tdi` (FastGB slow response, FFT, TDI 1.5, AET);
 - canna's window placement, `noise_psd`, `preprocess`, `snr`, `source_snrs` and `stft_tokens`.
 
-**The bank.** The page's 128 windows per band are
-the first 128 of `jr.split(jr.key(0), 8192)`, keyed as the prior reports draw them (e.g.
-[`../../prior/f0-fdot-amplitude/scripts/draw_f0_fdot_amplitude.py`](../../prior/f0-fdot-amplitude/scripts/draw_f0_fdot_amplitude.py)),
-so window i is draw i of [`../../prior/f0-fdot-amplitude/`](../../prior/f0-fdot-amplitude/README.md)'s data, its sources sorted by f₀ as training sorts them.
+**The bank.** The page's 32 windows per subband are the first 32 of `jr.split(jr.key(0), 8192)`, keyed as the
+[prior reports](../../prior/README.md) draw them: `sample_window`, then `sample_scene`. So window i is draw i of
+their data, with its S inferred sources in training's order, by SNR over the instrument and
+the unresolved sources.
 
 **The port check.** Before writing, the build runs the port under node and checks it against
-canna on four whole bank windows per band. It compares each window's start, its sum of the four
+canna on four whole bank windows per subband. It compares each window's start, its sum of the
 whitened sources, its joint SNR, its per-source SNRs and its tokens at patches 4 and 16. It stops
 without writing if anything exceeds its tolerance. The single-source quantities and the φ₀ and ι
 checks are the source viewer's.

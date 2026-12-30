@@ -13,5 +13,3 @@
 - Slight low bias of loud-source f₀: 15 of 20 medians within 0.8 own width of the truth, 13 of
   20 low.
 - The 3 prior-wide sources (SNR 17–37) all sit in crowded windows.
-
-![f0 width vs SNR](figures/xs-500k-f0-width-vs-snr.png)

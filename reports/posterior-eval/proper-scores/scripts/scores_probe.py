@@ -1,9 +1,9 @@
 """Proper scores of eval dirs and mock ladders as skill against the band's fisher mock; numpy only.
 
-Each eval dir (outputs/runs/<run>/eval/<tag>) or --mocks band gives one data/<setting>.json. The first eval dir
+Each eval dir (outputs/runs/<run>/eval/<tag>/band<b>) or --mocks band gives one data/<setting>.json. The first eval dir
 named is the baseline of the paired comparison. From the repo root, as scores.sbatch does:
     uv run --frozen python reports/posterior-eval/proper-scores/scripts/scores_probe.py \
-        outputs/runs/<run>/eval/<tag-a> outputs/runs/<run>/eval/<tag-b> --mocks narrow full
+        outputs/runs/<run>/eval/<tag-a>/band<b> outputs/runs/<run>/eval/<tag-b>/band<b> --mocks narrow full
 """
 
 import argparse
@@ -164,28 +164,22 @@ def shuffled_floor(path: Path, n_use: int) -> dict:
     return floor
 
 
-def band_of(run: str, override: str | None) -> str:
-    """narrow or full from the run name (config name <band>-<size>), or the override."""
-    if override:
-        return override
-    for band in ("narrow", "full"):
-        if f"-{band}-" in run:
-            return band
-    raise SystemExit(f"cannot tell the band of {run}; pass --band")
-
-
-def run_setting(path: Path, band: str, rng: np.random.Generator) -> dict:
+def run_setting(path: Path) -> dict:
     """One record for an eval dir: its cells against the band's fisher mock, and what was matched."""
-    run, tag = path.parents[1].name, path.name
-    eval_cfg = yaml.safe_load((path / "eval.yaml").read_text())
-    run_cfg = yaml.safe_load((path.parents[1] / "config.yaml").read_text())
+    run, tag, band = path.parents[2].name, path.parent.name, path.name
+    eval_cfg = yaml.safe_load((path.parent / "eval.yaml").read_text())
+    run_cfg = yaml.safe_load((path.parents[2] / "config.yaml").read_text())
     steps = run_cfg.get("total_steps")
     own = load(path)
     arrays = score_arrays(own["scores"])
     n = len(own["f"])
-    fisher, prior = load(MOCK_DATA / band / "fisher"), load(MOCK_DATA / band / "prior")
-    n_use = min(n, len(fisher["f"]))
-    checks = {
+    # only a band with a mock ladder can be matched; the others get the in-setting floor
+    has_mocks = (MOCK_DATA / band).exists()
+    fisher = load(MOCK_DATA / band / "fisher") if has_mocks else None
+    prior = load(MOCK_DATA / band / "prior") if has_mocks else None
+    mock_injections = len(fisher["f"]) if has_mocks else 0
+    n_use = min(n, mock_injections)
+    checks = {} if not has_mocks else {
         "f": bool(
             np.allclose(own["f"][:n_use], fisher["f"][:n_use], rtol=1e-6, atol=1e-9)
         ),
@@ -204,9 +198,9 @@ def run_setting(path: Path, band: str, rng: np.random.Generator) -> dict:
         ),
         "draws": bool(own["scores"]["draws"] == fisher["scores"]["draws"]),
     }
-    matched = all(checks.values())
+    matched = has_mocks and all(checks.values())
     print(
-        f"{path}: {n} injections, mock has {len(fisher['f'])}, matched {matched} {checks}",
+        f"{path}: {n} injections, mock has {mock_injections}, matched {matched} {checks}",
         flush=True,
     )
     if matched:
@@ -223,7 +217,7 @@ def run_setting(path: Path, band: str, rng: np.random.Generator) -> dict:
         refs, floor = None, shuffled_floor(path, n_use)
         reference = "an in-setting data-blind floor: the truth scored against another injection's draws"
     return {
-        "setting": f"{run}-{eval_cfg['ode_steps']}",
+        "setting": f"{run}-{eval_cfg['ode_steps']}-{band}",
         "kind": "run",
         "run": run,
         "tag": tag,
@@ -236,7 +230,7 @@ def run_setting(path: Path, band: str, rng: np.random.Generator) -> dict:
         "draws": int(own["scores"]["draws"]),
         "match": {
             "n_used": n_use,
-            "mock_injections": len(fisher["f"]),
+            "mock_injections": mock_injections,
             "checks": checks,
             "matched": matched,
             "reference": reference,
@@ -339,15 +333,12 @@ def main() -> None:
         type=Path,
         help="eval dirs; the first is the paired baseline",
     )
-    parser.add_argument("--band", help="narrow or full; default from the run name")
     parser.add_argument(
         "--mocks", nargs="*", default=[], help="bands whose mock ladder to score"
     )
     args = parser.parse_args()
     rng = np.random.default_rng(0)
-    records = [
-        run_setting(p, band_of(p.parents[1].name, args.band), rng) for p in args.evals
-    ]
+    records = [run_setting(p) for p in args.evals]
     for record in records:
         record["paired"] = (
             paired(record, records[0], rng) if record is not records[0] else None

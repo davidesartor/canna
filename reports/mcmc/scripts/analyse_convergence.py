@@ -10,11 +10,10 @@ from einops import rearrange
 from jaxtyping import Float
 
 REPORT = Path(__file__).parents[1]
-from joint_mcmc import WINDOWS
 
 from canna.lisa import config as run_config
 from canna.lisa.mcmc import autocorr_time, cache_dir, gelman_rubin
-from canna.lisa.problem import LisaGB
+from canna.lisa.problem import subband_problems
 
 # the criterion: burn >= BURN_TAUS tau_max with every later window's marginals settled; then keep
 # until ESS >= ESS_MIN per seed, R-hat < RHAT_MAX and every marginal within tolerance of the other seeds'
@@ -55,7 +54,6 @@ def load(directory: Path, j: int) -> dict:
         nwalker=int(zs[0]["nwalker"]),
         seeds=[int(z["chain_seed"]) for z in zs],
         snr=zs[0]["snr"].tolist(),
-        window_snr=float(zs[0]["window_snr"]),
         config=str(zs[0]["config"]),
         problem_id=str(zs[0]["problem_id"]),
     )
@@ -231,11 +229,12 @@ def round_up(n: float, chunk: int) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="analyse_convergence", description=__doc__)
-    parser.add_argument("--windows", type=int, nargs="+", default=WINDOWS)
+    parser.add_argument("--band", type=int, default=5, help="the subband")
+    parser.add_argument("--windows", type=int, nargs="+", required=True, help="eval injections")
     parser.add_argument(
         "--root", type=Path, default=REPORT.parents[1] / "outputs" / "mcmc" / "convergence" / "traces"
     )
-    parser.add_argument("--out", type=Path, default=REPORT / "data" / "convergence")
+    parser.add_argument("--out", type=Path, help="default: data/convergence-band<b>")
     parser.add_argument(
         "--step",
         type=int,
@@ -247,12 +246,14 @@ def main() -> int:
         help="the smoke test's chains: outputs/mcmc/convergence/bench/ in and out",
     )
     args = parser.parse_args()
+    args.out = args.out or REPORT / "data" / f"convergence-band{args.band}"
     if args.bench:
         bench = REPORT.parents[1] / "outputs" / "mcmc" / "convergence" / "bench"
         args.root, args.out = bench, bench
 
     config = run_config.load()
-    directory = cache_dir(LisaGB(**config.problem), config.seed, args.root)
+    problem = subband_problems(config.n_sources, **config.problem)[args.band]
+    directory = cache_dir(problem, config.seed, args.root)
     args.out.mkdir(parents=True, exist_ok=True)
     windows, records = {}, {}
     for j in args.windows:
@@ -288,7 +289,6 @@ def main() -> int:
         )
 
         record = dict(
-            window_snr=data["window_snr"],
             snr=data["snr"],
             seeds=data["seeds"],
             burn=burn_star,

@@ -1,25 +1,28 @@
 #!/bin/bash -l
-# The sky page's draws (CPU, ~1 min). Submit from the repo root:
-#   sbatch --partition=cpu,cpu-preempt --account=pi_mehuber_umass_edu --qos=normal reports/prior/sky/scripts/sky.sbatch
-# Smoke test: --export=ALL,SKY_DRAWS=65536,SKY_WINDOWS=256
+# The sky page's draws on a 1080 Ti (~9 min). Submit from the repo root:
+#   sbatch -p gpu,gpu-preempt --account=pi_mehuber_umass_edu --qos=normal --gres=gpu:1080_ti:1 reports/prior/sky/scripts/sky.sbatch
+# Smoke test into data/smoke/: append `smoke`
 #SBATCH --job-name=canna-prior-sky
 #SBATCH --output=.slurm-logs/%x-%j.out
 #SBATCH --error=.slurm-logs/%x-%j.err
-#SBATCH --time=01:00:00
+#SBATCH --time=00:20:00
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=16G
+#SBATCH --mem=24G
 set -euo pipefail
 DIR=reports/prior/sky
-mkdir -p .slurm-logs "$DIR/data"
-export JAX_PLATFORMS=cpu PYTHONUNBUFFERED=1
+mkdir -p .slurm-logs "$DIR/data/smoke"
+source slurm/gpu.sh
+export PYTHONUNBUFFERED=1
 for v in ${!LISA_@}; do unset "$v"; done
 export PYTHONPATH="$PWD/src"
 PYTHON="${PYTHON:-.venv/bin/python}"
 OUT="$DIR/data/sky.json"
-[[ -n "${SKY_DRAWS:-}" ]] && OUT="$DIR/data/sky-smoke.json"
-echo "host      : $(hostname)"; echo "date      : $(date)"; echo "job       : ${SLURM_JOB_ID:-none}"
+if [[ "${1:-}" == smoke ]]; then
+    OUT="$DIR/data/smoke/sky.json"
+    export SKY_DRAW_SECONDS=10 SKY_BAND_SECONDS=8
+fi
+echo "commit    : $(git rev-parse HEAD) ($(git status --porcelain -- src | wc -l) src files changed)"
 echo "python    : $(command -v "$PYTHON") $("$PYTHON" --version)"
 "$PYTHON" "$DIR/scripts/draw_sky.py" "$OUT"
-[[ -n "${SKY_DRAWS:-}" ]] || "$PYTHON" "$DIR/scripts/build_page.py"

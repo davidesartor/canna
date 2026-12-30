@@ -1,10 +1,10 @@
 #!/bin/bash
 # Per-window wall time of the flow's posterior sampler (bench_sampling.py beside this file) for the
-# given configs at 256 and 1024 draws, on this checkout's src, to data/<tag>.jsonl; then the saved
-# MCMC wall times to data/mcmc.json (collect_mcmc.py). Submit from the repo root:
+# given configs at 256 and 1024 draws, on this checkout's src, to data/<tag>.jsonl.
+# Submit from the repo root:
 #     sbatch --partition=gpu-highvram --account=pi_mehuber_umass_edu --qos=normal --gres=gpu:a100:1 \
-#         reports/benchmarks/sampling-cost/scripts/sampling.sbatch a100 narrow-XS narrow-S narrow-B narrow-L narrow-XL
-# (full-XS ... full-XL likewise; A100s moved to gpu-highvram on 2026-10-27)
+#         reports/benchmarks/sampling-cost/scripts/sampling.sbatch a100-subbands band1-XS band1-S band1-B band1-L band1-XL
+# (band2-XS ... band5-XL likewise; A100s moved to gpu-highvram on 2026-10-27)
 
 #SBATCH --job-name=canna-sampling-cost
 #SBATCH --output=.slurm-logs/%x-%j.out
@@ -29,6 +29,5 @@ echo "commit    : $(git rev-parse --short HEAD) $(git status --short src | wc -l
 
 TAG="$1"
 shift
-"$PYTHON" reports/benchmarks/sampling-cost/scripts/collect_mcmc.py
 "$PYTHON" reports/benchmarks/sampling-cost/scripts/bench_sampling.py \
     "reports/benchmarks/sampling-cost/data/$TAG.jsonl" --configs "$@"

@@ -1,11 +1,11 @@
 #!/bin/bash
 # Posterior widths against the ODE integrator (convergence_probe.py beside this file), then the page
-# (build_page.py). The record goes to reports/posterior-eval/sampler-convergence/data/<run>.json; it runs on
+# (build_page.py). The record goes to reports/posterior-eval/sampler-convergence/data/<run>-band<b>.json; it runs on
 # the working tree's src (the model code is the run's commit's) with the run's eval settings (stray LISA_* cleared).
-# Words after the run go to the probe (--draws, --steps, --schedules, --euler). From the repo root, after
+# Words after the run go to the probe (--band, required, --draws, --steps, --schedules, --euler). From the repo root, after
 # `source slurm/<cluster>.env`; a B run wants a GPU for the full grid (~1.5k network calls per draw):
-#     sbatch $CANNA_SBATCH_GPU --gres=gpu:1 reports/posterior-eval/sampler-convergence/scripts/convergence.sbatch <run>
-#     sbatch $CANNA_SBATCH_CPU reports/posterior-eval/sampler-convergence/scripts/convergence.sbatch <run> --draws 32 --steps 4,8,16,32,64,128
+#     sbatch $CANNA_SBATCH_GPU --gres=gpu:1 reports/posterior-eval/sampler-convergence/scripts/convergence.sbatch <run> --band <b>
+#     sbatch $CANNA_SBATCH_CPU reports/posterior-eval/sampler-convergence/scripts/convergence.sbatch <run> --band <b> --draws 32 --steps 4,8,16,32,64,128
 
 #SBATCH --job-name=canna-lisa-sampler-convergence
 #SBATCH --output=.slurm-logs/%x-%j.out

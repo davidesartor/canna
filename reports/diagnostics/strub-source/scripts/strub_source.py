@@ -13,7 +13,6 @@ import jax.random as jr
 import numpy as np
 from jaxtyping import Array, Complex, Float
 
-from canna.lisa import config as run_config
 from canna.lisa import mcmc
 from canna.lisa.mcmc import (
     ANGLES,
@@ -30,7 +29,14 @@ from canna.lisa.physics import (
     SPEED_OF_LIGHT,
     SUN_MASS,
 )
-from canna.lisa.problem import WINDOW_STRIDE, LisaGB, f0_window, window_power
+from canna.lisa.problem import (
+    SUBBANDS,
+    WINDOW_STRIDE,
+    LisaGB,
+    f0_window,
+    subband_problems,
+    window_power,
+)
 from canna.lisa.simulator import clean_signal, sample_observation, snr
 
 warnings.filterwarnings("ignore", message=r"Using `field\(init=False\)`")
@@ -133,10 +139,23 @@ def make_problem(response_points: int) -> LisaGB:
 
 
 def window_centre(problem: LisaGB, f0: float = F0) -> Float[Array, ""]:
-    """The snapped window (as sample_f) whose centre is nearest f0."""
+    """The snapped window (as problem.window_centre) whose centre is nearest f0."""
     index = np.round((f0 * problem.t_obs - problem.window_bins / 2) / WINDOW_STRIDE)
     return jnp.asarray(
         (index * WINDOW_STRIDE + problem.window_bins / 2) / problem.t_obs
+    )
+
+
+def subband_snr(truth: Float[np.ndarray, "8"]) -> dict:
+    """The source's snr in the subband that holds f0, with that subband's window."""
+    band = next(b for b, ((lo, hi), _) in SUBBANDS.items() if lo <= F0 < hi)
+    problem = subband_problems(dict.fromkeys(SUBBANDS, 1))[band]
+    return dict(
+        subband=band,
+        subband_response_points=problem.response_points,
+        snr_subband=float(
+            snr(problem, jnp.asarray(truth)[None], window_centre(problem))
+        ),
     )
 
 
@@ -434,7 +453,7 @@ def summarise(args) -> None:
         chirp_mass=chirp_mass(10**LOG10_FDOT, F0),
     )
 
-    # snr, all channels and A, E alone, over window sizes, the full band's problem and unrotated angles
+    # snr, all channels and A, E alone, over window sizes, the source's own subband and unrotated angles
     for rp in args.snr_response_points:
         problem = make_problem(rp)
         f = window_centre(problem)
@@ -447,11 +466,7 @@ def summarise(args) -> None:
         record[f"snr_unrotated_rp{rp}"] = float(
             snr(problem, jnp.asarray(truth_physical(False))[None], f)
         )
-    full_b = LisaGB(**run_config.load("full-B").problem)
-    record["snr_full_b"] = float(
-        snr(full_b, jnp.asarray(truth)[None], window_centre(full_b))
-    )
-    record["full_b_response_points"] = full_b.response_points
+    record |= subband_snr(truth)
     problem = make_problem(args.response_points)
     record["response_points"] = problem.response_points
     record["snr"] = float(

@@ -5,14 +5,12 @@ Stdlib only; run from the repo root:
 """
 
 import json
-import re
 from pathlib import Path
 
 REPORT = Path(__file__).parents[1]
 # runs shorter than this are pipeline checks, never findings
 SMOKE_STEPS = 50_000
 REFERENCE_COMPARISON = "../../posterior-eval/reference-comparison/"
-RUNS = REPORT.parents[2] / "outputs" / "runs"
 
 
 def means(runs: list[dict]) -> str:
@@ -31,16 +29,9 @@ def means(runs: list[dict]) -> str:
 {status}
 <li><b>Data share near 0 at late t</b> for a coordinate means its velocity there is set by x<sub>t</sub> alone: the flow has stopped reading the data and only contracts. That is right once x<sub>t</sub> already pins the source, wrong if it happens before the posterior width is reached (compare the late-time widths in <a href="{REFERENCE_COMPARISON}">reference comparison</a>).</li>
 <li><b>Data share that grows with SNR</b> is expected: a loud source's data says more. A flat data share across SNR, at a t where the posterior is still wide, points at the conditioning path rather than the physics.</li>
-<li><b>Own-band share well above its baseline</b> means a slot reads its own source's Doppler band, as the f0 RoPE intends. Own-band share near the baseline (uniform reading) or a large other-bands share means slots read each other's sources, which the slot sorting and <code>match_sources</code> then have to undo.</li>
+<li><b>Own-band share well above its baseline</b> means a slot reads its own source's Doppler band, as the f0 RoPE intends. Own-band share near the baseline (uniform reading) or a large other-bands share means slots read each other's sources.</li>
 <li><b>Enrichment that falls off within a few bins of f0</b> is a local reader; a flat curve is a global one.</li>
 </ul>"""
-
-
-def probe_steps(run: str) -> int | None:
-    """The run's total_steps from its config.yaml on this machine, if its outputs are here."""
-    path = RUNS / run / "config.yaml"
-    found = re.search(r"^total_steps:\s*(\d+)", path.read_text(), re.M) if path.exists() else None
-    return int(found.group(1)) if found else None
 
 
 def main() -> None:
@@ -54,9 +45,7 @@ def main() -> None:
     for path in sorted((REPORT / "data" / "velocity-probe").glob("*.json")):
         r = json.loads(path.read_text())
         r["tag"] = path.stem
-        measured = next((m["total_steps"] for m in runs if m["run"] == r["run"]), None)
-        r["total_steps"] = measured or probe_steps(r["run"])
-        r["smoke"] = r["total_steps"] is not None and r["total_steps"] < SMOKE_STEPS
+        r["smoke"] = r["total_steps"] < SMOKE_STEPS
         probes.append(r)
     page = REPORT / "data-dependence.html"
     page.write_text(
@@ -163,7 +152,7 @@ svg text { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nu
 </div>
 <div class="card">
   <h2>Where does one observation's velocity look?</h2>
-  <p class="note">One observation at the selected t: each slot's sensitivity per window bin (summed over coordinates, as a share of the slot's total; darker is more). Ticks above a row mark its own source's band, the triangle its f0.</p>
+  <p class="note">One observation at the selected t: each slot's sensitivity per window bin (at most 16 slots, evenly spaced from the loudest to the faintest; summed over coordinates, as a share of the slot's total; darker is more). Ticks above a row mark its own source's band, the triangle its f0.</p>
   <div id="p-example"></div><div class="tip"></div>
 </div>
 <div class="card" id="probe-card">
@@ -247,7 +236,7 @@ function drawProbe() {
   if (!PROBES.length) return empty("No velocity probe yet: <code>sbatch $CANNA_SBATCH_CPU reports/architecture/data-dependence/scripts/velocity_probe.sbatch &lt;run&gt;</code>");
   const pr = PROBES.find(p => p.tag === S.probe) || PROBES[0];
   seg("probe", PROBES.map(p => [p.tag, p.tag + (p.smoke ? " (smoke)" : "")]), "probe");
-  seg("metric", [["r2", "R² by path position"], ["spread", "spread and head"], ["change", "response to the data"], ["phase", "head vs x_t phase"]], "metric");
+  seg("metric", [["r2", "R² by path time"], ["spread", "spread and head"], ["change", "response to the data"], ["phase", "head vs x_t phase"]], "metric");
   seg("change", Object.keys(pr.changes).filter(k => k.startsWith("rotate")).map(k => [k, `rotate ${k.split(" ")[1]} rad`]), "change");
   document.getElementById("probe-run-box").style.display = PROBES.length > 1 ? "" : "none";
   document.getElementById("change-box").style.display = S.metric === "change" ? "" : "none";
@@ -255,24 +244,24 @@ function drawProbe() {
     ? `<div class="banner"><b>Smoke run: ${pr.total_steps.toLocaleString()} steps.</b> A pipeline check, not a finding: these numbers describe a barely trained network.</div>` : "";
   const C = pr.coordinates.map(c => c.replace("z+", "z₊").replace("z-", "z₋"));
   const notes = {
-    r2: "R² of the predicted velocity against the training target, per flow coordinate and band of path position s: 1 is the target exactly, 0 no better than its mean. A coordinate the network never learned stays near 0 at every s; near s = 1 the target is tiny and R² goes negative without meaning much.",
+    r2: "R² of the predicted velocity against the training target, per flow coordinate and band of path time t: 1 is the target exactly, 0 no better than its mean. A coordinate the network never learned stays near 0 at every t. Early on R² is at most what the data tell of the source; it nears 1 only once x_t pins it.",
     spread: "The predicted velocity's spread over the target's (blue), and the output head's last-layer row norm over the median row (orange); the gray line at 1 is the target. A coordinate the head has dropped sits far below 1 in both.",
-    change: "RMS change of the velocity, over the target's spread, when the whitened data are rotated by a phase (blue) and when another sample's data are swapped in (gray), at the same x_t and s. A rotation moves only the phases in the true posterior, so the z± rows should respond and the rest stay small; a network that ignores the data's phase shows z± near 0.",
-    phase: "Median angle error of φ₊ and φ₋ in the x₁ the flow implies (blue), against x_t's own (gray), per band of path position s. Blue well below gray early in the path means the head reads the phases from the data rather than copying them from x_t.",
+    change: "RMS change of the velocity, over the target's spread, when the whitened data are rotated by a phase (blue) and when another sample's data are swapped in (gray), at the same x_t and t. A rotation moves only the phases in the true posterior, so the z± rows should respond and the rest stay small; a network that ignores the data's phase shows z± near 0.",
+    phase: "Median angle error of φ₊ and φ₋ in the x₁ the flow implies (blue), against x_t's own (gray), per band of path time t. Blue well below gray early in the path means the head reads the phases from the data rather than copying them from x_t.",
   };
-  note.textContent = `${notes[S.metric]} Run ${pr.run}, epoch ${pr.epoch}, ${pr.weights} weights, ${pr.samples} fresh training samples on ${pr.device}.`;
+  note.textContent = `${notes[S.metric]} Run ${pr.run}, epoch ${pr.epoch}, ${pr.weights} weights, subband ${pr.subband}, the ${pr.slots} loudest slots of ${pr.samples} fresh training samples on ${pr.device}.`;
   const W = Math.max(320, host.clientWidth), top = 8, svg = (H, body) => `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">${body}</svg>`;
   let s = "";
   if (S.metric === "r2") {
     document.getElementById("probe-legend").innerHTML = "";
     const ML = 56, cw = (W - ML - 8) / pr.bands.length, RH = 26, H = top + 30 + C.length * RH + 6;
-    pr.bands.forEach((b, j) => s += `<text x="${ML + (j + 0.5) * cw}" y="${top + 8}" text-anchor="middle" style="fill:var(--ink-2)">s ${b.lo}–${b.hi}</text><text x="${ML + (j + 0.5) * cw}" y="${top + 22}" text-anchor="middle">n ${b.n}</text>`);
+    pr.bands.forEach((b, j) => s += `<text x="${ML + (j + 0.5) * cw}" y="${top + 8}" text-anchor="middle" style="fill:var(--ink-2)">t ${b.lo}–${b.hi}</text><text x="${ML + (j + 0.5) * cw}" y="${top + 22}" text-anchor="middle">n ${b.n}</text>`);
     C.forEach((c, i) => {
       const y = top + 30 + i * RH;
       s += `<text x="${ML - 8}" y="${y + RH / 2 + 4}" text-anchor="end" style="fill:var(--ink-2)">${c}</text>`;
       pr.bands.forEach((b, j) => {
         const v = b.r2[i], t = clamp(v, 0, 1);
-        s += `<rect x="${ML + j * cw + 1}" y="${y + 1}" width="${cw - 2}" height="${RH - 2}" rx="3" fill="rgba(var(--heat), ${t.toFixed(3)})" stroke="var(--grid)" data-tip="${esc(`${c}, s ${b.lo}–${b.hi}: R² ${fmt(v)}`)}"/>`;
+        s += `<rect x="${ML + j * cw + 1}" y="${y + 1}" width="${cw - 2}" height="${RH - 2}" rx="3" fill="rgba(var(--heat), ${t.toFixed(3)})" stroke="var(--grid)" data-tip="${esc(`${c}, t ${b.lo}–${b.hi}: R² ${fmt(v)}`)}"/>`;
         s += `<text x="${ML + (j + 0.5) * cw}" y="${y + RH / 2 + 4}" text-anchor="middle" style="fill:${t > 0.55 ? "#fff" : "var(--ink-2)"}">${v < 0 ? "< 0" : v.toFixed(2)}</text>`;
       });
     });
@@ -287,7 +276,7 @@ function drawProbe() {
     rows = C; label = "velocity change / target spread"; log = false;
     series = [[S.change + " rad", "var(--c0)", pr.changes[S.change]], ["other data", "var(--ref)", pr.changes["other data"]]];
   } else {
-    rows = pr.bands.flatMap(b => ["φ+", "φ-"].map(k => `s ${b.lo}–${b.hi} ${k === "φ+" ? "φ₊" : "φ₋"}`));
+    rows = pr.bands.flatMap(b => ["φ+", "φ-"].map(k => `t ${b.lo}–${b.hi} ${k === "φ+" ? "φ₊" : "φ₋"}`));
     label = "median |angle error| [rad]";
     series = [["head (x₁ the flow implies)", "var(--c0)", pr.bands.flatMap(b => [b.head_error["φ+"], b.head_error["φ-"]])], ["x_t", "var(--ref)", pr.bands.flatMap(b => [b.xt_error["φ+"], b.xt_error["φ-"]])]];
   }
@@ -315,11 +304,11 @@ function draw() {
   seg("run", RUNS.map(r => [r.tag, r.tag + (r.smoke ? " (smoke)" : "")]), "run");
   seg("t", R.t_grid.map((t, i) => [i, String(t)]), "t", true);
   seg("which", [["data", "data"], ["xt", "x<sub>t</sub>"]], "which");
-  seg("slot", [["all", "all"], ...R.shares[0].slot.map((_, s) => [s, String(s)])], "slot");
+  seg("slot", [["all", "all"], ...R.slot_groups.map(([a, b], s) => [s, a === b ? String(a) : `${a}–${b}`])], "slot");
   seg("coord", [["all", "all"], ...R.coordinates.map((c, i) => [i, c])], "coord");
   document.getElementById("banner").innerHTML = R.smoke
     ? `<div class="banner"><b>Smoke run: ${R.steps.toLocaleString()} of ${R.total_steps.toLocaleString()} steps.</b> A pipeline check, not a finding: these numbers describe a barely trained network.</div>` : "";
-  document.getElementById("meta").textContent = `${R.config}, commit ${R.commit.slice(0, 7)}, ${R.weights} weights at epoch ${R.epoch} (${R.steps.toLocaleString()} steps), bf16 ${R.bf16}; ${R.observations} observations (${R.jacobian_observations} with Jacobians) per t on ${R.device} in ${R.seconds} s.`;
+  document.getElementById("meta").textContent = `Subband ${R.subband} near ${R.f_mhz.toFixed(1)} mHz, ${R.config}, commit ${R.commit.slice(0, 7)}, ${R.weights} weights at epoch ${R.epoch} (${R.steps.toLocaleString()} steps), bf16 ${R.bf16}; ${R.observations} observations (${R.jacobian_observations} with Jacobians) per t on ${R.device} in ${R.seconds} s.`;
   document.getElementById("bp").textContent = Math.round(100 * R.band_power) + "%";
   const ti = Math.min(S.t, R.t_grid.length - 1), tl = R.t_grid.map(String);
   const coords = R.coordinates.map((c, i) => [c, i, COLORS[i]]);
@@ -329,22 +318,22 @@ function draw() {
   chart("p-share", {
     label: "share vs t", x: tl, xlabel: "path time t", ylabel: S.which === "data" ? "data share" : "x_t share", y: [0, 1.2], ticks: [0, 0.25, 0.5, 0.75, 1], mark: ti,
     series: coords.map(([c, i, col]) => ({color: col, pts: R.shares.map((sh, k) => {
-      const g = S.slot === "all" ? sh.all : sh.slot[S.slot];
+      const g = S.slot === "all" || !sh.slot[S.slot] ? sh.all : sh.slot[S.slot];
       return [k, g[S.which][i], `<b>${c}</b>, t ${sh.t}: ${S.which === "data" ? "data" : "x<sub>t</sub>"} share ${f3(g[S.which][i])} (n ${g.n})`];
     })})),
   });
 
   // data share by SNR
-  const edges = R.snr_edges, bins = edges.slice(0, -1).map((e, i) => `${e}–${edges[i + 1]}`);
+  const edges = R.snr_edges, bins = edges.slice(0, -1).map((e, i) => i === edges.length - 2 ? `≥${e}` : `${e}–${edges[i + 1]}`);
   legend("lg-snr", coords.map(([c, , col]) => [col, "", c]));
   chart("p-snr", {
     label: "data share by SNR", x: bins, xlabel: `source SNR (t = ${R.t_grid[ti]})`, ylabel: "data share", y: [0, 1.2], ticks: [0, 0.25, 0.5, 0.75, 1],
-    series: coords.map(([c, i, col]) => ({color: col, pts: R.shares[ti].snr.map((g, k) => [k, g.n >= 4 ? g.data[i] : null, `<b>${c}</b>, SNR ${bins[k]}: data share ${f3(g.data[i])} (n ${g.n})`])})),
+    series: coords.map(([c, i, col]) => ({color: col, pts: R.shares[ti].snr.map((g, k) => [k, g.n >= 4 ? g.data[i] : null, `<b>${c}</b>, SNR ${bins[k]}: data share ${f3(g.data && g.data[i])} (n ${g.n})`])})),
   });
 
   // own / other / rest sensitivity vs t
-  const pick = split => { const rows = []; split.forEach(slot => slot.forEach((v, c) => { if (S.coord === "all" || String(S.coord) === String(c)) rows.push(v); })); return [0, 1, 2].map(j => mean(rows.map(r => r[j]))); };
-  const base = [0, 1, 2].map(j => mean(R.baseline.map(b => b[j])));
+  const pick = split => { const rows = split.filter((_, c) => S.coord === "all" || String(S.coord) === String(c)); return [0, 1, 2].map(j => mean(rows.map(r => r[j]))); };
+  const base = R.baseline;
   const parts = [["own band", "var(--c0)"], ["other sources' bands", "var(--c1)"], ["rest", "var(--c2)"]];
   legend("lg-band", [...parts.map(([n, c]) => [c, "", n]), ["var(--ref)", "4 3", "uniform baseline (colour per set)"]]);
   chart("p-band", {
@@ -374,11 +363,11 @@ function draw() {
   let s = `<svg viewBox="0 0 ${W} ${H}" width="${W}" role="img" aria-label="sensitivity map">`;
   ex.forEach((row, si) => {
     const y0 = si * (rowH + band + 4);
-    s += `<text x="${lft - 6}" y="${y0 + band + rowH / 2 + 8}" text-anchor="end">slot ${si}</text>`;
+    s += `<text x="${lft - 6}" y="${y0 + band + rowH / 2 + 8}" text-anchor="end">slot ${E.slots[si]}</text>`;
     E.own[si].forEach((o, c) => { if (o) s += `<rect x="${lft + c * cw}" y="${y0}" width="${Math.max(cw, 1)}" height="${band - 1}" fill="var(--ink-2)"/>`; });
     const fx = lft + (E.f0_bin[si] / E.stride) * cw;
     s += `<path d="M${fx - 4} ${y0 - 4}L${fx + 4} ${y0 - 4}L${fx} ${y0 + 2}Z" fill="var(--ink)"/>`;
-    row.forEach((v, c) => s += `<rect x="${lft + c * cw}" y="${y0 + band + 1}" width="${cw + 0.3}" height="${rowH}" fill="rgba(var(--heat), ${(Math.sqrt(v / peak)).toFixed(3)})" data-tip="slot ${si} (SNR ${E.snr[si].toFixed(0)}), bins ${c * E.stride}–${(c + 1) * E.stride - 1}: ${(100 * v).toFixed(2)}%"/>`);
+    row.forEach((v, c) => s += `<rect x="${lft + c * cw}" y="${y0 + band + 1}" width="${cw + 0.3}" height="${rowH}" fill="rgba(var(--heat), ${(Math.sqrt(v / peak)).toFixed(3)})" data-tip="slot ${E.slots[si]} (SNR ${E.snr[si].toFixed(1)}), bins ${c * E.stride}–${(c + 1) * E.stride - 1}: ${(100 * v).toFixed(2)}%"/>`);
   });
   s += `<text x="${lft}" y="${H - 6}">0</text><text x="${W - 8}" y="${H - 6}" text-anchor="end">${R.window_bins} window bins</text></svg>`;
   host.innerHTML = s;

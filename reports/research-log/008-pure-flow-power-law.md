@@ -5,5 +5,3 @@
 - L∞ is the asymptote of *this recipe*, not the problem's Bayes floor.
 - Epoch-median scatter is 5×10⁻⁴, so ~2×10⁻³ differences between runs at matched steps are
   real.
-
-![XS training curves](figures/xs-training-curves.png)

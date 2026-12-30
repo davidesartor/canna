@@ -13,9 +13,9 @@ TRAINED_STEPS = 100_000
 
 
 def reference(cells: list[dict]) -> dict:
-    """The finest midpoint cell, on the log schedule when there is one: what every other cell is a ratio to."""
-    midpoint = [c for c in cells if c["rule"] == "midpoint"]
-    return max(midpoint, key=lambda c: (c["steps"], c["schedule"] == "log"))
+    """The finest Heun cell, on the log schedule when there is one: what every other cell is a ratio to."""
+    heun = [c for c in cells if c["rule"] == "heun"]
+    return max(heun, key=lambda c: (c["steps"], c["schedule"] == "log"))
 
 
 def runs() -> dict:
@@ -29,7 +29,7 @@ def runs() -> dict:
             rule=ref["rule"], schedule=ref["schedule"], steps=ref["steps"]
         )
         d["untrained"] = d["total_steps"] < TRAINED_STEPS
-        out[d["run"]] = d
+        out[path.stem] = d
     return out
 
 
@@ -143,7 +143,7 @@ svg [data-act] { cursor: pointer; }
 </div>
 <div class="card">
   <h2>Does the score keep improving with more network calls?</h2>
-  <p class="note">Median over sources of the CRPS at the truth, as a ratio to the reference cell, against network calls per draw (midpoint: two a step, Euler: one). Below 1 the cell scores better than the reference: with one injection per source that is noise unless it holds across schedules.</p>
+  <p class="note">Median over sources of the CRPS at the truth, as a ratio to the reference cell, against network calls per draw (Heun: two a step, Euler: one). Below 1 the cell scores better than the reference: with one injection per source that is noise unless it holds across schedules.</p>
   <div class="legend" id="lg-crps"></div>
   <div id="p-crps"></div><div class="tip"></div>
 </div>
@@ -160,8 +160,8 @@ const D = __DATA__;
 const RUNS = Object.keys(D);
 const SCHED = {uniform: "var(--s1)", power2: "var(--s2)", log: "var(--s3)"};
 const SCHED_NAME = {uniform: "uniform", power2: "power 2", log: "log(1 − t)"};
-const DASH = {midpoint: "", euler: "5 3"};
-const S = {run: RUNS[RUNS.length - 1], col: 0, sched: "uniform", rule: "midpoint", steps: null};
+const DASH = {heun: "", euler: "5 3"};
+const S = {run: RUNS[RUNS.length - 1], col: 0, sched: "log", rule: "heun", steps: null};
 const marks = {};
 
 const esc = s => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
@@ -238,7 +238,7 @@ function tiles() {
   const tile = (k, v, s) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="d">${s}</div></div>`;
   document.getElementById("tiles").innerHTML = [
     tile("Run", esc(d.config), `${esc(d.run)}, epoch ${d.epoch}, ${esc(d.weights)} weights`),
-    tile("Eval sampler", `${d.eval_ode_steps} steps`, `uniform midpoint, ${d.draws} draws per injection, ${esc(d.device)}`),
+    tile("Eval sampler", `${d.eval_ode_steps} steps`, `log-spaced Heun, ${d.draws} draws per injection, ${esc(d.device)}`),
     tile(`${esc(d.columns[S.col])} width at eval steps`, fmt(m) + "×", `median over ${r.length} sources of the eval's width / the reference's (${refName(d)})`),
     tile("Grid sampler vs eval", d.eval_match === undefined ? "–" : "max |Δx| " + fmt(d.eval_match), "on the eval's own grid; near 0 means the probe's sampler is the eval's"),
   ].join("");
@@ -270,7 +270,7 @@ function linePanel(hostId, legendId, key, xOf, xLabel, yLabel) {
   s += `<text x="${(M.l + W - M.r) / 2}" y="${H - 6}" text-anchor="middle">${esc(xLabel)}</text>`;
   s += `<text transform="translate(12 ${(M.t + H - M.b) / 2}) rotate(-90)" text-anchor="middle">${esc(yLabel)}</text>`;
   if (key === "width") {
-    const ev = xOf({steps: d.eval_ode_steps, rule: "midpoint"});
+    const ev = xOf({steps: d.eval_ode_steps, rule: "heun"});
     s += `<line x1="${X(ev)}" x2="${X(ev)}" y1="${M.t}" y2="${H - M.b}" stroke="var(--ref)" stroke-dasharray="2 3"/><text x="${X(ev) + 4}" y="${M.t + 10}" class="lbl">eval</text>`;
   }
   for (const l of lines) {
@@ -314,14 +314,14 @@ function snrPanel() {
 
 function means() {
   const d = run(), ref = refCell(d);
-  const at = n => { const c = cellOf(d, "midpoint", "uniform", n); return c ? quant(ratios(c, ref, "width", 0), 0.5) : NaN; };
+  const at = n => { const c = cellOf(d, "heun", "log", n); return c ? quant(ratios(c, ref, "width", 0), 0.5) : NaN; };
   const ev = quant(ratios(d.eval_cell, ref, "width", 0), 0.5);
   const lines = [
     `<li><b>How to read it.</b> Widths are per-source 1.4826 × MAD of the matched draws; every curve is a ratio to the finest cell (${refName(d)}). A flat curve near 1 from some step count on means the posterior has stopped depending on the integrator there; a curve still rising at the right edge means even the reference has not converged.</li>`,
     `<li><b>The step schedule is a sampling-only choice.</b> All schedules feed the network the time t it was trained on; only where the steps fall changes. The log schedule spaces 1 − t down to ${d.log_floor}, the loss's time floor, where narrow posteriors are resolved.</li>`,
   ];
-  if (d.untrained) lines.push(`<li><b>No trained run here yet.</b> <code>${esc(d.run)}</code> is a ${d.total_steps.toLocaleString("en")}-step pipeline test, so none of its numbers is a finding (its f0 width at the eval's ${d.eval_ode_steps} steps is ${fmt(ev)}× the reference, uniform 128 steps ${fmt(at(128))}×). Read this page on narrow-B and full-B.</li>`);
-  else lines.push(`<li><b>This run.</b> The median f0 width at the eval's ${d.eval_ode_steps} uniform steps is ${fmt(ev)}× the reference; uniform midpoint at 64 / 128 / 256 steps gives ${fmt(at(64))}× / ${fmt(at(128))}× / ${fmt(at(256))}×. A value well below 1 at the eval's steps means the eval's widths understate the flow's.</li>`);
+  if (d.untrained) lines.push(`<li><b>No trained run here yet.</b> <code>${esc(d.run)}</code> is a ${d.total_steps.toLocaleString("en")}-step pipeline test, so none of its numbers is a finding (its f0 width at the eval's ${d.eval_ode_steps} steps is ${fmt(ev)}× the reference, 128 steps ${fmt(at(128))}×). Read this page on narrow-B and full-B.</li>`);
+  else lines.push(`<li><b>This run.</b> The median f0 width at the eval's ${d.eval_ode_steps} log-spaced steps is ${fmt(ev)}× the reference; Heun at 64 / 128 / 256 steps gives ${fmt(at(64))}× / ${fmt(at(128))}× / ${fmt(at(256))}×. A value well below 1 at the eval's steps means the eval's widths understate the flow's.</li>`);
   document.getElementById("means").innerHTML = `<ul>${lines.join("")}</ul>`;
 }
 
@@ -329,7 +329,7 @@ function render() {
   for (const key of Object.keys(marks)) marks[key]();
   const d = run();
   banner(); tiles();
-  document.getElementById("n-width").innerHTML = `Median over the ${d.sources.length} sources of each source's ${esc(d.columns[S.col])} width, as a ratio to its width at the reference cell (${refName(d)}); the band is the interquartile range of the selected line. Colour is the step schedule, dashed with open markers is Euler (one call a step), solid is the eval's midpoint rule. Click a point to show that cell in the SNR chart.`;
+  document.getElementById("n-width").innerHTML = `Median over the ${d.sources.length} sources of each source's ${esc(d.columns[S.col])} width, as a ratio to its width at the reference cell (${refName(d)}); the band is the interquartile range of the selected line. Colour is the step schedule, dashed with open markers is Euler (one call a step), solid is the eval's Heun rule. Click a point to show that cell in the SNR chart.`;
   linePanel("p-width", "lg-width", "width", c => c.steps, "ODE steps", "width / reference width");
   snrPanel();
   linePanel("p-crps", "lg-crps", "crps", c => (c.rule === "euler" ? 1 : 2) * c.steps, "network calls per draw", "CRPS / reference CRPS");

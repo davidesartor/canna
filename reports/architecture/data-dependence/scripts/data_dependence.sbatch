@@ -1,7 +1,7 @@
 #!/bin/bash
 # Data-dependence probe of a run's checkpoint (data_dependence.py beside this file), then the page
-# (build_page.py). The record goes to reports/architecture/data-dependence/data/<tag>.json (tag
-# defaults to <run>); it runs on the commit the run trained at (slurm/run-src.sh), with the run's
+# (build_page.py). The record goes to reports/architecture/data-dependence/data/<tag>-band<b>.json, one
+# per subband the run trained on (tag defaults to <run>); it runs on the commit the run trained at (slurm/run-src.sh), with the run's
 # own eval settings (stray LISA_* variables are cleared; a third argument `training` probes the
 # training weights instead of the average). From the repo root, after `source slurm/<cluster>.env`;
 # an XS or S run fits a CPU node, a larger one wants a GPU:

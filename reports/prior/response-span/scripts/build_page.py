@@ -1,4 +1,4 @@
-"""Write response-span.html from data/: the R that keeps at least x of a source's above-noise power with probability y, and how wide that power is at each f0, per SNR cut.
+"""Write response-span.html from data/: the snr² a source loses outside its R response bins, by subband and f0.
 
 Run from the repo root:
     uv run --frozen python reports/prior/response-span/scripts/build_page.py
@@ -6,32 +6,15 @@ Run from the repo root:
 
 import json
 import math
+import sys
 from datetime import date
 from pathlib import Path
 
-import numpy as np
-from scipy.special import ndtr
-
 FOLDER = Path(__file__).parents[1]
-DATA = FOLDER / "data"
-# the probabilities y the tiles and tooltips quote
-PROBABILITIES = (0.5, 0.9, 0.99, 0.999)
-VISIBLE_SNR = 7.0
-# the slider's SNR cuts, as LisaGB.visible_snr; 0 counts every source with a bin above the noise
-CUTS = tuple(range(21))
-SUMMARY_CUTS = (0, 3, 5, 7, 10, 15, 20)
-F0_BINS = 20
-# the (log10 f0, log10 width) density: cells per axis, a one-cell Gaussian smoothing, the masses its contours hold
-CELLS = 64
-SMOOTH = np.array([0.054, 0.242, 0.399, 0.242, 0.054])
-MASSES = (0.5, 0.9, 0.99)
-# the second slider: the widest of n sources at one f0, as a window of n sources needs
-WORST_OF = (1, 2, 4, 8, 16)
-# the density's integer scale on the page
-DENSITY_SCALE = 10000
-# the keep curves' x axis, -log10(1 - x) up to 99.99%, then x = 100% at FULL
-CURVE_X = np.linspace(0.0, 4.0, 81)
-FULL = 4.5
+DATA = Path(sys.argv[1]) if len(sys.argv) > 1 else FOLDER / "data"
+# log10 of the smallest share of sources shown
+FLOOR = -3.0
+F_TICKS = [1e-4, 2e-4, 4e-4, 7.6e-4, 1.6e-3, 3.1e-3, 7.5e-3, 1.6e-2]
 PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
@@ -87,6 +70,9 @@ input[type=range] { touch-action: none; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 13px; color: var(--ink-2); margin: 0 0 6px; }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .legend svg { width: 22px; flex: none; }
+.seg { display: flex; flex-wrap: wrap; gap: 4px; }
+.seg button { font: inherit; font-size: 13px; color: var(--ink-2); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 4px 10px; cursor: pointer; }
+.seg button[aria-pressed=true] { color: var(--ink); border-color: var(--c1); font-weight: 600; }
 .row { display: flex; align-items: center; justify-content: flex-start; gap: 8px; margin-bottom: 10px; }
 svg { width: 100%; height: auto; display: block; overflow: visible; }
 svg text { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nums; }
@@ -95,6 +81,10 @@ svg text.lab { fill: var(--ink-2); paint-order: stroke; stroke: var(--surface); 
 .tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
   padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.12); display: none; white-space: nowrap; z-index: 2; }
 .tip .row { color: var(--ink-2); font-variant-numeric: tabular-nums; margin: 0; gap: 6px; }
+.tablewrap { overflow-x: auto; }
+table { border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 4px 10px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { color: var(--ink-2); font-weight: 500; }
 .meaning ul { margin: 8px 0 0; padding-left: 20px; }
 .meaning li { margin: 0 0 8px; max-width: 80ch; }
 details { margin-top: 16px; color: var(--ink-2); font-size: 13px; }
@@ -109,22 +99,26 @@ details p { max-width: 80ch; margin: 8px 0; }
 <p class="nav">The LisaGB prior by parameter group: <a data-page="../f0-fdot-amplitude/f0-fdot-amplitude.html" href="../f0-fdot-amplitude/f0-fdot-amplitude.html">f₀, ḟ, A</a> · <a data-page="../polarization/polarization.html" href="../polarization/polarization.html">polarization</a> · <a data-page="../sky/sky.html" href="../sky/sky.html">sky</a> · <b>response span</b> · <a data-page="../source-count/source-count.html" href="../source-count/source-count.html">source count</a></p>
 <h1>The LisaGB prior: response span</h1>
 <p class="sub">__SUB__</p>
-<div class="row controls sticky"><span>SNR cut</span><input type="range" id="k" min="0" step="1" aria-label="SNR cut k"><b id="k-label"></b><span id="k-note"></span></div>
+<div class="row controls sticky"><span>subband</span><div class="seg" id="seg"></div></div>
 <div class="tiles" id="tiles"></div>
 <div class="card">
-  <h2>How much of a source's above-noise power does each R keep?</h2>
-  <p class="note">__N_KEEP__</p>
-  <div class="legend" id="lg-keep"></div>
-  <div id="p-keep"></div><div class="tip"></div>
+  <h2>How much SNR² does each R lose?</h2>
+  <p class="note">__N_LOST__</p>
+  <div class="legend" id="lg-lost"></div>
+  <div id="p-lost"></div><div class="tip"></div>
 </div>
 <div class="card">
-  <h2>How many bins does a source need at each f₀?</h2>
-  <p class="note">__N_WIDTH__</p>
-  <div class="row controls"><span>sources per window</span><input type="range" id="n" min="0" step="1" aria-label="sources per window n"><b id="n-label"></b><span id="n-note"></span></div>
-  <div class="legend" id="lg-width"></div>
-  <div id="p-width"></div><div class="tip"></div>
+  <h2>Which R does each f₀ need?</h2>
+  <p class="note">__N_F0__</p>
+  <div class="legend" id="lg-f0"></div>
+  <div id="p-f0"></div><div class="tip"></div>
   <div class="legend" id="lg-share" style="margin-top:12px"></div>
   <div id="p-share"></div><div class="tip"></div>
+</div>
+<div class="card">
+  <h2>The five subbands</h2>
+  <p class="note">SNR² lost by the visible sources of each subband, at its R and at half of it.</p>
+  __TABLE__
 </div>
 <div class="card meaning">
   <h2>What this means</h2>
@@ -134,30 +128,26 @@ details p { max-width: 80ch; margin: 8px 0; }
 </main>
 <script>
 const PG = __PAGE__;
-const S = {k: 0, n: 1};
+const S = {band: "all"};
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 const sig = (v, n = 3) => Number.isFinite(v) ? (Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0) ? v.toExponential(n - 1) : (+v.toPrecision(n)).toString()) : "–";
 const pct = (v, d = 1) => v > 0 && v < 10 ** -(d + 2) ? `${(100 * v).toExponential(1)}%` : `${(100 * v).toFixed(d)}%`;
-const share = v => `${+(100 * v).toPrecision(4)}%`;
+const pm = (v, e, d = 2) => {
+  if (!(e > 0)) return pct(v, d);
+  if (v < 1e-4) return `${(100 * v).toExponential(1)}% ± ${(100 * e).toExponential(1)}%`;
+  const k = clamp(1 - Math.floor(Math.log10(100 * e)), 0, 6);
+  return `${(100 * v).toFixed(k)} ± ${(100 * e).toFixed(k)}%`;
+};
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const nearest = (xs, v) => xs.reduce((best, x, i) => Math.abs(x - v) < Math.abs(xs[best] - v) ? i : best, 0);
-const pow2 = q => 2 ** Math.max(1, Math.ceil(Math.log2(q)));
 const mhz = f => sig(f * 1e3, 3);
 
-// state in the address bar: #k=5&n=4
+// state in the address bar: #band=band3
 function readHash() {
-  const q = new URLSearchParams(location.hash.slice(1));
-  if (PG.ks.includes(+q.get("k"))) S.k = +q.get("k");
-  if (PG.ns.includes(+q.get("n"))) S.n = +q.get("n");
+  const band = new URLSearchParams(location.hash.slice(1)).get("band");
+  if (PG.views.some(v => v.id === band)) S.band = band;
 }
-function writeHash() {
-  const q = new URLSearchParams();
-  if (S.k) q.set("k", S.k);
-  if (S.n > 1) q.set("n", S.n);
-  history.replaceState(null, "", q.size ? `#${q}` : location.pathname + location.search);
-}
-addEventListener("hashchange", () => { readHash(); slider.value = PG.ks.indexOf(S.k); nSlider.value = PG.ns.indexOf(S.n); schedule(); });
-
+addEventListener("hashchange", () => { readHash(); schedule(); });
 function tip(host, ev, html) {
   const t = host.nextElementSibling, card = host.closest(".card").getBoundingClientRect();
   t.innerHTML = html; t.style.display = "block";
@@ -221,170 +211,71 @@ function chart(host, o) {
   });
   hit.addEventListener("pointerleave", () => { untip(host); cross.setAttribute("visibility", "hidden"); });
 }
-const cut = () => PG.cuts[PG.ks.indexOf(S.k)];
-const need = (x, y, c = cut()) => pow2(c.table[PG.keep.indexOf(x)][PG.probabilities.indexOf(y)]);
-const counted = () => S.k ? `SNR ≥ ${S.k}` : "power above the noise";
 // a colour on the sequential ramp at t in [0, 1]
 function rampAt(t) {
   const ramp = css("--ramp").split(",").map(h => [1, 3, 5].map(j => parseInt(h.trim().slice(j, j + 2), 16)));
   const u = clamp(t, 0, 1) * (ramp.length - 1), i = Math.min(Math.floor(u), ramp.length - 2), f = u - i;
   return `rgb(${ramp[i].map((v, n) => Math.round(v + f * (ramp[i + 1][n] - v))).join(",")})`;
 }
-const powerColour = p => p === PG.R ? "var(--ink)" : rampAt((Math.log2(p) - 2) / 9);
-// the x axis counts nines up to 99.99%, then jumps to x = 100% (every above-noise bin) at C.full
-const xName = (i, C = PG.curve) => i === C.x.length - 1 ? "100%" : share(1 - 10 ** -C.x[i]);
-const yName = t => t > 8 ? "100%" : pct(1 - 10 ** -t, clamp(Math.ceil(t) - 1, 0, 6));
-const f0Ticks = () => PG.f_ticks.map(f => [Math.log10(f), sig(f * 1e3, 2)]);
-const f0Bin = x => clamp(PG.f0.edges.findIndex(e => e > x) - 1, 0, PG.f0.edges.length - 2);
-const f0Range = b => `f₀ ${mhz(10 ** PG.f0.edges[b])}–${mhz(10 ** PG.f0.edges[b + 1])} mHz`;
+const view = () => PG.views.find(v => v.id === S.band);
+const powerColour = p => rampAt((Math.log2(p) - 2) / 9);
+const fTicks = () => { const n = document.getElementById("p-f0").clientWidth < 600 ? 2 : 1; return PG.f_ticks.filter((f, i) => i % n === 0).map(f => [Math.log10(f), sig(f * 1e3, 2)]); };
+const lossTicks = [[-4, "0.01%"], [-3, "0.1%"], [-2, "1%"], [-1, "10%"], [0, "100%"]];
 
-// drag by pointer capture: VS Code's webview drops the native range drag (clicks and keys still go native)
-function dragSlider(slider) {
-  const at = ev => { const r = slider.getBoundingClientRect(); return Math.round(clamp((ev.clientX - r.left) / r.width, 0, 1) * +slider.max); };
-  slider.addEventListener("pointerdown", ev => {
-    if (ev.button !== 0) return;
-    ev.preventDefault(); slider.focus(); slider.setPointerCapture(ev.pointerId);
-    const move = e => { const v = at(e); if (v !== +slider.value) { slider.value = v; slider.dispatchEvent(new Event("input")); } };
-    const up = () => {
-      for (const [t, f] of [["pointermove", move], ["pointerup", up], ["pointercancel", up]]) slider.removeEventListener(t, f);
-      slider.dispatchEvent(new Event("change"));
-    };
-    for (const [t, f] of [["pointermove", move], ["pointerup", up], ["pointercancel", up]]) slider.addEventListener(t, f);
-    move(ev);
-  });
-}
-// set up once: writing the slider's value or max mid-drag drops the drag, and the hash is written on release only
-const slider = document.getElementById("k");
-slider.max = PG.ks.length - 1;
-slider.addEventListener("input", () => { S.k = PG.ks[+slider.value]; schedule(); });
-slider.addEventListener("change", writeHash);
-dragSlider(slider);
-const nSlider = document.getElementById("n");
-nSlider.max = PG.ns.length - 1;
-nSlider.addEventListener("input", () => { S.n = PG.ns[+nSlider.value]; schedule(); });
-nSlider.addEventListener("change", writeHash);
-dragSlider(nSlider);
-const worst = () => PG.ns.indexOf(S.n);
 function controls() {
-  html("k-label", S.k ? `SNR ≥ ${S.k}` : "off");
-  html("n-label", S.n === 1 ? "1" : `widest of ${S.n}`);
-  html("n-note", S.n === 1 ? "one source's width" : `the widest of ${S.n} sources at the same f₀, the R a window of ${S.n} needs`);
-  html("k-note", S.k ? `where <code>LisaGB.visible_snr = ${S.k}</code> centres training windows` : "every source with a bin above the noise");
-  const T = cut(), tile = (k, v, d) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="d">${d}</div></div>`;
-  html("tiles", tile("sources counted", pct(T.mass, 2), `of the prior's, with ${counted()}`)
-    + tile("99% of the power, 99% of sources", `R = ${need(0.99, 0.99)}`, `99.9% of the power, 99.9% of sources: R = ${need(0.999, 0.999)}`)
-    + tile("all of it, 99.9% of sources", `R = ${need(1.0, 0.999)}`, `99% of sources: R = ${need(1.0, 0.99)}`)
-    + tile("in use · 5σ hard bound", `${PG.R} · ${PG.bound.toLocaleString()}`, `${PG.config}'s <code>response_points</code>, and what autosizing gave`));
+  document.getElementById("seg").innerHTML = PG.views.map(v => `<button aria-pressed="${v.id === S.band}" data-id="${v.id}">${v.name}</button>`).join("");
+  document.querySelectorAll("#seg button").forEach(b => b.onclick = () => { S.band = b.dataset.id; history.replaceState(null, "", `#band=${S.band}`); schedule(); });
+  const V = view(), tile = (k, v, d) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="d">${d}</div></div>`;
+  html("tiles", tile("visible sources here", pm(V.share, V.share_se), `of all with SNR ≥ ${PG.visible}; ${pm(V.visible, V.visible_se)} of the catalogue sources in ${V.range} mHz`)
+    + tile("smallest R that keeps 98% for 99%", V.smallest ? `R = ${V.smallest}` : `over ${PG.powers.at(-1)}`, V.R ? `in use: R = ${V.R}` : "one R for the whole band")
+    + (V.R ? tile("lost at the R in use", pm(V.q99, V.q99_se), `of SNR², by 99% of them; ${pm(V.q50, V.q50_se, 3)} at the median`) : ""));
 }
 
-// one line per R: the share y of the counted sources that keep at least x of their above-noise power, both axes in nines
-function keepCard() {
-  const host = document.getElementById("p-keep"), C = {...PG.curve, ...cut()};
-  // every R past the widest source keeps everything: draw the first of those only
-  const whole = r => C.y[r].every(v => v >= C.top);
-  const shown = PG.powers.map((p, r) => r).filter(r => r === 0 || !whole(r - 1));
-  const layers = [{span: [C.x.at(-2), C.full], color: "var(--muted)", opacity: 0.08}];
-  for (const r of shown) {
-    const p = PG.powers[r], line = C.x.map((x, i) => [x, C.y[r][i]]), at = nearest(C.y[r].map(v => Math.abs(v - 0.55 * C.top)), 0);
-    layers.push({line, color: powerColour(p), width: p === PG.R ? 3 : 1.8, text: String(p), textAt: at, tdx: 5, tdy: -2});
-  }
-  const ticks = [[0, "0%"], [Math.log10(2), "50%"], [1, "90%"], [2, "99%"], [3, "99.9%"], [4, "99.99%"]];
-  chart(host, {x: [0, C.full], y: [0, C.top], H: 380, xlabel: "keeps at least x of its above-noise power", ylabel: `share y of the sources with ${counted()}`, label: "kept above-noise power against probability, one line per R",
-    xticks: [...ticks.filter(([t]) => t <= C.x.at(-2)), [C.full, "100%"]], yticks: ticks.filter(([t]) => t <= C.top), xgrid: true, layers,
-    hover: ({x}) => {
-      const i = nearest(C.x, x);
-      return {cross: C.x[i], html: `<b>keeps ≥ ${xName(i)} of its above-noise power</b>` + shown.map(r => trow(powerColour(PG.powers[r]), `R = ${PG.powers[r]}: ${yName(C.y[r][i])} of sources`)).join("")};
-    }});
-  html("lg-keep", shown.map(r => PG.powers[r]).map(p => legendItem(powerColour(p), p === PG.R ? `R = ${p} (in use)` : `R = ${p}`, null, p === PG.R ? 3 : 2)).join(""));
-}
-
-// marching squares over the cell centres (corner.html's, on an n × n grid): line segments of one level, in cell units
-function contour(grid, n, level) {
-  const segs = [], at = (i, j) => grid[j * n + i];
-  const lerp = (a, b) => (level - a) / (b - a);
-  for (let j = 0; j < n - 1; j++) for (let i = 0; i < n - 1; i++) {
-    const a = at(i, j), b = at(i + 1, j), c = at(i + 1, j + 1), d = at(i, j + 1);
-    const code = (a >= level) | (b >= level) << 1 | (c >= level) << 2 | (d >= level) << 3;
-    if (code === 0 || code === 15) continue;
-    const e = [[i + lerp(a, b), j], [i + 1, j + lerp(b, c)], [i + lerp(d, c), j + 1], [i, j + lerp(a, d)]];
-    const pairs = {1: [[3, 0]], 2: [[0, 1]], 3: [[3, 1]], 4: [[1, 2]], 5: [[3, 0], [1, 2]], 6: [[0, 2]], 7: [[3, 2]],
-      8: [[2, 3]], 9: [[0, 2]], 10: [[0, 1], [2, 3]], 11: [[1, 2]], 12: [[1, 3]], 13: [[0, 1]], 14: [[0, 3]]}[code];
-    for (const [p, q] of pairs) segs.push([e[p], e[q]]);
-  }
-  return segs;
-}
-// corner.html's 2-D cell fill: one colour, more opaque where denser
-const images = {};
-function densityImage(grid, n, colour, key) {
-  if (images[key + colour]) return images[key + colour];
-  const rgb = [1, 3, 5].map(j => parseInt(colour.slice(j, j + 2), 16));
-  const cv = document.createElement("canvas"); cv.width = n; cv.height = n;
-  const ctx = cv.getContext("2d"), img = ctx.createImageData(n, n);
-  for (let r = 0; r < n; r++) for (let i = 0; i < n; i++) {
-    const v = grid[(n - 1 - r) * n + i] / PG.density.scale, k = 4 * (r * n + i);
-    for (let c = 0; c < 3; c++) img.data[k + c] = rgb[c];
-    img.data[k + 3] = v > 0 ? Math.round(255 * 0.55 * v ** 0.6) : 0;
-  }
-  ctx.putImageData(img, 0, 0);
-  return images[key + colour] = cv.toDataURL();
-}
-
-// the counted sources' joint density of f0 and full above-noise width, with the R references
-function widthCard() {
-  const host = document.getElementById("p-width"), T = cut(), D = PG.density, G = PG.grid;
-  const n = D.n, dx = (D.x[1] - D.x[0]) / n, dy = (D.y[1] - D.y[0]) / n;
-  const at = ([i, j]) => [D.x[0] + (i + 0.5) * dx, D.y[0] + (j + 0.5) * dy];
-  const v = worst(), grid = T.density[v], Q = T.q[v];
-  const layers = [{image: {url: densityImage(grid, n, css("--c1"), `${S.k}-${S.n}`), x: D.x, y: D.y}}];
-  T.levels[v].forEach((level, m) => {
-    const segs = contour(grid, n, level).map(([p, q]) => [at(p), at(q)]);
-    layers.push({segs, color: "var(--c1)", width: [2, 1.5, 1.1][m]});
-    if (segs.length) { const top = segs.flat().reduce((a, b) => b[1] > a[1] ? b : a); layers.push({note: [top[0], top[1], share(D.masses[m])]}); }
+// one line per R: the share of the visible sources that lose more than x of their snr²
+function lostCard() {
+  const V = view(), X = PG.lost_x, layers = [{span: [Math.log10(PG.lost), 0], color: "var(--muted)", opacity: 0.08},
+    {hline: Math.log10(1 - PG.share), color: "var(--ink-2)", dash: "4 3", text: `${pct(1 - PG.share, 0)} of the sources`}];
+  PG.powers.forEach((p, r) => {
+    const line = X.map((x, i) => [x, V.over[r][i]]).filter(q => q[1] > PG.floor);
+    if (line.length) layers.push({line, color: p === V.R ? "var(--c2)" : powerColour(p), width: p === V.R ? 3 : 1.6, text: String(p), textAt: Math.max(0, line.findLastIndex(q => q[1] > -1.2)), tdx: 5});
   });
-  layers.push({line: G.x.map((x, i) => [x, Math.log10(G.ceiling[i])]), color: "var(--ink-2)", width: 1.4, text: "5σ hard bound", textAt: Math.round(0.55 * G.x.length), tdx: -6, tdy: -8, anchor: "end"},
-    {vline: Math.log10(PG.narrow.f0_max), color: "var(--muted)", width: 1.2, dash: "3 3", text: "narrow-B top", anchor: "end", tdx: -4},
-    {hline: Math.log10(PG.narrow.R), color: "var(--muted)", width: 1.2, dash: "3 3", text: `narrow-B R = ${PG.narrow.R}`, left: true},
-    {hline: Math.log10(PG.R), color: "var(--ink)", width: 1.4, dash: "6 3", text: `R in use = ${PG.R}`, left: true});
-  chart(host, {x: D.x, y: D.y, H: 400, xlabel: "f₀ [mHz]", ylabel: S.n === 1 ? "bins holding all of a source's above-noise power" : `bins holding all the above-noise power of the widest of ${S.n}`, label: "density of f0 and full above-noise width",
-    xticks: f0Ticks(), yticks: PG.w_ticks.filter(w => Math.log10(w) <= D.y[1]).map(w => [Math.log10(w), String(w)]), layers,
-    hover: ({x, y}) => {
-      const b = f0Bin(x), i = clamp(Math.floor((x - D.x[0]) / dx), 0, n - 1), j = clamp(Math.floor((y - D.y[0]) / dy), 0, n - 1), g = nearest(G.x, x);
-      return {cross: x, html: `<b>${f0Range(b)}: ~${T.n[b].toLocaleString()} effective sources with ${counted()}</b>`
-        + trow("var(--c1)", `density at ${sig(10 ** y, 3)} bins: ${pct(grid[j * n + i] / D.scale, 1)} of its peak`)
-        + PG.probabilities.map((p, m) => { const q = Q[m][b], who = S.n === 1 ? "of them" : `of ${S.n}-source windows`; return trow(null, q === null ? `${share(p)} ${who}: too few sources` : `${share(p)} ${who} within ${q} bins → R = ${pow2(q)}`); }).join("")
-        + trow("var(--ink-2)", `5σ hard bound here: ${sig(G.ceiling[g], 3)} bins`)};
-    }});
-  html("lg-width", legendBox("var(--c1)", `density of ${S.n === 1 ? "the sources" : `the widest of ${S.n} sources`} with ${counted()}; contours hold ${D.masses.map(share).join(" / ")} of them`)
-    + legendItem("var(--ink)", "R in use", "6 3") + legendItem("var(--muted)", "narrow-B's R and f₀ top", "3 3")
-    + legendItem("var(--ink-2)", "response_span at the old 5σ ḟ ceiling (the hard bound)", null, 1.4));
-  shareCard();
+  chart(document.getElementById("p-lost"), {x: [X[0], 0], y: [PG.floor, 0], H: 360, xlabel: "share of its SNR² a source loses outside R", ylabel: "share of the visible sources that lose more", label: "snr squared lost outside R, one line per R",
+    xticks: lossTicks, yticks: [[-3, "0.1%"], [-2, "1%"], [-1, "10%"], [0, "100%"]], xgrid: true, layers,
+    hover: ({x}) => { const i = nearest(X, x); return {cross: X[i], html: `<b>lose more than ${pct(10 ** X[i], 2)} of SNR²</b>` + PG.powers.map((p, r) => trow(p === V.R ? "var(--c2)" : powerColour(p), `R = ${p}: ${V.over[r][i] > PG.floor ? pm(10 ** V.over[r][i], V.over_se[r][i]) : "under 0.1%"} of the visible sources`)).join("")}; }});
+  html("lg-lost", (V.R ? legendItem("var(--c2)", `R = ${V.R}, in use`, null, 3) : "") + legendItem(powerColour(64), "one line per R, labelled; darker is wider") + legendBox("var(--muted)", `loses more than ${pct(PG.lost, 0)}`));
 }
 
-// per f0 bin, the share of the prior's sources and of the counted ones, on the density's f0 axis
-function shareCard() {
-  const host = document.getElementById("p-share"), F = PG.f0, T = cut();
-  const steps = arr => arr.flatMap((v, b) => [[F.edges[b], v], [F.edges[b + 1], v]]);
-  chart(host, {x: PG.density.x, y: [0, 1.15 * Math.max(...F.prior, ...T.seen)], H: 170, xlabel: "f₀ [mHz]", ylabel: "share of sources per f₀ bin",
-    label: "f0 distribution of the prior and of the counted sources", xticks: f0Ticks(), yticks: [],
-    layers: [{area: steps(T.seen), color: "var(--c1)", opacity: 0.18, base: 0}, {line: steps(T.seen), color: "var(--c1)", width: 1.8},
-      {line: steps(F.prior), color: "var(--ink-2)", width: 1.4, dash: "5 3"}],
-    hover: ({x}) => {
-      const b = f0Bin(x);
-      return {cross: x, html: `<b>${f0Range(b)}</b>` + trow("var(--ink-2)", `prior: ${pct(F.prior[b], 2)} of its sources`)
-        + trow("var(--c1)", `with ${counted()}: ${pct(T.seen[b], 2)} of them`)};
-    }});
-  html("lg-share", legendBox("var(--c1)", `f₀ of the sources with ${counted()}`)
-    + legendItem("var(--ink-2)", `prior's f₀ (the catalogue, <code>sample_f</code>)`, "5 3", 1.4));
+// per f0 bin the snr² the worst 1% of visible sources lose, per R, with each subband's R in use
+function f0Card() {
+  const F = PG.f0, V = view(), mid = b => (F.edges[b] + F.edges[b + 1]) / 2, x = [F.edges[0], F.edges.at(-1)];
+  const layers = V.R ? [{span: V.log_f0, color: "var(--c1)", opacity: 0.08}] : [];
+  PG.subbands.slice(1).forEach(b => layers.push({vline: Math.log10(b.f0_range[0]), color: "var(--muted)", dash: "3 3", width: 1}));
+  layers.push({hline: Math.log10(PG.lost), color: "var(--ink-2)", dash: "4 3", text: `${pct(PG.lost, 0)} lost`, left: true});
+  PG.powers.forEach((p, r) => {
+    const line = F.q99[r].flatMap((q, b) => q === null ? [] : [[mid(b), Math.log10(Math.max(q, 1e-5))]]);
+    layers.push({line, color: powerColour(p), width: 1.4, text: String(p), textAt: line.length - 1, tdx: -4, tdy: -4, anchor: "end"});
+  });
+  PG.subbands.forEach(b => {
+    const r = PG.powers.indexOf(b.response_points), inside = F.q99[r].flatMap((q, i) => q !== null && mid(i) >= Math.log10(b.f0_range[0]) && mid(i) < Math.log10(b.f0_range[1]) ? [[mid(i), Math.log10(Math.max(q, 1e-5))]] : []);
+    layers.push({line: inside, color: "var(--c2)", width: 3.2});
+  });
+  const bin = v => clamp(F.edges.findIndex(e => e > v) - 1, 0, F.edges.length - 2), range = b => `f₀ ${mhz(10 ** F.edges[b])}–${mhz(10 ** F.edges[b + 1])} mHz`;
+  chart(document.getElementById("p-f0"), {x, y: [-4, 0], H: 380, xlabel: "f₀ [mHz]", ylabel: "SNR² lost, 99% of the visible sources lose less", label: "snr squared lost at each f0, one line per R", xticks: fTicks(), yticks: lossTicks, layers,
+    hover: ({x: v}) => { const b = bin(v); return {cross: v, html: `<b>${range(b)}</b>` + trow(null, `smallest R that keeps 98% for 99%: ${F.smallest[b] ?? "none here"} (${F.agree[b]} of ${PG.blocks} independent blocks agree)`) + PG.powers.map((p, r) => trow(powerColour(p), `R = ${p}: ${F.q99[r][b] === null ? "too few draws" : pm(F.q99[r][b], F.q99_se[r][b])}`)).join("")}; }});
+  html("lg-f0", legendItem("var(--c2)", "each subband's R in use", null, 3) + legendItem(powerColour(64), "one line per R") + legendItem("var(--muted)", "subband edges", "3 3"));
+  const steps = a => a.flatMap((v, b) => [[F.edges[b], v], [F.edges[b + 1], v]]);
+  chart(document.getElementById("p-share"), {x, y: [0, 1.15 * Math.max(...F.prior, ...F.visible)], H: 170, xlabel: "f₀ [mHz]", ylabel: "share of sources per f₀ bin", label: "f0 of the catalogue and of its visible sources", xticks: fTicks(), yticks: [],
+    layers: [{area: steps(F.visible), color: "var(--c2)", opacity: 0.18, base: 0}, {line: steps(F.visible), color: "var(--c2)", width: 1.8}, {line: steps(F.prior), color: "var(--ink-2)", width: 1.4, dash: "5 3"}],
+    hover: ({x: v}) => { const b = bin(v); return {cross: v, html: `<b>${range(b)}</b>` + trow("var(--ink-2)", `${pct(F.prior[b], 2)} of the catalogue`) + trow("var(--c2)", `${pm(F.visible[b], F.visible_se[b])} of the visible sources`)}; }});
+  html("lg-share", legendBox("var(--c2)", `sources with SNR ≥ ${PG.visible}`) + legendItem("var(--ink-2)", "the catalogue", "5 3", 1.4));
 }
 
-function render() { controls(); keepCard(); widthCard(); }
+function render() { controls(); lostCard(); f0Card(); }
 let pending = 0;
 const schedule = () => { if (!pending) pending = requestAnimationFrame(() => { pending = 0; render(); }); };
 addEventListener("resize", schedule);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", schedule);
 readHash();
-slider.value = PG.ks.indexOf(S.k);
-nSlider.value = PG.ns.indexOf(S.n);
 render();
 </script>
 </body>
@@ -414,302 +305,150 @@ def mhz(f: float) -> str:
     return sig(f * 1e3)
 
 
-def pow2(q: float) -> int:
-    """The smallest power of two holding q bins."""
-    return 1 << max(1, math.ceil(math.log2(max(q, 2))))
+def pm(v: float, e: float, d: int = 2) -> str:
+    """A share as a percentage with its standard error, to the error's two leading digits."""
+    if not e > 0:
+        return pct(v, d)
+    if v < 1e-4:
+        return f"{100 * v:.1e}% ± {100 * e:.1e}%"
+    k = min(max(1 - math.floor(math.log10(100 * e)), 0), 6)
+    return f"{100 * v:.{k}f} ± {100 * e:.{k}f}%"
 
 
-def quantile(a: np.ndarray, w: np.ndarray, y: float) -> float:
-    """The smallest value with at least a share y of the weight w at or below it."""
-    order = np.argsort(a, kind="stable")
-    cumulative = np.cumsum(w[order])
-    at = np.searchsorted(cumulative, y * cumulative[-1] * (1 - 1e-12))
-    return float(a[order][min(at, a.size - 1)])
-
-
-def effective(w: np.ndarray) -> float:
-    """Kish's effective sample size of the weights w."""
-    return float(w.sum() ** 2 / (w**2).sum()) if w.sum() > 0 else 0.0
-
-
-def rounded(a, digits: int = 4) -> list:
-    """An array as a list of floats to `digits` significant figures, for the page's JSON."""
-    return [float(f"{v:.{digits}g}") for v in np.asarray(a, dtype=float).ravel()]
-
-
-def densities(x, y, w, rx, ry) -> list[tuple[np.ndarray, list]]:
-    """Per n in WORST_OF, the weighted 2-D histogram over CELLS² of x and the largest of n y at that x (each column's CDF
-    to the n), smoothed, scaled to its peak, with the density levels holding MASSES of it."""
-    h = np.histogram2d(x, y, CELLS, [rx, ry], weights=w)[0].T
-    column = h.sum(axis=0)
-    cdf = np.cumsum(h, axis=0) / np.where(column > 0, column, 1.0)
-    out = []
-    for n in WORST_OF:
-        g = np.diff(cdf**n, axis=0, prepend=0.0) * column
-        for axis in (0, 1):
-            g = np.apply_along_axis(np.convolve, axis, g, SMOOTH, mode="same")
-        ordered = np.sort(g.ravel())[::-1]
-        held = np.cumsum(ordered) / ordered.sum()
-        levels = [ordered[np.searchsorted(held, m)] / ordered[0] for m in MASSES]
-        out.append((g / ordered[0], levels))
-    return out
+def rounded(a: list, digits: int = 4) -> list:
+    """Floats to `digits` significant figures, for the page's JSON."""
+    return [float(f"{v:.{digits}g}") for v in a]
 
 
 def main() -> None:
     d = json.loads((DATA / "response-span.json").read_text())
-    z = np.load(DATA / "response-span.npz")
-    R, P, X, J = d["response_points"], d["powers"], d["keep"], d["amplitudes"]
-    bound = d["bound_points"]
-    f_lo, f_hi = d["f0_range"]
-    k99, k100 = X.index(0.99), X.index(1.0)
+    cut = json.loads((DATA / "cut-snr.json").read_text())
+    powers, target, share_kept, visible_snr = d["powers"], cut["lost"], cut["share"], cut["visible_snr"]
+    median, at_share = cut["quantiles"].index(0.5), cut["quantiles"].index(share_kept)
 
-    # per source its prior weight above the noise; per A draw a share of it, every draw lying above the noise
-    f0, snr_unit = z["f0"], z["snr_unit"]
-    source_w = z["f0_weight"] * z["seen"]
-    w = np.repeat(source_w / J, J)
-    width, loss = z["width"].reshape(w.size, -1), z["loss"].reshape(w.size, -1)
-    # cumsum round-off leaves ~1e-16 where R holds everything
-    loss = np.where(loss < 1e-9, 0.0, loss)
-    snr = 10.0 ** z["log_a"].ravel().astype(float) * np.repeat(snr_unit, J)
-    seen_share, n_eff = float(source_w.mean()), effective(source_w)
-    # the prior share at SNR >= 7, with A integrated in closed form
-    snr7 = float(
-        np.mean(
-            z["f0_weight"]
-            * ndtr((z["mean_log_a"] - np.log10(VISIBLE_SNR / snr_unit)) / d["amp_std"])
-        )
-    )
-    edges = np.linspace(math.log10(f_lo), math.log10(f_hi), F0_BINS + 1)
-    bins = np.clip(np.digitize(np.log10(f0), edges) - 1, 0, F0_BINS - 1)
-    draw_bins = np.repeat(bins, J)
-    f0_share = np.bincount(bins, z["f0_weight"], F0_BINS)
-    # the density's axes: log10 f0, and log10 of the full width spread over its even-bin step
-    density_x = [math.log10(f_lo), math.log10(f_hi)]
-    density_y = [0.0, math.log10(bound)]
-    log_f0 = np.repeat(np.log10(f0), J)
-    log_width = np.log10(
-        width[:, k100] + np.random.default_rng(0).uniform(-1, 1, w.size)
-    )
-
-    def population(counted: np.ndarray) -> dict:
-        """The page's numbers over the counted A draws: R(x, y), the keep curves and the per-f0 width quantiles."""
-        sw = np.where(counted, w, 0.0).reshape(-1, J).sum(axis=1)
-        wc, width_c, loss_c, bins_c = (
-            w[counted],
-            width[counted],
-            loss[counted],
-            draw_bins[counted],
-        )
-        table = [
-            [quantile(width_c[:, k], wc, y) for y in PROBABILITIES]
-            for k in range(len(X))
-        ]
-
-        # each R's keep curve: -log10 of the weight that loses more than 1 - x, then x = 100%: the whole above-noise width inside R
-        top = round(math.log10(effective(sw)) + 0.1, 2)
-        kept = []
-        for r, p in enumerate(P):
-            order = np.argsort(loss_c[:, r], kind="stable")
-            cumulative = np.concatenate([[0.0], np.cumsum(wc[order])]) / wc.sum()
-            at = np.searchsorted(loss_c[order, r], 10.0**-CURVE_X, side="right")
-            kept.append(
-                np.append(cumulative[at], wc[width_c[:, k100] <= p].sum() / wc.sum())
+    views = []
+    for v in cut["views"]:
+        lo, hi = v["f0_range"]
+        r_used = v["response_points"]
+        at = {}
+        if r_used:
+            r = powers.index(r_used)
+            at = dict(
+                q50=v["quantiles"][r][median], q50_se=v["quantiles_se"][r][median],
+                q99=v["quantiles"][r][at_share], q99_se=v["quantiles_se"][r][at_share],
             )
-        curve_y = np.round(
-            np.minimum(-np.log10(np.maximum(1 - np.array(kept), 1e-12)), top), 3
-        ).tolist()
+        views.append(dict(
+            id=v["id"],
+            name="all" if v["id"] == "all" else f"{v['id'][4:]}: {mhz(lo)}–{mhz(hi)} mHz",
+            range=f"{mhz(lo)}–{mhz(hi)}",
+            log_f0=[math.log10(lo), math.log10(hi)],
+            R=r_used,
+            share=v["share"], share_se=v["share_se"], visible=v["visible"], visible_se=v["visible_se"],
+            smallest=v["smallest"],
+            effective=v["effective"],
+            over=[rounded([math.log10(max(x, 1e-9)) for x in row]) for row in v["curve"]],
+            over_se=[rounded(row, 2) for row in v["curve_se"]],
+            **at,
+        ))
 
-        # the y-quantile of each x-width per f0 bin, where at least one effective source lies above it
-        n_bin = [effective(sw[bins == b]) for b in range(F0_BINS)]
-        f0_q = [
-            [
-                [
-                    (
-                        int(quantile(width_c[bins_c == b, k], wc[bins_c == b], y))
-                        if n_bin[b] * (1 - y) >= 1
-                        else None
-                    )
-                    for b in range(F0_BINS)
-                ]
-                for y in PROBABILITIES
-            ]
-            for k in range(len(X))
-        ]
-        # the full width's y-quantile per f0 bin for the widest of n: a single source's at y^(1/n)
-        worst_q = [
-            [
-                [
-                    (
-                        int(quantile(width_c[bins_c == b, k100], wc[bins_c == b], y ** (1 / n)))
-                        if n_bin[b] * (1 - y ** (1 / n)) >= 1
-                        else None
-                    )
-                    for b in range(F0_BINS)
-                ]
-                for y in PROBABILITIES
-            ]
-            for n in WORST_OF
-        ]
-        seen_f0_share = np.bincount(bins, sw, F0_BINS)
-        worst = densities(
-            log_f0[counted], log_width[counted], wc, density_x, density_y
-        )
-        return dict(
-            mass=float(f"{sw.mean():.4g}"),
-            table=table,
-            top=top,
-            y=curve_y,
-            n=[round(v) for v in n_bin],
-            q=f0_q,
-            seen=rounded(seen_f0_share / seen_f0_share.sum(), 6),
-            worst_q=worst_q,
-            density=[np.round(h * DENSITY_SCALE).astype(int).ravel().tolist() for h, _ in worst],
-            levels=[[round(v * DENSITY_SCALE, 2) for v in levels] for _, levels in worst],
-        )
-
-    cuts = [population(snr >= k) for k in CUTS]
-    table, f0_q = cuts[0]["table"], cuts[0]["q"]
-    need = lambda x, y, c=cuts[0]: pow2(c["table"][X.index(x)][PROBABILITIES.index(y)])
-
-    grid = d["grid"]
+    edges = [math.log10(f) for f in cut["f0_edges"]]
+    per_bin = lambda key: [[None if b[key] is None else float(f"{b[key][r]:.4g}") for b in cut["f0_bins"]] for r in range(len(powers))]
     page = dict(
-        R=R,
-        bound=bound,
-        config=d["config"],
-        powers=P,
-        keep=X,
-        probabilities=list(PROBABILITIES),
-        narrow=dict(f0_max=d["narrow_f0_max"], R=d["narrow_response_points"]),
-        ks=list(CUTS),
-        ns=list(WORST_OF),
-        # the page reads the width quantiles at x = 100% only, per n
-        cuts=[
-            {k: v for k, v in c.items() if k not in ("q", "worst_q")} | {"q": c["worst_q"]}
-            for c in cuts
-        ],
-        density=dict(
-            n=CELLS,
-            x=rounded(density_x, 6),
-            y=rounded(density_y, 6),
-            masses=list(MASSES),
-            scale=DENSITY_SCALE,
+        powers=powers,
+        subbands=[{k: b[k] for k in ("band", "f0_range", "response_points")} for b in cut["subbands"]],
+        visible=visible_snr,
+        lost=target,
+        share=share_kept,
+        lost_x=rounded(cut["curve_x"]),
+        floor=FLOOR,
+        blocks=d["stream_blocks"],
+        views=views,
+        f_ticks=F_TICKS,
+        f0=dict(
+            edges=rounded(edges, 6), q99=per_bin("q99"), q99_se=per_bin("q99_se"),
+            smallest=cut["response_points"], agree=[b["agreeing_blocks"] for b in cut["f0_bins"]],
+            prior=rounded(cut["f0_prior"], 5), visible=rounded(cut["f0_visible"], 5), visible_se=rounded(cut["f0_visible_se"], 2),
         ),
-        curve=dict(x=rounded(np.append(CURVE_X, FULL)), full=FULL),
-        f_ticks=[
-            f for f in [1e-4, 2e-4, 5e-4, 1e-3, 2e-3, 5e-3, 1e-2, 2e-2] if f_lo <= f <= f_hi
-        ],
-        w_ticks=[2**e for e in range(1, 12)],
-        grid=dict(x=rounded(np.log10(grid["f0"]), 6), ceiling=rounded(grid["ceiling"])),
-        f0=dict(edges=rounded(edges, 6), prior=rounded(f0_share / f0_share.sum(), 6)),
     )
 
-    # f0 ranges by the R that keeps 99% for 99% of the sources there
-    runs = []
-    for b, q in enumerate(f0_q[k99][PROBABILITIES.index(0.99)]):
-        if q is None:
-            continue
-        if runs and runs[-1][0] == pow2(q):
-            runs[-1][2] = b + 1
-        else:
-            runs.append([pow2(q), b, b + 1])
-    regimes = "; ".join(
-        f"{r} for {mhz(10 ** edges[b0])}–{mhz(10 ** edges[b1])} mHz ({pct(source_w[(bins >= b0) & (bins < b1)].sum() / source_w.sum(), 0)} of them)"
-        for r, b0, b1 in runs
-    )
+    rows, by_band = [], {}
+    for b, v in zip(cut["subbands"], views[1:]):
+        r = b["response_points"]
+        full, half = b["lost"][str(r)], b["lost"][str(r // 2)]
+        full_se, half_se = b["lost_se"][str(r)], b["lost_se"][str(r // 2)]
+        reach, reach_se = b["reach"]["lost"][str(r)], b["reach"]["lost_se"][str(r)]
+        by_band[b["band"]] = (v, full, half, full_se, reach, reach_se, b["reach"]["f0_range"])
+        rows.append([
+            b["band"], v["range"], r, pm(v["share"], v["share_se"]), pm(v["visible"], v["visible_se"]),
+            *(pm(x, e) for x, e in zip(full, full_se)), pm(reach[at_share], reach_se[at_share]),
+            pm(half[at_share], half_se[at_share], 1), v["smallest"],
+        ])
+    names = ["subband", "f₀ [mHz]", "R", "of the visible", "visible here", "lost, median", "99%", "99.9%", "99%, blended range", "99% at R/2", "smallest R"]
+    cells = lambda tag, row: "".join(f"<{tag}>{c}</{tag}>" for c in row)
+    table = f"<div class='tablewrap'><table><tr>{cells('th', names)}</tr>" + "".join(f"<tr>{cells('td', r)}</tr>" for r in rows) + "</table></div>"
 
-    # narrow-B's R on the full-B sources above the noise below its top
-    narrow = np.repeat(f0 < d["narrow_f0_max"], J)
-    narrow_r = d["narrow_response_points"]
-    narrow_loss, narrow_w = loss[narrow, P.index(narrow_r)], w[narrow]
-    narrow_full = pow2(quantile(width[narrow, k100], narrow_w, 0.999))
-    below7 = w[snr < VISIBLE_SNR].sum() / w.sum()
-
-    keep_note = (
-        f"Each line is one R: the share y of the counted sources that keep at least a share x of their above-noise power inside their R bins. "
-        "Both axes count nines, so 99% and 99.9% sit a decade apart; the last x is 100%, every bin above the noise. "
-        "Only the first R that keeps everything is drawn; wider ones lie on it."
-    )
-    width_note = (
-        "Where the counted sources lie in f₀ and in the bins their whole above-noise power spans, with contours holding "
-        + " / ".join(share(m) for m in MASSES)
-        + " of them. A source fits R when it lies below the R line. The second slider shows the widest of n sources at the same f₀ instead,"
-        " whose CDF is the single source's to the n: a window of n sources fits R when that one does. Below, how the sources and the prior's spread over f₀."
-    )
+    meets = [i for i, v in by_band.items() if v[1][at_share] <= target]
+    misses = [i for i in by_band if i not in meets]
+    halves = [float(b["lost"][str(b["response_points"] // 2)][at_share]) for b in cut["subbands"]]
+    listed = lambda ids: ", ".join(map(str, ids))
+    blended_misses = [i for i in meets if by_band[i][4][at_share] > target]
+    meaning = [
+        f"<b>The R in use keeps {pct(1 - target, 0)} of SNR² for {pct(share_kept, 0)} of the visible sources in subbands {listed(meets)}.</b> "
+        + "At that quantile they lose "
+        + ", ".join(f"{pm(by_band[i][1][at_share], by_band[i][3][at_share])} ({i})" for i in meets) + ".",
+        *(
+            f"<b>Subband {i} misses the target.</b> R = {by_band[i][0]['R']} loses {pm(by_band[i][1][at_share], by_band[i][3][at_share])} at the 99% quantile and {pct(by_band[i][1][median], 1)} at the median; "
+            f"the target takes R = {by_band[i][0]['smallest'] or f'over {powers[-1]}'}. The subband holds {pct(by_band[i][0]['share'], 3)} of the visible sources."
+            for i in misses
+        ),
+        "<b>Blending reaches past the edges.</b> Neighbouring windows overlap by 10%, so each subband's windows also cover sources just outside it. Over that wider f₀ range the 99% loss is "
+        + ", ".join(f"{pm(v[4][at_share], v[5][at_share])} ({i})" for i, v in by_band.items()) + "."
+        + (f" Subband {listed(blended_misses)} passes on its own range and not on the wider one." if blended_misses else ""),
+        f"<b>Half the R would not do.</b> It loses {pct(min(halves), 0)} to {pct(max(halves), 0)} of SNR² at the 99% quantile.",
+        f"<b>One R for the whole band is set by its crowded middle.</b> R = {views[0]['smallest']} meets the target over all visible sources together, yet the top subband's own sources need {views[-1]['smallest']}.",
+        f"<b>Visible sources are rare.</b> {pm(views[0]['visible'], views[0]['visible_se'])} of the catalogue reaches SNR {visible_snr:g}: "
+        + ", ".join(f"{pm(v['visible'], v['visible_se'])} ({v['id'][4:]})" for v in views[1:]) + " by subband.",
+    ]
+    checks = d["checks"]
+    widest = str(max(b["response_points"] for b in cut["subbands"]))
+    moved = lambda name: checks[name]["lost_relative_median"][widest]
     method = "".join(
         f"<p>{t}</p>"
         for t in [
-            f"A bin's signal power is 2|h|²/(S<sub>n</sub>·T/2) per A, E, T channel, in units where it sums to SNR², and the noise there has expected power {sig(d['noise_power'])}; "
-            "the above-noise power is the signal power past that, summed over bins and channels. "
-            f"Sources with none, which the data cannot see, never count: off counts the {pct(seen_share, 2)} of the prior's sources that have some.",
-            "SNR ≥ k counts only the sources that also reach SNR k. "
-            "A source's SNR is linear in A, and its A draws are stratified, so the cut filters them without bias. "
-            "<code>LisaGB.visible_snr = k</code> (default 7) centres training windows by about the prior's f₀ times P(SNR ≥ k | f₀), as the page weights it, toward high f₀ where sources are wider; "
-            "the sources in those windows stay the catalogue's, and the fainter ones are narrower, so at each f₀ they need at most the R shown. "
-            "The dashed curve is the catalogue's f₀ (<code>sample_f</code>).",
-            f"R(x, y) is the next power of two above the y-quantile of the narrowest centred band, in bins of 1/T, holding a share x of the above-noise power. "
-            f"The tooltip's quantiles are per f₀ bin ({F0_BINS} log bins), left out where fewer than 1/(1 − y) effective sources lie above them. "
-            "Widths come in even bins; the density spreads each over its step before a one-cell smoothing.",
-            "The hard bound is <code>response_span</code> at the ḟ ceiling the sampler used to cut at (5σ above the mean log ḟ), which autosizing read R off at the band's top; "
-            "neither the draws here nor the sampler cut ḟ.",
+            "SNR² is summed over a source's A, E and T bins, power below the noise included. The loss is the share of it outside the R bins centred on the source's f₀, as jaxgb centres an R-point response.",
+            f"A source is visible when its SNR is at least {visible_snr:g}. The loss does not depend on A, so A is integrated out: a source weighs its catalogue density times its chance to reach SNR {visible_snr:g}.",
+            f"R meets the target when at most {pct(1 - share_kept, 0)} of the visible sources lose more than {pct(target, 0)} of SNR², and every wider R does too.",
+            "Sources are drawn with f₀ stratified in log f₀, more of them in the subbands, and below 3.1 mHz half of them favour face-on orbits and a high ḟ, where visible sources are; weights undo all of it. "
+            f"Errors (±) are standard errors over {d['stream_blocks']} independent blocks.",
+            f"Drawn in float32 on a GPU. Against float64 on {checks['float32']['sources']:,} sources the lost share at R = {widest} differs by {pct(moved('float32'))} of its value at the median; "
+            f"against a reference four times as long, by {pct(moved('reference'))}. Both are smaller at smaller R.",
+            f"An f₀ bin's curve is left out where fewer than {round(1 / (1 - share_kept))} effective draws are visible.",
         ]
     )
-    meaning = [
-        f"<b>Keeping 99% of what the data see needs {bound // need(0.99, 0.99)}× fewer bins than the hard bound.</b> R = {need(0.99, 0.99)} keeps 99% of the above-noise power for 99% of the sources, "
-        f"against the hard bound's {bound}; 99.9% for 99.9% takes R = {need(0.999, 0.999)}. {d['config']} uses R = {R}.",
-        f"<b>Keeping all of it costs little more.</b> Every above-noise bin fits in R = {need(1.0, 0.99)} for 99% of the sources and {need(1.0, 0.999)} for 99.9%; "
-        f"99.99% of them span at most {sig(quantile(width[:, k100], w, 0.9999), 4)} bins. Leakage below the noise does not count, so x = 100% is finite.",
-        f"<b>R follows f₀.</b> Keeping 99% for 99% of the sources at each f₀ takes R = {regimes}"
-        + (
-            f"; above {mhz(10 ** edges[runs[-1][2]])} mHz too few sources lie for a 99% quantile per bin."
-            if runs and runs[-1][2] < F0_BINS
-            else "."
-        ),
-        f"<b>narrow-B's R = {narrow_r}.</b> Below its {mhz(d['narrow_f0_max'])} mHz top ({pct(narrow_w.sum() / w.sum(), 1)} of the sources above the noise), "
-        f"R = {narrow_r} loses {pct(quantile(narrow_loss, narrow_w, 0.5), 2)} of the above-noise power at the median, {pct(quantile(narrow_loss, narrow_w, 0.99), 2)} for 99% of sources "
-        f"and {pct(quantile(narrow_loss, narrow_w, 0.999), 2)} for 99.9%; keeping all of it for 99.9% of them takes {narrow_full}.",
-        f"<b>Which sources count.</b> {pct(seen_share, 2)} of the prior's sources have a bin above the noise, from SNR {sig(float(snr[w > 0].min()), 2)} up (median {sig(quantile(snr, w, 0.5), 2)}); "
-        f"{pct(below7, 0)} of them stay below SNR {sig(VISIBLE_SNR)}, and {pct(snr7, 2)} of the prior's reach it.",
-        "<b>A higher SNR cut widens the tail.</b> Brighter sources lift more sidelobes above the noise. Per k, the counted share of the prior's sources, then R(99%, 99%) / R(100%, 99.9%): "
-        + "; ".join(
-            f"{f'k = {k}' if k else 'off'}: {pct(c['mass'], 2)}, {need(0.99, 0.99, c)} / {need(1.0, 0.999, c)}"
-            for k, c in zip(CUTS, cuts)
-            if k in SUMMARY_CUTS
-        )
-        + ".",
-    ]
     sub = (
-        f"Autosizing gave every {d['config']} source R = <code>response_points</code> = {bound} bins, the next power of two above "
-        f"<code>response_span</code> of the fastest chirp the sampler then allowed (ḟ cut 5σ above its mean) at the top of f₀, {mhz(f_hi)} mHz: a hard bound, {sig(d['span_top'], 4)} bins. "
-        "This page asks instead for a fuzzy one per source: the smallest R that keeps at least a share x of its power above the noise inside its R bins, with probability y under the prior, ḟ uncut. "
-        f"Measured on {d['sources']:,} sources, f₀ log-uniform over the band and weighted back to the prior ({sig(n_eff, 3)} effective sources above the noise), each against a {d['reference_points']:,}-bin jaxgb reference; "
-        f"A enters linearly, so it is integrated out: the share of A above the noise in closed form, {J} stratified draws inside it. "
+        "A source's response fills only some bins around f₀, and the simulator keeps R of them, a different R in each subband. "
+        "This page measures the SNR² a source loses outside its R bins. "
+        f"{d['stream_sources'] / 1e6:.1f} million sources over {mhz(d['f0_range'][0])}–{mhz(d['f0_range'][1])} mHz, weighted back to the catalogue ({views[0]['effective'] / 1e6:.1f} million effective visible sources), "
+        f"each against a {d['reference_points']:,}-bin jaxgb response. "
         f"Built {date.today().isoformat()} from <code>data/</code> (commit <code>{d['commit'][:7]}</code>{', src dirty' if d['src_dirty'] else ''})."
     )
-    print(
-        "R(x, y):",
-        {x: [pow2(v) for v in table[k]] for k, x in enumerate(X)},
-        "\nquantile widths:",
-        {x: table[k] for k, x in enumerate(X)},
-        "\n99.9% loss per R:",
-        {p: round(quantile(loss[:, r], w, 0.999), 6) for r, p in enumerate(P)},
-        "\nmedian loss per R:",
-        {p: round(quantile(loss[:, r], w, 0.5), 6) for r, p in enumerate(P)},
-        f"\nabove the noise {seen_share:.4g}, SNR >= 7 {snr7:.4g}, effective sources {n_eff:.0f}",
-    )
+    for v in views:
+        print(v["id"], v["range"], {k: v.get(k) for k in ("R", "share", "visible", "smallest", "effective", "q50", "q99")})
     for t in meaning:
         print("-", t)
 
     out_html = PAGE
     for key, value in dict(
         SUB=sub,
-        N_KEEP=keep_note,
-        N_WIDTH=width_note,
+        N_LOST="Each line is one R: the share of the visible sources that lose more than x of their SNR² outside it. An R meets the target when its line passes below the dashed line at the left edge of the shaded area.",
+        N_F0="The loss that 99% of the visible sources at each f₀ stay under, one line per R. The thick segments are the R in use in each subband; the target is to stay below the dashed line. Below, where the catalogue's sources and the visible ones lie.",
+        TABLE=table,
         MEANING="".join(f"<li>{t}</li>" for t in meaning),
         METHOD=method,
         PAGE=json.dumps(page, separators=(",", ":")),
     ).items():
         out_html = out_html.replace(f"__{key}__", value)
-    out = FOLDER / "response-span.html"
+    out = (DATA if len(sys.argv) > 1 else FOLDER) / "response-span.html"
     out.write_text(out_html)
     print(f"wrote {out} ({len(out_html) / 1024:.0f} KiB)")
 

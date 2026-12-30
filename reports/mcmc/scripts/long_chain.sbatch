@@ -1,12 +1,13 @@
 #!/bin/bash
 # One long cold chain of the joint reference MCMC per (injection, seed), kept from iteration 0 (long_chain.py
-# beside this file), on CPU nodes: one array task per (injection, seed), joint_mcmc.WINDOWS x seeds 0-3. The
+# beside this file), on CPU nodes: one array task per (injection, seed), the injections named in INJECTIONS x seeds 0-3. The
 # traces go to outputs/mcmc/convergence/traces/joint-<problem id>/inj<j>_seed<k>.npz (~175 MB each).
-# Submit from the repo root; smoke-test first (10 000 iterations of injection 15, seeds 0 1, into
+# Submit from the repo root; smoke-test first (10 000 iterations of the first injection, seeds 0 1, into
 # outputs/mcmc/convergence/bench/; the log prints ms/iteration, which sets the full run's --time):
 #     source slurm/unity.env
-#     sbatch $CANNA_SBATCH_CPU --array=0-1 --time=00:30:00 reports/mcmc/scripts/long_chain.sbatch narrow-B --bench
-#     sbatch $CANNA_SBATCH_CPU reports/mcmc/scripts/long_chain.sbatch narrow-B
+#     export INJECTIONS="<j> <j> <j> <j>"   # injections mcmc.chained_sources gives a chain
+#     sbatch $CANNA_SBATCH_CPU --array=0-1 --time=00:30:00 reports/mcmc/scripts/long_chain.sbatch B --band 5 --bench
+#     sbatch $CANNA_SBATCH_CPU reports/mcmc/scripts/long_chain.sbatch B --band 5
 # Further flags go to long_chain.py (--iterations, --thin, --nwalker, --force).
 
 #SBATCH --job-name=canna-mcmc-convergence
@@ -27,8 +28,7 @@ export PYTHONPATH="$PWD/src"
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"
 export OPENBLAS_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"
 PYTHON="${PYTHON:-.venv/bin/python}"
-# joint_mcmc.WINDOWS
-INJECTIONS=(15 29 43 57)
+read -ra INJECTIONS <<< "${INJECTIONS:?name the eval injections}"
 TASK="${SLURM_ARRAY_TASK_ID:-0}"
 INJECTION="${INJECTIONS[$((TASK / 4))]}"
 SEED=$((TASK % 4))

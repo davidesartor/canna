@@ -1,4 +1,4 @@
-# The LisaGB source viewer: one source and how each parameter moves its signal, 2026-10-30
+# The LisaGB source viewer: one source and how each parameter moves its signal, 2026-12-27
 
 ## Takeaways
 
@@ -13,11 +13,11 @@
 - **A token is a slice of the observation in time.** Each token's `patch` bins are taken back to
   the time domain. The source's Doppler sidebands become a slow winding of phase down the column.
 - **What the page draws is what canna computes.** The page's JavaScript port agrees with canna to
-  2 × 10⁻¹¹ at worst. The build asserts the φ₀ and ι takeaways and stops otherwise.
+  4.5 × 10⁻¹⁰ on the whitened window and 4.2 × 10⁻⁹ on the tokens at worst. The build asserts the φ₀ and ι takeaways and stops otherwise.
 
 ## What the page shows
 
-`source-viewer.html` is one self-contained page (about 450 kB, no CDN, works from `file://`),
+`source-viewer.html` is one self-contained page (about 1 MB, no CDN, works from `file://`),
 written by the sbatch below. Every card has a question as its title. The state (band, window,
 source, its parameters, every picker) lives in the URL hash, and a red banner shows any script
 error. Several sources and the noise in one window are the
@@ -25,8 +25,8 @@ error. Several sources and the noise in one window are the
 
 The side panel picks:
 
-- the band (narrow-B: 256 bins, 64 response points; full-B: 512 bins, 128 points);
-- the start: one of 128 prior windows per band (‹ › and random) and its source, in f₀ order, or the band's defaults (prior-centre f₀, the prior's mean ḟ there, SNR 10, a fixed orientation);
+- the subband (1 to 5: windows of 32 / 64 / 128 / 256 / 512 bins, twice R);
+- the start: one of 32 prior windows per subband (‹ › and random) and its source, loudest first, or the subband's defaults (prior-centre f₀, the prior's mean ḟ there, SNR 10, a fixed orientation);
 - whether the window stays put or snaps to f₀.
 
 Three parameter blocks follow, each with a coordinate toggle; the sliders follow the active
@@ -59,9 +59,9 @@ The cards:
 
 ## Method
 
-[`scripts/build_source_viewer.py`](scripts/build_source_viewer.py) loads the `narrow-B` and
-`full-B` problems and `LisaFlow` with `config.load`. It inlines the per-band constants, jaxgb's
-orbit, a JavaScript port and each band's bank of windows.
+[`scripts/build_source_viewer.py`](scripts/build_source_viewer.py) loads the five
+subbands' problems and `LisaFlow` from the `B` config. It inlines the per-subband constants, jaxgb's
+orbit, a JavaScript port and each subband's bank of windows.
 
 **The port.** It covers:
 
@@ -72,20 +72,19 @@ orbit, a JavaScript port and each band's bank of windows.
 The page's coordinate changes (ḟ ↔ charted ḟ, the sky rotations, z± ↔ A, ι, ψ, φ₀) are
 inverted in the page and feed the same port.
 
-**The bank.** The page's 128 windows per band are
-the first 128 of `jr.split(jr.key(0), 8192)`, keyed as the prior reports draw them (e.g.
-[`../../prior/f0-fdot-amplitude/scripts/draw_f0_fdot_amplitude.py`](../../prior/f0-fdot-amplitude/scripts/draw_f0_fdot_amplitude.py)),
-so window i is draw i of [`../../prior/f0-fdot-amplitude/`](../../prior/f0-fdot-amplitude/README.md)'s data, its sources sorted by f₀ as training sorts them.
+**The bank.** The page's 32 windows per subband are the first 32 of `jr.split(jr.key(0), 8192)`, keyed as the
+[prior reports](../../prior/README.md) draw them: `sample_window`, then `sample_scene`. So window i is draw i of
+their data, with its S inferred sources sorted by falling SNR, as training sorts them.
 
 **The port check.** Before writing, the build runs the port under node and checks it against
-canna. It uses six prior sources per band (the first and last of three draws). It compares:
+canna. It uses six prior sources per subband (the first and last of three draws). It compares:
 
 - the window snap and start;
 - the TDI bins, the PSD, `f0_window` and `amplitude_unit`;
 - the whitened window and the SNR;
 - the flow coordinates, `source_bins` and the tokens at patches 4 and 16.
 
-It also runs the φ₀ and ι invariance checks at one fixed source per band. It stops without
+It also runs the φ₀ and ι invariance checks at one fixed source per subband. It stops without
 writing if anything exceeds its tolerance. Whole windows are the window viewer's check.
 
 ## How to rebuild

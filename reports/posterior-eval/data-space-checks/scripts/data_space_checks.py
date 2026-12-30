@@ -2,7 +2,7 @@
 
 From the repo root, as data_space_checks.sbatch does:
     uv run --frozen python reports/posterior-eval/data-space-checks/scripts/data_space_checks.py \
-        --setting <run>-narrow-B-32 --band narrow outputs/runs/<run>/eval/<tag>
+        --setting <run>-32-band3 --band band3 outputs/runs/<run>/eval/<tag>/band3
 """
 
 import argparse
@@ -110,14 +110,16 @@ def case_record(eval_dir: Path) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--setting", required=True)
-    parser.add_argument("--band", required=True, choices=["narrow", "full"])
+    parser.add_argument("--band", required=True, choices=["narrow", "full", *(f"band{b}" for b in range(1, 6))])
     parser.add_argument("--smoke", action="store_true", help="the run is a pipeline test")
     parser.add_argument("eval_dirs", nargs="+", type=Path)
     args = parser.parse_args()
 
     cases = []
     for eval_dir in args.eval_dirs:
-        eval_yaml = yaml.safe_load((eval_dir / "eval.yaml").read_text())
+        # a run's eval.yaml sits above its band<b> dirs
+        yaml_dir = eval_dir.parent if eval_dir.name.startswith("band") else eval_dir
+        eval_yaml = yaml.safe_load((yaml_dir / "eval.yaml").read_text())
         is_mock = eval_yaml.get("weights") == "mock"
         name = eval_dir.name if is_mock else "run"
         print(f"{args.setting}: {name} <- {eval_dir}", flush=True)

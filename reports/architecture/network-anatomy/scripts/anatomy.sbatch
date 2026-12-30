@@ -1,5 +1,5 @@
 #!/bin/bash
-# LisaFlow's anatomy (anatomy.py beside this file) for the given configs (default: all ten), appended to
+# LisaFlow's anatomy (anatomy.py beside this file) for the given configs (default: all 25), appended to
 # reports/architecture/network-anatomy/data/anatomy.jsonl (configs already there are skipped), then the page.
 # Abstract shapes only, so a CPU node; from the repo root, after `source slurm/unity.env`:
 #     sbatch $CANNA_SBATCH_CPU reports/architecture/network-anatomy/scripts/anatomy.sbatch [config ...]

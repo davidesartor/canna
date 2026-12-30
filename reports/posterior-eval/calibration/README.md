@@ -1,5 +1,7 @@
 # Calibration: SBC ranks, TARP and joint pre-ranks per setting and SNR stratum (2026-10-30)
 
+**2026-12-27:** Numbers from the 2026-10-30 mock flows of the old narrow and full bands (src at 8310cb3); the probe now reads a run's per-band eval dirs, and the page has to be redone on a trained five-subband run and on new mocks.
+
 ## Takeaways
 
 - **Mocks only, no run yet.** The page holds the 14 mock settings (src at 8310cb3, jobs 66324725/35/36/37 mocks, 66325248 calibration). Run rows drop in once a run has an eval of the current layout (64-injection grid, `fdot` in place of Mc); the `dusty-otter-narrow-XS` files of 2026-10-24 stay in `data/` but are filtered out.
@@ -30,10 +32,10 @@ From the repo root after `source slurm/unity.env` (CPU only, never on a login no
 
 ```bash
 sbatch $CANNA_SBATCH_CPU reports/posterior-eval/calibration/scripts/calibration.sbatch
-sbatch $CANNA_SBATCH_CPU reports/posterior-eval/calibration/scripts/calibration.sbatch outputs/runs/<run>/eval/<tag> [more eval dirs]
+sbatch $CANNA_SBATCH_CPU reports/posterior-eval/calibration/scripts/calibration.sbatch outputs/runs/<run>/eval/<tag>/band<b> [more eval dirs]
 ```
 
-With no arguments it runs all 14 mocks (~20 s). The real narrow-B and full-B runs drop in by giving their eval dirs (each needs a `scorecard.npz` with validation); a dir under `mock-flows/data/` is a mock, any other is a run, named `<run>-<ode_steps>`. Each job ends by rebuilding the page; the page alone (stdlib only): `uv run --frozen python reports/posterior-eval/calibration/scripts/build_page.py`.
+With no arguments it runs all 14 mocks (~20 s). A run drops in by giving its per-band eval dirs (each needs a `scorecard.npz` with validation); a dir under `mock-flows/data/` is a mock, any other is a run, named `<run>-<ode_steps>-band<b>`. Each job ends by rebuilding the page; the page alone (stdlib only): `uv run --frozen python reports/posterior-eval/calibration/scripts/build_page.py`.
 
 ## Data
 

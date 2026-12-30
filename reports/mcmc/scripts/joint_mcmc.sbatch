@@ -2,8 +2,8 @@
 # The joint reference's log L timed on one eval injection, with the truth and the start checked against
 # the prior (joint_mcmc.py beside this file), on CPU. The chains themselves are slurm/lisa-mcmc.sbatch.
 # Submit from the repo root after `source slurm/<cluster>.env` (unity or trex):
-#     sbatch $CANNA_SBATCH_CPU reports/mcmc/scripts/joint_mcmc.sbatch narrow-B
-# Further flags go to joint_mcmc.py (--injection, --nwalker).
+#     sbatch $CANNA_SBATCH_CPU reports/mcmc/scripts/joint_mcmc.sbatch B --band 5 --injection <j>
+# Further flags go to joint_mcmc.py (--nwalker, --temps).
 
 #SBATCH --job-name=canna-joint-mcmc-bench
 #SBATCH --output=.slurm-logs/%x-%j.out

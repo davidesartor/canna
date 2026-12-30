@@ -1,5 +1,7 @@
 # Sampler convergence: when do the flow's widths stop depending on the integrator? (2026-11-02)
 
+**2026-12-27:** Numbers from `261101-royal-ferret-narrow-B`, trained on the old narrow band; the probe now takes `--band` and has to be rerun on a trained five-subband run, one job per subband.
+
 Probed on `261101-royal-ferret-narrow-B` (epoch 1250, bf16 backbone; job 66528675, 2026-11-02).
 The older runs from before f0 ordering are in research log
 [F60](../../research-log/060-sampler-grid-not-the-f0-floor.md). `dusty-island-full-B` was not probed.
@@ -34,10 +36,10 @@ The older runs from before f0 ordering are in research log
   To rerun, from the repo root (single bare sbatch):
 
   ```bash
-  sbatch --export=ALL,PYTHON=$PWD/.venv/bin/python --partition=gpu-highvram,gpu-preempt-highvram --account=pi_mehuber_umass_edu --qos=normal --constraint=a100 --gres=gpu:1 reports/posterior-eval/sampler-convergence/scripts/convergence.sbatch 261101-royal-ferret-narrow-B --draws 64 --steps 4,8,16,32,64,128
+  sbatch --export=ALL,PYTHON=$PWD/.venv/bin/python --partition=gpu-highvram,gpu-preempt-highvram --account=pi_mehuber_umass_edu --qos=normal --constraint=a100 --gres=gpu:1 reports/posterior-eval/sampler-convergence/scripts/convergence.sbatch <run> --band <b> --draws 64 --steps 4,8,16,32,64,128
   ```
 
-  It writes `data/<run>.json` and rebuilds the page. Read the result off the first card: the
+  One job per subband. It writes `data/<run>-band<b>.json` and rebuilds the page. Read the result off the first card: the
   step count where the uniform midpoint line reaches 1, and the f0 tile at the eval's steps.
 
 ## What the page shows

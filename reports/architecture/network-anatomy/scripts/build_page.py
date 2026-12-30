@@ -1,4 +1,4 @@
-"""Write network-anatomy.html from data/anatomy.jsonl: LisaFlow's shapes, parameters and FLOPs per band x size.
+"""Write network-anatomy.html from data/anatomy.jsonl: LisaFlow's shapes, parameters and FLOPs per subband and size.
 
 Stdlib only; run from the repo root:
     uv run --frozen python reports/architecture/network-anatomy/scripts/build_page.py
@@ -9,12 +9,13 @@ import math
 from pathlib import Path
 
 REPORT = Path(__file__).parents[1]
-CONFIGS = [f"{b}-{s}" for b in ("narrow", "full") for s in ("XS", "S", "B", "L", "XL")]
+BANDS = (1, 2, 3, 4, 5)
+CONFIGS = [f"band{b}-{s}" for b in BANDS for s in ("XS", "S", "B", "L", "XL")]
 # parameter groups, in the page's stacking order
 GROUPS = [
-    ("data_embed", "data embedding"),
+    ("data_embed", "data and window embedding"),
     ("data", "data stream blocks"),
-    ("cond", "conditioning MLPs"),
+    ("cond", "time embedding"),
     ("source_embed", "source embedding"),
     ("sources", "source stream blocks"),
     ("sinks", "sink stream"),
@@ -22,13 +23,15 @@ GROUPS = [
     ("head", "head"),
 ]
 TOP_GROUP = dict(
-    y_embed="data_embed", y_mlp="data_embed", f_mlp="cond", c_mlp="cond",
+    y_embed="data_embed", band_mlp="data_embed", c_mlp="cond",
     x_embed="source_embed", f0_mlp="source_embed",
-    s_slot="sinks", frame_slot="registers", frame_modulation="registers", frame_unembed="registers",
+    sink_slot="sinks", frame_slot="registers", frame_modulation="registers", frame_unembed="registers",
     x_modulation="head", x_unembed="head",
 )
 STREAMS = ("data", "registers", "sources", "sinks")
-KINDS = ("modulation", "qkv", "core", "out", "mlp")
+# the parts outside the blocks: the data's and the frame's run once per observation, the others once per draw
+OBSERVATION_PARTS = ("stft", "y_embed", "band_mlp", "frame_modulation", "frame_unembed")
+DRAW_PARTS = ("c_mlp", "x_embed", "f0_mlp", "x_modulation", "x_unembed")
 
 
 def jsonl(path: Path) -> list[dict]:
@@ -41,11 +44,10 @@ def sig(v: float, n: int = 4) -> float:
 
 def backbone_part(names: list[str]) -> tuple[str, str]:
     """(stream, kind) of a backbone leaf from its module names; qk_gain scales every stream's queries."""
-    field = names[3] if names[2] == "attention" else names[2]
-    if field == "qk_gain":
+    if names[2] == "qk_gain":
         return "sources", "qk gain"
-    stream = {"x": "sources", "y": "data", "s": "sinks", "r": "registers"}[field.split("_")[1] if field.startswith("mod_") else field[-1]]
-    kind = "modulation" if field.startswith("mod_") else "mlp" if field.startswith("mlp") else "attention"
+    stream, field = names[2:4]
+    kind = field if field in ("modulation", "mlp") else "attention"
     return stream, kind
 
 
@@ -57,20 +59,20 @@ def params(r: dict) -> dict:
     tree = {}
     unread = 0
     L = r["num_blocks"]
+    # what the last block does to the data and the sinks is never read: their queries (one of q, k, v), the attention's
+    # gate and the MLP's shift, scale and gate (four of the six maps), the out projection and the MLP
+    unread_share = dict(modulation=4 / 6, qkv_proj=1 / 3, out_proj=1, mlp=1)
     for leaf in r["leaves"]:
         names = leaf["path"].lstrip(".").split(".")
         size = math.prod(leaf["shape"])
         optim["Muon" if leaf["muon"] else "AdamW"] += size
-        # the last block's y and sink queries and gates: one of the three stacked slices, never read
-        if names[:2] == ["backbone", "last"] and {"mod_y_attn", "qkv_proj_y", "qkv_proj_s", "mod_s_attn"} & set(names):
-            unread += size // 3
         if names[0] == "backbone":
             stream, kind = backbone_part(names)
             groups[stream] += size
-            where = names[1]
-            one = size // (L - 1) if where == "blocks" else size
-            per_block.setdefault(where, {}).setdefault(stream, {}).setdefault(kind, 0)
-            per_block[where][stream][kind] += one
+            of_stream = per_block.setdefault(stream, {})
+            of_stream[kind] = of_stream.get(kind, 0) + size // L
+            if stream in ("data", "sinks"):
+                unread += round(size / L * unread_share[names[3]])
         else:
             groups[TOP_GROUP[names[0]]] += size
         node = tree
@@ -81,45 +83,39 @@ def params(r: dict) -> dict:
 
 
 def flops(r: dict) -> dict:
-    """XLA flops per part summed into the encode and decode, beside the scan-aware matmul walk."""
+    """XLA flops per part summed per observation and per draw, beside the scan-aware matmul walk."""
     f, L = r["flops"], r["num_blocks"]
-    e, b, m = f["embed"], f["blocks"], f["matmul"]
-    stream_sum = lambda part, streams: sum(part["parts"][s][k] for s in streams for k in part["parts"][s])
-    enc_embed = e["stft"] + e["y_embed"] + e["y_mlp"] + e["f_mlp"] + e["frame_modulation"] + e["frame_unembed"]
-    dec_embed = e["c_mlp"] + e["f_mlp"] + e["x_embed"] + e["f0_mlp"]
-    dec_head = e["x_modulation"] + e["x_unembed"]
-    enc_blocks = (L - 1) * stream_sum(b["middle"], ["data", "registers"]) + stream_sum(b["last"], ["data", "registers"])
-    dec_blocks = (L - 1) * stream_sum(b["middle"], ["sources", "sinks"]) + stream_sum(b["last"], ["sources", "sinks"])
-    per_draw = m["sampler_2"] - m["sampler_1"]
+    e, block, m = f["embed"], f["block"], f["matmul"]
+    of_streams = lambda *streams: L * sum(sum(block["parts"][s].values()) for s in streams)
+    total = lambda names, *streams: sig(sum(e[n] for n in names) + of_streams(*streams))
+    forward_draw = m["forward_2"] - m["forward_1"]
+    sampler_draw = m["sampler_2"] - m["sampler_1"]
+    n = r["posterior_draws"]
     return dict(
         embed={k: sig(v) for k, v in e.items()},
-        block={w: {s: {k: sig(v) for k, v in b[w]["parts"][s].items()} for s in STREAMS} for w in ("middle", "last")},
-        encode=dict(embed=sig(enc_embed), blocks=sig(enc_blocks), total=sig(enc_embed + enc_blocks)),
-        decode=dict(embed=sig(dec_embed), blocks=sig(dec_blocks), head=sig(dec_head), total=sig(dec_embed + dec_blocks + dec_head)),
-        xla_whole={k: sig(v) for k, v in f["xla_whole"].items()},
-        block_check={
-            w: dict(
-                encode=sig(b[w]["xla"]["encode"] / b[w]["matmul"]["encode"]),
-                decode=sig(b[w]["xla"]["decode"] / b[w]["matmul"]["decode"]),
-            )
-            for w in ("middle", "last")
-        },
-        matmul={k: sig(v) for k, v in m.items()},
+        block={s: {k: sig(v) for k, v in block["parts"][s].items()} for s in STREAMS},
+        block_check=sig(block["xla"] / block["matmul"]),
+        observation=sig(m["forward_1"] - forward_draw),
+        draw=sig(forward_draw),
+        parts=dict(
+            observation=total(OBSERVATION_PARTS, "data", "registers"),
+            draw=total(DRAW_PARTS, "sources", "sinks"),
+        ),
+        train_forward=sig(m["train_forward"]),
+        train_grad=sig(m["train_grad"]),
         sampler=dict(
-            per_draw=sig(per_draw),
-            per_observation=sig(m["sampler_1"] - per_draw),
-            shared_conditioning=sig(m["sampler_1"] - per_draw - m["encode"]),
-            calls=2 * r["ode_steps"],
-            decodes_per_draw=sig(per_draw / m["decode"]),
-            per_step=sig(per_draw / r["ode_steps"]),
+            calls=2 * (r["ode_steps"]) + 1,
+            total=sig(m["sampler_all"]),
+            per_draw=sig(sampler_draw),
+            shared_share=sig(1 - n * sampler_draw / m["sampler_all"]),
         ),
     )
 
 
 def record(r: dict) -> dict:
     keep = ("config", "hidden_dim", "num_heads", "num_blocks", "head_dim", "patch", "window_bins",
-            "response_points", "data_tokens", "sources", "sinks", "draws", "ode_steps", "bf16",
-            "cache_bytes", "stages", "commit")
+            "response_points", "f0_range", "data_tokens", "sources", "slots", "sinks", "draws", "ode_steps", "chunk",
+            "posterior_draws", "stages", "commit")
     return {k: r[k] for k in keep} | dict(params=params(r), flops=flops(r))
 
 
@@ -130,35 +126,21 @@ def report(data: dict) -> None:
         if r is None:
             print(f"{c}: missing")
             continue
-        p, f = r["params"], r["flops"]
-        g = p["groups"]
-        mm, s = f["matmul"], f["sampler"]
+        p, f, s = r["params"], r["flops"], r["flops"]["sampler"]
+        weights = {kind: sum(part.get(kind, 0) for part in p["per_block"].values()) for kind in ("modulation", "mlp", "attention")}
+        block = sum(weights.values())
+        shares = " ".join(f"{g} {n / p['total']:.1%}" for g, n in p["groups"].items())
         print(
-            f"{c:9} params {p['total'] / 1e6:7.2f}M  data_embed {g['data_embed'] / p['total']:.1%} "
-            f"blocks data {g['data'] / p['total']:.1%} src {g['sources'] / p['total']:.1%} sinks {g['sinks'] / p['total']:.1%} registers+frame head {g['registers'] / p['total']:.1%} "
-            f"muon {p['optim']['Muon'] / p['total']:.1%}"
-        )
-        mid = r["params"]["per_block"]["blocks"]
-        mod = sum(mid[st].get("modulation", 0) for st in mid)
-        blk = sum(sum(mid[st].values()) for st in mid)
-        print(f"{'':9} middle block {blk / 1e6:.2f}M, modulation {mod / blk:.1%}; cache {r['cache_bytes'] / 2**20:.2f} MiB; unread in last block {p['unread'] / 1e6:.3f}M ({p['unread'] / p['total']:.2%})")
-        print(
-            f"{'':9} matmul GFLOP encode {mm['encode'] / 1e9:.4g} decode {mm['decode'] / 1e9:.4g} "
-            f"ratio {mm['encode'] / mm['decode']:.3g}; xla parts encode {f['encode']['total'] / 1e9:.4g} decode {f['decode']['total'] / 1e9:.4g}; "
-            f"xla whole encode {f['xla_whole']['encode'] / 1e9:.4g} decode {f['xla_whole']['decode'] / 1e9:.4g}"
+            f"{c:9} params {p['total'] / 1e6:.2f}M: {shares}; Muon {p['optim']['Muon'] / p['total']:.1%}; "
+            f"block {block / 1e6:.2f}M, modulation {weights['modulation'] / block:.1%}; unread {p['unread'] / p['total']:.2%}"
         )
         print(
-            f"{'':9} block xla/matmul {f['block_check']}; sampler decodes/draw {s['decodes_per_draw']:.4g} "
-            f"per draw {s['per_draw'] / 1e9:.4g} GFLOP, per obs {s['per_observation'] / 1e9:.4g} (shared t-conditioning {s['shared_conditioning'] / 1e9:.4g}, {s['shared_conditioning'] / (s['calls'] * mm['decode']):.1%} of a decode); "
-            f"train fwd {mm['train_forward'] / 1e9:.4g} grad {mm['train_grad'] / 1e9:.4g} "
-            f"encode share of fwd {mm['encode'] / mm['train_forward']:.1%}; y_embed {f['embed']['y_embed'] / mm['encode']:.1%} of encode"
+            f"{'':9} GFLOP per observation {f['observation'] / 1e9:.4g}, per draw {f['draw'] / 1e9:.4g}, ratio {f['observation'] / f['draw']:.2f}; "
+            f"XLA parts {f['parts']['observation'] / f['observation']:.3f} and {f['parts']['draw'] / f['draw']:.3f} of them, block {f['block_check']:.3f}"
         )
-        blk = f["block"]["middle"]
-        tot_d = sum(blk["data"].values())
-        tot_x = sum(sum(blk[st].values()) for st in ("sources", "sinks"))
         print(
-            f"{'':9} middle block MFLOP data {tot_d / 1e6:.4g} (core {blk['data']['core'] / tot_d:.1%}, mlp {blk['data']['mlp'] / tot_d:.1%}, mod {blk['data']['modulation'] / tot_d:.1%}) "
-            f"src+sinks {tot_x / 1e6:.4g} (core {blk['sources']['core'] / tot_x:.1%}, mod {(blk['sources']['modulation'] + blk['sinks']['modulation']) / tot_x:.1%})"
+            f"{'':9} train forward {f['train_forward'] / 1e9:.4g} (data {f['observation'] / f['train_forward']:.1%}), gradient {f['train_grad'] / f['train_forward']:.2f} forwards; "
+            f"{r['posterior_draws']} draws {s['total'] / 1e12:.3g} TFLOP, shared {s['shared_share']:.1%}"
         )
 
 
@@ -253,54 +235,54 @@ table.t tr[data-cfg] { cursor: pointer; }
 <main>
 <div id="err"></div>
 <h1>What is inside LisaFlow?</h1>
-<p class="sub">The flow network of every band × size, measured from the code: tensor shapes from <code>jax.eval_shape</code>, parameters from the module's leaves, FLOPs from XLA's cost analysis of each part and from a scan-aware walk of the jaxpr. Pick a config with the bar or by clicking a chart row.</p>
+<p class="sub">The flow network of every subband × size, measured from the code: tensor shapes from <code>jax.eval_shape</code>, parameters from the module's leaves, FLOPs from XLA's cost analysis of each part and from a scan-aware walk of the jaxpr. Pick a config with the bar or by clicking a chart row.</p>
 <div class="bar">
-  <div><span class="k">Band</span><span class="seg" id="band"></span></div>
+  <div><span class="k">Subband</span><span class="seg" id="band"></span></div>
   <div><span class="k">Size</span><span class="seg" id="size"></span></div>
 </div>
 <div class="tiles" id="tiles"></div>
 
 <div class="card">
   <h2>How is the network wired?</h2>
-  <p class="note">Two token streams through the same <span id="d-L"></span> MMDiT blocks. The data stream (blue) sees only the window and its frequency, and the frame registers (brown, one per f0-ordered source) read it alongside; no data or register token attends to the sources. Every block leaves its data and register keys and values in a cache, and the registers' final state goes through the frame head to the frame (μ, log σ): one <code>encode</code> per observation. The source stream (orange, in z = (x − μ) / σ) and the attention sinks (green) run <code>decode</code> per draw and per ODE step, attending jointly to their own tokens and the cached keys. Shapes are for the selected config.</p>
+  <p class="note">Four token streams go through the same <span id="d-L"></span> blocks, each with its own weights, and share one masked attention per block. The data (blue) and the frame registers (brown, one per source slot, by falling SNR) see only the window and its frequency, so they are computed once per observation. The sources (orange) and the attention sinks (green) also read the data and the registers, block by block, and are computed for every draw. The registers' final state becomes the frame (μ, log σ): the centre and half-width of each coordinate's 10–90% interval. The sources never see it; it only sets the scale of the flow's target. Shapes are for the selected config.</p>
   <div class="scroll"><div class="wide" id="p-dia"></div></div>
 </div>
 
 <div class="card">
   <h2>What shape is each tensor?</h2>
-  <p class="note">Every stage of one example's forward (batching is the caller's <code>vmap</code>). The cache is in the trainer's precision; FLOPs elsewhere on this page are counted in float32.</p>
+  <p class="note">Every stage of one example's forward (batching is the caller's <code>vmap</code>). Training runs the blocks in bfloat16; FLOPs on this page are counted in float32.</p>
   <div class="scroll" id="p-shapes"></div>
 </div>
 
 <div class="card">
   <h2>Where do the parameters live?</h2>
-  <p class="note">Share of the parameters by group, for every config (bar length is the share, the label the total). Backbone parameters are split by the stream they act on; <code>qk_gain</code> counts with the sources, and <code>frame_slot</code> and the frame head with the registers.</p>
+  <p class="note">Share of the parameters by group, per size (bar length is the share, the label the total). One network serves every subband, with as many slots as the subband with the most sources needs, so the parameters don't depend on the subband. Backbone parameters are split by the stream they act on; <code>qk_gain</code> counts with the sources, and <code>frame_slot</code> and the frame head with the registers.</p>
   <div class="legend" id="lg-par"></div>
   <div id="p-par"></div><div class="tip"></div>
 </div>
 
 <div class="card">
   <h2>What is one block made of?</h2>
-  <p class="note">Parameters and float32 FLOPs per forward of one middle block and of the last block, by stream and part. FLOPs are XLA's count of each part lowered alone; the attention core (scores, softmax, weighted sums, rotary turns, residual adds) is the block's total minus its projections, modulation and MLP. The last block drops the data stream's attention output, its MLP, and the sinks' updates: nothing reads them. The registers keep updating there, since the frame head reads them.</p>
+  <p class="note">Parameters and float32 FLOPs of one block, by stream and part, at one draw. FLOPs are XLA's count of each part lowered alone. The attention core (rotary turns, scores, softmax, weighted sums) of the data and registers is counted the same way; the sources' and sinks' is what the whole block holds beside all other parts, residual adds included. Every block is the same.</p>
   <div class="scroll" id="p-block"></div>
 </div>
 
 <div class="card">
   <h2>What does the module tree hold?</h2>
-  <p class="note">Every parameter leaf of the selected config, as <code>eqx</code> holds it. Stacked blocks carry a leading axis of <code>num_blocks − 1</code>. <span class="mu">M</span>: Muon takes it; the rest is AdamW.</p>
+  <p class="note">Every parameter leaf of the selected config, as <code>eqx</code> holds it. The blocks are stacked: their leaves carry a leading axis of <code>num_blocks</code>. <span class="mu">M</span>: Muon takes it; the rest is AdamW.</p>
   <div class="tree" id="p-tree"></div>
 </div>
 
 <div class="card">
   <h2>How does the compute of a forward scale?</h2>
-  <p class="note">Matmul FLOPs of one <code>encode</code> (per observation) and one <code>decode</code> (per draw and network call), from the jaxpr walk; the log axis spans all ten configs. Hover for XLA's count.</p>
+  <p class="note">Matmul FLOPs of one forward, from the jaxpr walk at 1 and at 2 draws of the same observation: what the second draw adds is the cost per draw, the rest the cost per observation. The log axis spans all 25 configs. Hover for XLA's count.</p>
   <div class="legend" id="lg-scale"></div>
   <div id="p-scale"></div><div class="tip"></div>
 </div>
 
 <div class="card">
   <h2>What does sampling and training cost?</h2>
-  <p class="note">Matmul FLOPs from the jaxpr walk of <code>sample_posterior</code> (one observation with 1 and with 2 draws, so the per-draw and per-observation parts separate) and of the training objective and its gradient for one observation of <code>draws</code> samples. The midpoint sampler makes 2 network calls per ODE step, all vmapped over the draws. The draws share <code>t</code>, so <code>c_mlp</code> and every adaLN modulation run once per call for all draws: that part lands in the per-observation cost beside the encode, and a draw costs fewer than one decode per call.</p>
+  <p class="note">Matmul FLOPs from the jaxpr walk of the training objective and its gradient, for one observation and its draws, and of <code>sample_posterior</code> for one observation. The sampler takes Heun steps of 2 network calls after one call for the frame. Every call computes the data and registers again, once for the whole chunk of draws that share it; the draws also share <code>t</code>, so their modulation is computed once per call.</p>
   <div class="scroll" id="p-cost"></div>
 </div>
 
@@ -315,14 +297,13 @@ const D = __DATA__;
 const SIZES = ["XS", "S", "B", "L", "XL"];
 const GROUPS = D.groups;
 const COLORS = ["var(--c1)", "var(--c5)", "var(--c4)", "var(--c7)", "var(--c2)", "var(--c3)", "var(--c8)", "var(--c6)"];
-const S = {band: "full", size: "B"};
+const S = {band: "band3", size: "B"};
 const marks = {};
 const cfg = () => `${S.band}-${S.size}`;
 const R = () => D.records[cfg()];
 const esc = s => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 const fmtN = v => v >= 1e9 ? (v / 1e9).toFixed(v >= 1e10 ? 1 : 2) + "G" : v >= 1e6 ? (v / 1e6).toFixed(v >= 1e7 ? 1 : 2) + "M" : v >= 1e3 ? (v / 1e3).toFixed(v >= 1e4 ? 0 : 1) + "k" : String(Math.round(v));
 const fmtF = v => v >= 1e12 ? (v / 1e12).toFixed(2) + " TFLOP" : v >= 1e9 ? (v / 1e9).toFixed(v >= 1e10 ? 1 : 2) + " GFLOP" : v >= 1e6 ? (v / 1e6).toFixed(v >= 1e7 ? 0 : 1) + " MFLOP" : (v / 1e3).toFixed(0) + " kFLOP";
-const fmtB = v => v >= 2 ** 30 ? (v / 2 ** 30).toFixed(2) + " GiB" : v >= 2 ** 20 ? (v / 2 ** 20).toFixed(2) + " MiB" : (v / 1024).toFixed(0) + " KiB";
 const pct = v => (100 * v).toFixed(v >= 0.1 ? 0 : 1) + "%";
 const shp = a => "[" + a.join(", ") + "]";
 const stage = name => R().stages.find(s => s.name === name);
@@ -333,7 +314,7 @@ function seg(id, items, key) {
   marks[key] = () => host.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === S[key])));
   host.querySelectorAll("button").forEach(b => b.addEventListener("click", () => { S[key] = b.dataset.v; schedule(); }));
 }
-seg("band", [["narrow", "narrow"], ["full", "full"]], "band");
+seg("band", [1, 2, 3, 4, 5].map(b => [`band${b}`, String(b)]), "band");
 seg("size", SIZES.map(s => [s, s]), "size");
 function pick(c) { const [b, s] = c.split("-"); S.band = b; S.size = s; schedule(); }
 document.addEventListener("click", e => { const t = e.target.closest("[data-cfg]"); if (t) pick(t.dataset.cfg); });
@@ -354,9 +335,9 @@ function tiles() {
     ["Parameters", fmtN(p.total), `${pct(p.optim.Muon / p.total)} on Muon`],
     ["Tokens", `${r.data_tokens} + ${r.sources} + ${r.sinks}`, `data (${r.window_bins} bins / ${r.patch}) + sources + sinks; ${r.sources} registers`],
     ["Width × blocks", `${r.hidden_dim} × ${r.num_blocks}`, `${r.num_heads} heads of ${r.head_dim}`],
-    ["Encode", fmtF(f.matmul.encode), "matmul, once per observation"],
-    ["Decode", fmtF(f.matmul.decode), "matmul, per draw and network call"],
-    ["Data cache", fmtB(r.cache_bytes), `keys + values per observation, ${stage("cache").dtype}`],
+    ["Per observation", fmtF(f.observation), "data and registers, one forward"],
+    ["Per draw", fmtF(f.draw), "sources and sinks, one forward"],
+    ["Training", fmtF(f.train_grad), `gradient on one observation, ${r.draws} draws`],
   ];
   document.getElementById("tiles").innerHTML = items.map(([k, v, d]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="d">${d}</div></div>`).join("");
 }
@@ -368,68 +349,58 @@ function diagram() {
   const box = (x, y, w, h, title, sub, cls = "") => `<rect class="box ${cls}" x="${x}" y="${y}" width="${w}" height="${h}" rx="7"/>` +
     `<text class="t" x="${x + 10}" y="${y + 18}">${title}</text>` + (sub ? `<text class="s" x="${x + 10}" y="${y + 34}">${esc(sub)}</text>` : "");
   const arr = (x1, y1, x2, y2, cls = "") => `<path class="arrow ${cls}" d="M${x1},${y1} L${x2},${y2}" marker-end="url(#ah)"/>`;
-  const path = (d, cls = "") => `<path class="arrow ${cls}" d="${d}" marker-end="url(#ah)"/>`;
-  const keys = 2 * r.sources + r.sinks + r.data_tokens;
-  const svg = `<svg class="dia" viewBox="0 0 960 640" role="img" aria-label="LisaFlow architecture diagram">
+  const svg = `<svg class="dia" viewBox="0 0 960 590" role="img" aria-label="LisaFlow architecture diagram">
 <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/></marker></defs>
-<text class="t" x="20" y="20">encode: once per observation</text>
-<text class="t" x="520" y="20">decode: per draw, per network call</text>
-${box(20, 36, 300, 44, "window y", st("y") + "  (A, E, T; re, im)")}
-${arr(170, 80, 170, 100, "data")}
-${box(20, 100, 300, 44, "STFT tokens", st("stft") + "  asinh|z|, phase")}
-${arr(170, 144, 170, 164, "data")}
-${box(20, 164, 300, 58, "y_embed (linear) + y_mlp(f)", st("stft") + " → " + st("tokens_y"))}
-<text class="s" x="30" y="214">y_mlp: features of each token's lowest, highest f</text>
-${box(340, 36, 150, 58, "f_mlp(window f)", st("c_f") + " → [" + r.hidden_dim + "]")}
-<text class="s" x="350" y="86">c_f</text>
-${box(340, 120, 150, 58, "c_mlp(t, log(1−t))", "")}
-<text class="s" x="350" y="154">${st("c")} → [${r.hidden_dim}]</text>
-<text class="s" x="350" y="170">c = c_mlp + f_mlp</text>
-${arr(170, 222, 170, 250, "data")}
-<rect class="box" x="20" y="250" width="300" height="200" rx="7" style="stroke: var(--c1)"/>
-<text class="t" x="30" y="270">${L} blocks, data + register streams</text>
-<text x="30" y="292">adaLN(c_f) → q, k, v (rms, qk gain, RoPE)</text>
-<text x="30" y="310">one softmax over ${r.data_tokens} data + ${r.sources} register keys</text>
-<text x="30" y="328">registers unrotated; adaLN(c_f) → SwiGLU MLP (2×)</text>
-<text class="s" x="30" y="352">data ${st("tokens_y")}, registers ${st("registers")}</text>
-<text x="30" y="380">each block leaves its k, v (data, then registers)</text>
-<text x="30" y="398">(last block: data stops, registers update)</text>
-${box(340, 268, 150, 58, "registers", st("registers"))}
-<text class="s" x="350" y="318">c_f + frame_slot</text>
-${arr(340, 297, 322, 297, "reg")}
-${box(20, 480, 180, 58, "data + register cache", st("cache") + " × 2")}
-<text class="s" x="30" y="530">${stage("cache").dtype}, ${fmtB(r.cache_bytes)} per observation</text>
-${arr(110, 450, 110, 480, "data")}
-${path("M200,509 C 420,509 420,350 520,350", "data")}
-${path("M490,65 C 400,65 400,260 320,260", "cond")}
-${path("M490,149 C 505,149 505,300 520,300", "cond")}
-${arr(270, 450, 270, 570, "reg")}
-${box(20, 570, 470, 58, "frame head: frame_modulation(c_f) → frame_unembed", "")}
-<text class="s" x="30" y="612">${st("registers")} → delta ${st("delta")} → frame (μ, log σ) ${st("frame")}</text>
-${path("M490,599 C 515,599 505,430 520,430", "reg")}
-${box(520, 36, 200, 44, "sources z", st("z") + "  x = μ + σ z")}
-${box(740, 36, 200, 44, "sinks", st("sinks") + "  c + s_slot")}
-${arr(620, 80, 620, 100, "src")}
-${box(520, 100, 200, 58, "x_embed (linear)", st("features_x") + " → " + st("tokens_x"))}
-<text class="s" x="530" y="150">+ f0_mlp ${st("f0_x")}, f0 in Hz</text>
-${arr(620, 158, 620, 178, "src")}
-${box(520, 178, 200, 44, "source tokens", st("tokens_x"))}
-${arr(620, 222, 620, 250, "src")}
-${arr(840, 80, 840, 250, "sink")}
-<rect class="box" x="520" y="250" width="420" height="200" rx="7" style="stroke: var(--c2)"/>
-<text class="t" x="530" y="270">${L} blocks, sources + sinks</text>
-<text x="530" y="292">adaLN(c) per stream → q, k, v</text>
-<text x="530" y="310">one softmax over ${keys} keys: ${r.sources} sources + ${r.sinks} sinks,</text>
-<text x="530" y="326">${r.data_tokens} cached data + ${r.sources} cached registers</text>
-<text x="530" y="344">absolute RoPE at f0 (sources) and token centres (data)</text>
-<text x="530" y="360">sinks and registers unrotated; adaLN(c) → SwiGLU MLP</text>
-<text class="s" x="530" y="384">sources ${st("tokens_x")}, sinks ${st("sinks")}</text>
-<text x="530" y="404">(last block: sinks give keys only)</text>
-${arr(620, 450, 620, 480, "src")}
-${box(520, 480, 200, 58, "x_modulation(c) → x_unembed", "")}
-<text class="s" x="530" y="530">SwiGLU head, [${r.hidden_dim}] → [${stage("out").shape[1]}]</text>
-${arr(720, 509, 750, 509, "src")}
-${box(750, 480, 190, 58, "m, log s of z₁", st("out"))}
+<text class="t" x="20" y="20">once per observation</text>
+<text class="t" x="500" y="20">once per draw</text>
+${box(20, 36, 240, 44, "window y", st("y") + " A, E, T; re, im")}
+${arr(140, 80, 140, 100, "data")}
+${box(20, 100, 240, 44, "STFT tokens", st("stft") + " asinh|z|, phase")}
+${arr(140, 144, 140, 164, "data")}
+${box(20, 164, 240, 58, "y_embed + band_mlp(token f)", "→ data " + st("tokens_y"))}
+<text class="s" x="30" y="214">lowest and highest f of the token</text>
+${box(280, 36, 180, 58, "band_mlp(window f)", st("band") + " → c_f [" + r.hidden_dim + "]")}
+${arr(370, 94, 370, 164, "cond")}
+${box(280, 164, 180, 58, "registers", st("registers"))}
+<text class="s" x="290" y="214">c_f + slot</text>
+${arr(140, 222, 140, 262, "data")}
+${arr(370, 222, 370, 262, "reg")}
+${box(500, 36, 230, 58, "noisy point xt", st("xt") + ", guess x of x1")}
+<text class="s" x="510" y="86">+ harmonics of the phases</text>
+${arr(615, 94, 615, 164, "src")}
+${box(500, 164, 230, 58, "x_embed + f0_mlp + slot", st("features_x") + " → " + st("tokens_x"))}
+<text class="s" x="510" y="214">f0 features ${st("f0_x")}</text>
+${box(750, 36, 190, 58, "c_mlp(t, log(1−t))", st("time") + " → [" + r.hidden_dim + "]")}
+<text class="s" x="760" y="86">c = c_mlp + c_f</text>
+${arr(845, 94, 845, 164, "cond")}
+${box(750, 164, 190, 58, "sinks", st("sinks"))}
+<text class="s" x="760" y="214">c + sink_slot</text>
+${arr(615, 222, 615, 262, "src")}
+${arr(845, 222, 845, 262, "sink")}
+<rect class="box" x="20" y="262" width="920" height="170" rx="7"/>
+<text class="t" x="30" y="282">${L} blocks, own weights per stream</text>
+<rect class="box data" x="36" y="296" width="424" height="122" rx="7"/>
+<text class="t" x="48" y="316">data and registers</text>
+<text x="48" y="336">adaLN(c_f) → q, k, v (normalised q, k; gain on q)</text>
+<text x="48" y="354">one softmax over ${stage("keys_y").shape[0]} keys: ${r.data_tokens} data + ${r.sources} registers</text>
+<text x="48" y="372">RoPE at the tokens' centre f; registers don't turn</text>
+<text x="48" y="390">adaLN(c_f) → SwiGLU MLP (2×)</text>
+<rect class="box src" x="500" y="296" width="424" height="122" rx="7"/>
+<text class="t" x="512" y="316">sources and sinks</text>
+<text x="512" y="336">adaLN(c) → q, k, v</text>
+<text x="512" y="354">one softmax over ${stage("keys_x").shape[0]} keys: ${r.sources} sources + ${r.sinks} sinks,</text>
+<text x="512" y="372">${r.data_tokens} data + ${r.sources} registers of the same block</text>
+<text x="512" y="390">RoPE at the guess's f0; sinks don't turn</text>
+<text x="512" y="408">adaLN(c) → SwiGLU MLP (2×)</text>
+${arr(460, 357, 498, 357, "data")}
+${arr(370, 432, 370, 462, "reg")}
+${arr(615, 432, 615, 462, "src")}
+${box(20, 462, 440, 44, "frame_modulation(c_f) → frame_unembed", "registers " + st("registers") + " → delta " + st("delta"))}
+${arr(240, 506, 240, 530, "reg")}
+${box(20, 530, 440, 44, "frame (μ, log σ)", st("frame") + "  scales the target, never read by the sources")}
+${box(500, 462, 230, 44, "x_modulation(c) → x_unembed", "SwiGLU head, zero at init")}
+${arr(615, 506, 615, 530, "src")}
+${box(500, 530, 230, 44, "mean m of the target", st("m"))}
 </svg>`;
   document.getElementById("p-dia").innerHTML = svg;
 }
@@ -444,7 +415,7 @@ function paramChart() {
   const host = document.getElementById("p-par"), card = host.closest(".card");
   document.getElementById("lg-par").innerHTML = GROUPS.map(([g, name], i) => `<span><i style="background:${COLORS[i]}"></i>${name}</span>`).join("");
   const W = Math.max(host.clientWidth, 320), left = 76, right = 64, rowH = 26, top = 4;
-  const configs = D.configs.filter(c => D.records[c]);
+  const configs = D.configs.filter(c => D.records[c] && c.startsWith(S.band + "-"));
   const w = W - left - right;
   let s = `<svg viewBox="0 0 ${W} ${top + rowH * configs.length + 22}">`;
   configs.forEach((c, j) => {
@@ -472,36 +443,27 @@ function paramChart() {
 
 function blockTable() {
   const r = R(), pb = r.params.per_block, fb = r.flops.block;
-  const KINDS = [["modulation", "adaLN modulation", "modulation"], ["qkv", "q, k, v projections", "attention"], ["core", "attention core + residuals", null], ["out", "out projection", null], ["mlp", "SwiGLU MLP", "mlp"]];
-  const streams = [["data", "data (encode)"], ["registers", "registers (encode)"], ["sources", "sources (decode)"], ["sinks", "sinks (decode)"]];
-  let rows = "";
-  const tot = {middle: {p: 0, f: 0}, last: {p: 0, f: 0}};
-  for (const [s, sname] of streams) {
+  const KINDS = [["modulation", "adaLN modulation", "modulation"], ["qkv", "q, k, v projections", "attention"], ["core", "", null], ["out", "out projection", null], ["mlp", "SwiGLU MLP", "mlp"]];
+  const CORE = {data: "attention core (data and registers, one softmax)", sources: "attention core (sources and sinks, one softmax) + residuals"};
+  let rows = "", params = 0, flops = 0;
+  for (const s of ["data", "registers", "sources", "sinks"]) {
     for (const [k, kname, pk] of KINDS) {
-      if (k === "core" && (s === "sinks" || s === "registers")) continue;
-      const cells = ["blocks", "last"].map(w => {
-        const where = w === "blocks" ? "middle" : "last";
-        const par = pk === null ? null : (pk === "attention" ? ((pb[w][s] || {}).attention || 0) + (s === "sources" ? ((pb[w][s] || {})["qk gain"] || 0) : 0) : ((pb[w][s] || {})[pk] || 0));
-        const fl = fb[where][s][k];
-        if (par) tot[where].p += par;
-        tot[where].f += fl;
-        return `<td>${par === null ? "<small>in qkv</small>" : par ? fmtN(par) : "—"}</td><td>${fl > 0 ? fmtF(fl) : "—"}</td>`;
-      }).join("");
-      const label = k === "core" ? (s === "data" ? "attention core + residuals (data and registers, one softmax)" : "attention core + residuals (sources and sinks, one softmax)") : kname;
-      rows += `<tr><td>${sname}</td><td class="l">${label}</td>${cells}</tr>`;
+      if (k === "core" && !CORE[s]) continue;
+      const weights = pk === null ? null : (pb[s][pk] || 0) + (s === "sources" && k === "qkv" ? pb[s]["qk gain"] : 0);
+      params += weights || 0; flops += fb[s][k];
+      rows += `<tr><td>${s}</td><td class="l">${CORE[s] && k === "core" ? CORE[s] : kname}</td><td>${k === "core" ? "—" : weights === null ? "<small>in q, k, v</small>" : fmtN(weights)}</td><td>${fmtF(fb[s][k])}</td></tr>`;
     }
   }
-  rows += `<tr><td><b>block</b></td><td></td><td><b>${fmtN(tot.middle.p)}</b></td><td><b>${fmtF(tot.middle.f)}</b></td><td><b>${fmtN(tot.last.p)}</b></td><td><b>${fmtF(tot.last.f)}</b></td></tr>`;
+  rows += `<tr><td><b>block</b></td><td></td><td><b>${fmtN(params)}</b></td><td><b>${fmtF(flops)}</b></td></tr>`;
   const e = r.flops.embed, f = r.flops;
-  const outside = [["stft tokens", e.stft, "encode"], ["y_embed + y_mlp", e.y_embed + e.y_mlp, "encode"], ["f_mlp", e.f_mlp, "encode and decode"], ["frame_modulation + frame_unembed", e.frame_modulation + e.frame_unembed, "encode"], ["c_mlp", e.c_mlp, "decode"], ["x_embed + f0_mlp", e.x_embed + e.f0_mlp, "decode"], ["x_modulation + x_unembed", e.x_modulation + e.x_unembed, "decode"]];
-  const orows = outside.map(([n, v, w]) => `<tr><td class="l">${n}</td><td>${w}</td><td>${fmtF(v)}</td></tr>`).join("");
-  const enc = f.encode, dec = f.decode;
+  const NAMES = {stft: "STFT tokens", y_embed: "y_embed", band_mlp: "band_mlp (tokens and window)", frame_modulation: "frame_modulation", frame_unembed: "frame_unembed", c_mlp: "c_mlp", x_embed: "x_embed", f0_mlp: "f0_mlp", x_modulation: "x_modulation", x_unembed: "x_unembed"};
+  const outside = Object.entries(NAMES).map(([k, n], i) => `<tr><td class="l">${n}</td><td>${i < 5 ? "observation" : "draw"}</td><td>${fmtF(e[k])}</td></tr>`).join("");
   document.getElementById("p-block").innerHTML =
-    `<table class="t"><tr><th>stream</th><th class="l">part</th><th>params / middle block</th><th>FLOPs</th><th>params, last block</th><th>FLOPs</th></tr>${rows}</table>` +
-    `<p class="note" style="margin-top:14px">Outside the blocks (XLA FLOPs per call):</p>` +
-    `<table class="t"><tr><th class="l">part</th><th>runs in</th><th>FLOPs</th></tr>${orows}</table>` +
-    `<p class="note" style="margin-top:12px">Summed with ${r.num_blocks - 1} middle blocks and the last: encode ${fmtF(enc.total)} (${pct(enc.blocks / enc.total)} in blocks), decode ${fmtF(dec.total)} (${pct(dec.blocks / dec.total)} in blocks). The scan-aware matmul walk gives ${fmtF(f.matmul.encode)} and ${fmtF(f.matmul.decode)}; XLA's own count of the whole jitted encode and decode is ${fmtF(f.xla_whole.encode)} and ${fmtF(f.xla_whole.decode)} (a scanned block body counts once there). One middle block: XLA / matmul = ${f.block_check.middle.encode.toFixed(3)} (encode), ${f.block_check.middle.decode.toFixed(3)} (decode).</p>` +
-    `<p class="note">The last block still holds the data and sink streams' queries and attention gates, which nothing reads: ${fmtN(r.params.unread)} parameters (${pct(r.params.unread / r.params.total)} of the network) with zero gradient.</p>`;
+    `<table class="t"><tr><th>stream</th><th class="l">part</th><th>params / block</th><th>FLOPs</th></tr>${rows}</table>` +
+    `<p class="note" style="margin-top:14px">Outside the blocks (XLA FLOPs):</p>` +
+    `<table class="t"><tr><th class="l">part</th><th>once per</th><th>FLOPs</th></tr>${outside}</table>` +
+    `<p class="note" style="margin-top:12px">Summed over ${r.num_blocks} blocks: ${fmtF(f.parts.observation)} per observation and ${fmtF(f.parts.draw)} per draw. The matmul walk, which leaves out elementwise work, gives ${fmtF(f.observation)} and ${fmtF(f.draw)}. One block: XLA / matmul = ${f.block_check.toFixed(3)}.</p>` +
+    `<p class="note">Nothing reads the data and the sinks after the last block, so what it does to them has no gradient: ${fmtN(r.params.unread)} parameters (${pct(r.params.unread / r.params.total)} of the network).</p>`;
 }
 
 function treeView() {
@@ -519,10 +481,10 @@ function treeView() {
 
 function scaleChart() {
   const host = document.getElementById("p-scale"), card = host.closest(".card");
-  const series = [["encode", "encode (per observation)", "var(--c1)"], ["decode", "decode (per call)", "var(--c2)"]];
+  const series = [["observation", "per observation", "var(--c1)"], ["draw", "per draw", "var(--c2)"]];
   document.getElementById("lg-scale").innerHTML = series.map(([, n, c]) => `<span><i style="background:${c};border-radius:50%"></i>${n}</span>`).join("");
   const configs = D.configs.filter(c => D.records[c]);
-  const vals = configs.flatMap(c => series.map(([k]) => D.records[c].flops.matmul[k]));
+  const vals = configs.flatMap(c => series.map(([k]) => D.records[c].flops[k]));
   const lo = Math.floor(Math.log10(Math.min(...vals))), hi = Math.ceil(Math.log10(Math.max(...vals)));
   const W = Math.max(host.clientWidth, 320), left = 76, right = 16, rowH = 26, top = 4;
   const w = W - left - right, X = v => left + (Math.log10(v) - lo) / (hi - lo) * w;
@@ -532,10 +494,10 @@ function scaleChart() {
     s += `<text x="${X(10 ** k)}" y="${top + rowH * configs.length + 14}" text-anchor="middle">${fmtF(10 ** k).replace(" ", "")}</text>`;
   }
   configs.forEach((c, j) => {
-    const m = D.records[c].flops.matmul, y = top + j * rowH + rowH / 2;
+    const m = D.records[c].flops, y = top + j * rowH + rowH / 2;
     s += `<g data-cfg="${c}"><rect x="0" y="${y - rowH / 2}" width="${W}" height="${rowH}" fill="transparent"/>`;
     s += `<text x="${left - 8}" y="${y + 4}" text-anchor="end" class="${c === cfg() ? "ink" : "lbl"}" style="${c === cfg() ? "font-weight:600" : ""}">${c}</text>`;
-    s += `<line x1="${X(m.decode)}" x2="${X(m.encode)}" y1="${y}" y2="${y}" stroke="var(--axis)" stroke-width="2"/>`;
+    s += `<line x1="${X(m.draw)}" x2="${X(m.observation)}" y1="${y}" y2="${y}" stroke="var(--axis)" stroke-width="2"/>`;
     series.forEach(([k, , col]) => { s += `<circle cx="${X(m[k])}" cy="${y}" r="5" fill="${col}" stroke="var(--surface)" stroke-width="2"/>`; });
     s += `</g>`;
   });
@@ -543,7 +505,7 @@ function scaleChart() {
   host.querySelectorAll("[data-cfg]").forEach(g => {
     g.addEventListener("mousemove", ev => {
       const c = g.dataset.cfg, f = D.records[c].flops;
-      tip(card, `<b>${c}</b><br>encode ${fmtF(f.matmul.encode)} matmul · ${fmtF(f.encode.total)} XLA parts<br>decode ${fmtF(f.matmul.decode)} matmul · ${fmtF(f.decode.total)} XLA parts<br>encode = ${(f.matmul.encode / f.matmul.decode).toFixed(1)} decodes`, ev);
+      tip(card, `<b>${c}</b><br>per observation ${fmtF(f.observation)} matmul · ${fmtF(f.parts.observation)} XLA parts<br>per draw ${fmtF(f.draw)} matmul · ${fmtF(f.parts.draw)} XLA parts<br>one observation = ${(f.observation / f.draw).toFixed(1)} draws`, ev);
     });
     g.addEventListener("mouseleave", () => tip(card, null));
   });
@@ -551,13 +513,13 @@ function scaleChart() {
 
 function costTable() {
   const configs = D.configs.filter(c => D.records[c]);
-  const head = `<tr><th>config</th><th>encode</th><th>decode</th><th>encode ÷ decode</th><th>sampler / obs</th><th>of which shared adaLN</th><th>sampler / draw</th><th>in decodes (of calls)</th><th>/ ODE step</th><th>train fwd / obs</th><th>train grad / obs</th><th>encode share of train fwd</th></tr>`;
-  const rows = configs.map(c => {
-    const r = D.records[c], m = r.flops.matmul, s = r.flops.sampler;
-    return `<tr data-cfg="${c}" class="${c === cfg() ? "sel" : ""}"><td>${c}</td><td>${fmtF(m.encode)}</td><td>${fmtF(m.decode)}</td><td>${(m.encode / m.decode).toFixed(1)}</td><td>${fmtF(s.per_observation)}</td><td>${fmtF(s.shared_conditioning)}</td><td>${fmtF(s.per_draw)}</td><td>${s.decodes_per_draw.toFixed(1)} <small>(${s.calls})</small></td><td>${fmtF(s.per_step)}</td><td>${fmtF(m.train_forward)}</td><td>${fmtF(m.train_grad)}</td><td>${pct(m.encode / m.train_forward)}</td></tr>`;
-  }).join("");
   const r = R();
-  document.getElementById("p-cost").innerHTML = `<table class="t">${head}${rows}</table><p class="note" style="margin-top:10px">${r.ode_steps} ODE steps (the sampler's default); training draws ${r.draws} samples per observation. The gradient includes the recomputation of the checkpointed (remat) blocks.</p>`;
+  const head = `<tr><th>config</th><th>observation</th><th>draw</th><th>observation ÷ draw</th><th>train forward</th><th>of it data</th><th>train gradient</th><th>÷ forward</th><th>${r.posterior_draws} posterior draws</th><th>of it shared</th></tr>`;
+  const rows = configs.map(c => {
+    const f = D.records[c].flops, s = f.sampler;
+    return `<tr data-cfg="${c}" class="${c === cfg() ? "sel" : ""}"><td>${c}</td><td>${fmtF(f.observation)}</td><td>${fmtF(f.draw)}</td><td>${(f.observation / f.draw).toFixed(1)}</td><td>${fmtF(f.train_forward)}</td><td>${pct(f.observation / f.train_forward)}</td><td>${fmtF(f.train_grad)}</td><td>${(f.train_grad / f.train_forward).toFixed(1)}</td><td>${fmtF(s.total)}</td><td>${pct(s.shared_share)}</td></tr>`;
+  }).join("");
+  document.getElementById("p-cost").innerHTML = `<table class="t">${head}${rows}</table><p class="note" style="margin-top:10px">${r.flops.sampler.calls} network calls (${r.ode_steps} ODE steps), ${r.chunk} draws at a time; training takes ${r.draws} draws per observation. The gradient includes recomputing every block's forward pass in the backward pass.</p>`;
 }
 
 function render() {
@@ -571,7 +533,7 @@ function schedule() { if (pending) return; pending = true; requestAnimationFrame
 function readHash() {
   const h = new URLSearchParams(location.hash.slice(1));
   const [b, s] = (h.get("cfg") || "").split("-");
-  if (["narrow", "full"].includes(b) && SIZES.includes(s)) { S.band = b; S.size = s; }
+  if (D.records[`${b}-${s}`]) { S.band = b; S.size = s; }
 }
 addEventListener("resize", schedule);
 addEventListener("hashchange", () => { readHash(); schedule(); });
@@ -585,35 +547,34 @@ render();
 def means(data: dict) -> str:
     """The closing card's bullets, with numbers from the records."""
     rec = data["records"]
-    fb, nb, fxs, fxl = rec["full-B"], rec["narrow-B"], rec["full-XS"], rec["full-XL"]
-    m, mn = fb["flops"]["matmul"], nb["flops"]["matmul"]
-    g = fb["params"]["groups"]
-    s = fb["flops"]["sampler"]
-    y_share = lambda r: r["flops"]["embed"]["y_embed"] / r["flops"]["matmul"]["encode"]
-    ratio = lambda r: r["flops"]["matmul"]["encode"] / r["flops"]["matmul"]["decode"]
-    blk = fb["flops"]["block"]["middle"]["data"]
-    tot = fb["params"]["total"]
-    frame_head = lambda r: (r["flops"]["embed"]["frame_modulation"] + r["flops"]["embed"]["frame_unembed"]) / r["flops"]["matmul"]["encode"]
-    block_gap = max(abs(1 - r["flops"]["block_check"]["middle"][k]) for r in rec.values() for k in ("encode", "decode"))
+    at_b = [rec[f"band{band}-B"] for band in BANDS]
+    low, top = at_b[0], at_b[-1]
+    busiest = max(at_b, key=lambda r: r["sources"])
+    g, tot = busiest["params"]["groups"], busiest["params"]["total"]
+    span = lambda of, form: " / ".join(form(of(r["flops"])) for r in at_b)
+    embed_share = lambda r, *names: sum(r["flops"]["embed"][n] for n in names) / r["flops"]["observation"]
+    data_block = top["flops"]["block"]["data"]
+    weights = busiest["params"]["per_block"]["data"]
+    block_gap = max(abs(1 - r["flops"]["block_check"]) for r in rec.values())
+    total = lambda part: sum(part.values())
     items = [
-        f"<b>The encode outweighs a decode more on the full band.</b> One full-B encode costs {ratio(fb):.1f} decodes "
-        f"({ratio(fxs):.1f} at XS, {ratio(fxl):.1f} at XL); on the narrow band it is {ratio(nb):.1f} at B. "
-        f"In training the encode is {m['encode'] / m['train_forward']:.0%} of a full-B forward and {mn['encode'] / mn['train_forward']:.0%} of a narrow-B one.",
-        f"<b>The cache makes sampling cheap per draw.</b> A full-B draw costs {s['per_draw'] / 1e9:.1f} GFLOP over {s['calls']} network calls, "
-        f"against {s['per_observation'] / 1e9:.1f} GFLOP once per observation; past a few draws the encode no longer matters.",
-        f"<b>The data embedding is one linear map.</b> <code>y_embed</code> maps the {fb['stages'][1]['shape'][1]:,} STFT numbers of a token to D: "
-        f"{y_share(fb):.1%} of the full-B encode, {y_share(fxs):.1%} at XS.",
-        f"<b>The frame is nearly free.</b> The {fb['sources']} registers add {fb['sources']} tokens to a stream of {fb['data_tokens']}, and the frame head "
-        f"(<code>frame_modulation</code>, <code>frame_unembed</code>) is {frame_head(fb):.2%} of the full-B encode ({frame_head(nb):.2%} narrow-B), "
-        f"yet the register stream holds {g['registers'] / tot:.0%} of B's parameters: it has its own projections, MLP and modulation in every block.",
+        f"<b>The window sets the cost of an observation, the source count that of a draw.</b> At B, from subband 1 to 5, the data and registers cost {span(lambda f: f['observation'] / 1e9, '{:.2f}'.format)} GFLOP per observation "
+        f"and the sources and sinks {span(lambda f: f['draw'] / 1e9, '{:.2f}'.format)} GFLOP per draw. "
+        f"With {top['draws']} draws per observation, the data are {span(lambda f: f['observation'] / f['train_forward'], '{:.0%}'.format)} of the training forward.",
+        f"<b>The sampler has no cache.</b> Each of its {top['flops']['sampler']['calls']} network calls computes the data again, once for the {top['chunk']} draws that share it: "
+        f"{span(lambda f: f['sampler']['shared_share'], '{:.1%}'.format)} of the cost of {top['posterior_draws']:,} posterior draws, together with what else the draws share.",
+        f"<b>The data embedding is one linear map.</b> <code>y_embed</code> maps the {top['stages'][1]['shape'][1]:,} STFT numbers of a token to D: "
+        f"{embed_share(low, 'y_embed'):.2%} of an observation's cost in subband 1 and {embed_share(top, 'y_embed'):.2%} in subband 5.",
+        f"<b>The registers cost what their number does.</b> One per source, they are {busiest['sources']} tokens beside {busiest['data_tokens']} data tokens in {busiest['config'].split('-')[0].replace('band', 'subband ')} "
+        f"and {top['sources']} beside {top['data_tokens']} in subband 5. The frame head (<code>frame_modulation</code>, <code>frame_unembed</code>) is at most "
+        f"{max(embed_share(r, 'frame_modulation', 'frame_unembed') for r in at_b):.2%} of an observation's cost.",
         f"<b>Parameters split four ways, compute does not.</b> At B the data, register, source and sink streams hold "
-        f"{g['data'] / tot:.0%}, {g['registers'] / tot:.0%}, {g['sources'] / tot:.0%} and {g['sinks'] / tot:.0%} of the parameters "
-        f"({g['registers'] / tot:.1%} for the registers includes the frame head), "
-        f"so the {fb['sinks']} sink tokens carry as many weights as the {fb['data_tokens']} data tokens. "
-        f"Modulation is {nb['params']['per_block']['blocks']['data']['modulation'] / sum(nb['params']['per_block']['blocks']['data'].values()):.1%} of every block's weights "
-        f"but {blk['modulation'] / sum(blk.values()):.1%} of a full-B data block's FLOPs.",
-        f"<b>Matmuls are the compute.</b> XLA's count of a lone middle block is within {block_gap:.1%} of the matmul walk in every config, and the attention core (scores, softmax, weighted sums, residuals) "
-        f"is {blk['core'] / sum(blk.values()):.0%} of a full-B data block: the SwiGLU MLP ({blk['mlp'] / sum(blk.values()):.0%}) and projections dominate.",
+        f"{g['data'] / tot:.0%}, {g['registers'] / tot:.0%}, {g['sources'] / tot:.0%} and {g['sinks'] / tot:.0%} of the parameters, "
+        f"so the {top['sinks']} sink tokens carry as many weights as the data tokens. "
+        f"Modulation is {weights['modulation'] / total(weights):.1%} of every block's weights "
+        f"but {data_block['modulation'] / total(data_block):.1%} of the FLOPs of the data stream in subband 5.",
+        f"<b>Matmuls are the compute.</b> XLA's count of a lone block is within {block_gap:.1%} of the matmul walk in every config. The attention core (rotary turns, scores, softmax, weighted sums) "
+        f"is {data_block['core'] / total(data_block):.0%} of subband 5's data stream; the SwiGLU MLP ({data_block['mlp'] / total(data_block):.0%}) and the projections dominate.",
     ]
     return "<ul>" + "".join(f"<li>{i}</li>" for i in items) + "</ul>"
 

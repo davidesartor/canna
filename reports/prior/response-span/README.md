@@ -1,122 +1,84 @@
-# Response span: the R that keeps x of a source's above-noise power with probability y (2026-11-02, full-B up to 16 mHz)
+# Response span: how much SNR² each R loses (five subbands from 0.4 mHz)
+
+A source's signal is computed on R frequency bins centred on f₀. This report measures the share of SNR² that
+falls outside them, over the sources the data can see (SNR ≥ 7).
 
 ## Takeaways
 
-- **R = 128 keeps almost all of what the data see, 8× below the hard bound.**
-  - It keeps 99% of the above-noise power for 99% of the sources, and every above-noise bin for
-    99.9% of them. The hard bound is 2048 at the 16 mHz band top (1024 at the old 12 mHz top,
-    which autosizing used).
-  - full-B's `response_points` is now 128, and the sampler no longer cuts ḟ.
-  - 99.99% of the sources span at most 196 bins.
-- **Most visible sources are narrow.**
-  - The median source needs 18 bins for all its above-noise power.
-  - R = 32 keeps 99% of it for half the sources and R = 64 for 90%. Per f₀, R = 64 does so for 99%
-    of the sources up to 4.5 mHz.
-  - Only the top of the band needs more: 256 above 7.5 mHz (0.18% of the visible sources) and 512
-    above 12.4 mHz (0.011%).
-- **Leakage below the noise is gone, so x = 100% costs no more than 99%.**
-  - Past the response band, the sinc sidelobes sit under the noise. R(100%, y) equals R(99%, y) for
-    every y on the page.
-- **narrow-B's R = 64 loses nothing.** Below its 3 mHz top (90.6% of the visible sources), every
-  above-noise bin fits for 99.9% of them.
-- **1.18% of the prior's sources have a bin above the noise.**
-  - 0.70% reach SNR 7, so 41% of the visible sources stay below it. The faintest visible one has
-    SNR 1.6.
-- **A higher SNR cut widens the tail.** Brighter sources lift more sidelobes above the noise.
-  - Counting only SNR ≥ k, the sources `LisaGB.visible_snr = k` places training windows on (default
-    k = 7): R(99%, 99%) stays 128 for every k ≤ 20, and R(100%, 99.9%) is 128 up to k = 5, then 256 from k = 7.
-  - The median source's full width grows from 18 bins (off) to 26 at k = 7 and 42 at k = 20.
-- **A window of n sources needs little more than one.** Sources at the same f₀ have about the same
-  width, so the widest of n grows slowly with n. At k = 7 the 99% full width per f₀ bin goes from
-  46 to 50 bins (n = 1 to 16) at 2.3 mHz, 114 to 124 at 7 mHz and 370 to 478 in the top bin.
-- **The brute-force draw agrees** (on the 12 mHz band).
-  - 1,048,576 prior sources, with ḟ cut at 5σ, ran in 21 min (job 66136660), against 3 min here.
-  - 1.16% of them are visible, and their width quantiles match to 2 bins up to y = 99%. At 99.9%
-    they come 6–14 bins narrower (it cut ḟ), and every R(x, y) on the page is the same.
+| subband | f₀ [mHz] | R | SNR² lost at R | at R, blended range | at R/2 | share of the visible sources | catalogue sources that reach SNR 7 |
+|---|---|---|---|---|---|---|---|
+| 1 | 0.4–0.76 | 16 | 5.565 ± 0.008% | 6.821 ± 0.006% | 40.73 ± 0.01% | 0.01202 ± 0.00004% | 4.63e-4 ± 0.02e-4% |
+| 2 | 0.76–1.6 | 32 | 0.988 ± 0.002% | 1.325 ± 0.002% | 25.49 ± 0.01% | 21.11 ± 0.02% | 2.289 ± 0.004% |
+| 3 | 1.6–3.1 | 64 | 0.3796 ± 0.0005% | 0.3875 ± 0.0006% | 16.64 ± 0.01% | 64.55 ± 0.02% | 48.66 ± 0.05% |
+| 4 | 3.1–7.5 | 128 | 0.1910 ± 0.0002% | 0.1897 ± 0.0002% | 22.99 ± 0.01% | 14.011 ± 0.007% | 95.12 ± 0.01% |
+| 5 | 7.5–16 | 256 | 1.12 ± 0.01% | 0.197 ± 0.002% | 32.82 ± 0.01% | 0.3161 ± 0.0001% | 99.628 ± 0.002% |
 
-## The question
+The loss is its 99% quantile over the visible sources. The blended range is where a subband's window centres are
+drawn from: 10% past each inner edge. The errors are sampling errors; float32 and the 4096-point reference add up
+to 2% of a loss (of its value, not percentage points).
 
-Autosizing gave every full-B source R = `response_points` = 1024 bins, the next power of two above
-`response_span` of the fastest chirp the sampler then allowed (ḟ cut 5σ above its mean) at the top of
-f0. That is a hard bound, and it exists only because of the cut. The draws here do not cut ḟ.
-The fuzzy bound R(x, y) is the smallest power of two such that a single source,
-drawn from the prior, keeps at least a share x of its **above-noise power** inside its R bins with
-probability y.
-
-- A bin's signal power is p = 2|h|²/(S_n·T/2) per A, E, T channel, in units where it sums to SNR².
-  The noise there has expected power 2.
-- A source's above-noise power is Σ max(p − 2, 0) over bins and channels. Power the noise buries,
-  such as far sinc sidelobes, does not count. So x = 100% is finite: the outermost bin above the
-  noise.
-- Sources with no above-noise power are invisible to the data and do not count: y is over the
-  sources that have some.
+- **R meets the 2% target in subbands 2 to 5, and half of it never does.** The target is at most 2% of SNR²
+  lost for 99% of the visible sources.
+- **Subband 1 misses the target.** It would need R = 32. The loss there is the leakage of an untapered
+  observation (median 3.9%), and the subband holds 0.012% of the visible sources, so R stays 16.
+- **R must grow with f₀.** R = 128 meets the target over all visible sources together, but the top subband
+  alone needs 256.
+- **Blending does not change which R passes.** The wider ranges lose more in subbands 1 to 3 (subband 2 reaches
+  1.33%, still under 2%), about the same in subband 4, and much less in subband 5, where sources from below
+  7.5 mHz outnumber its own.
+- **Few sources are visible at all.** 0.6872 ± 0.0008% of the catalogue reaches SNR 7.
 
 ## What the page shows
 
-[response-span.html](response-span.html), hand-written JS like the other prior pages (light/dark,
-hash state `#k=…&n=…`). Single problem, `full-B`. One slider sets the SNR cut k ∈ {off, 1, …, 20}; the
-tiles above the cards (counted share, R(99%, 99%), R(100%, 99.9%), R in use and the hard bound)
-follow it.
-- **SNR ≥ k** counts only the sources that also reach SNR k; off counts every source above the noise.
-  Both cards follow it. `LisaGB.visible_snr = k` (default 7) centres training windows by about the
-  prior's f₀ times P(SNR ≥ k | f₀): the counted sources' curve, which the page weights to. The sources
-  in those windows stay the catalogue's, so fainter ones occur too; they are narrower, so at each f₀
-  the R shown still holds them. The dashed curve is the catalogue's f₀ (`sample_f`).
+[response-span.html](response-span.html), hand-written JS with a subband picker (hash state `#band=band3`, or
+all of them). Hovering gives each number with its standard error.
 
-- **How much of a source's above-noise power does each R keep?** One line per R on nines axes,
-  −log₁₀(1 − x) against −log₁₀(1 − y), with x = 100% as the last point. Only the first R that keeps
-  everything is drawn; R in use is bold.
-- **How many bins does a source need at each f₀?** The weighted density of the counted sources in
-  (log f₀, log full width), with contours holding 50/90/99% of them, against `response_span` at the
-  old 5σ ḟ ceiling (the hard bound), the R in use, and narrow-B's R and f₀ top. Widths come in even
-  bins, so each is spread uniformly over its step before a one-cell smoothing. The tooltip gives the
-  50–99.9% width quantiles per f₀ bin.
-  - Its own slider shows the widest of n ∈ {1, 2, 4, 8, 16} sources at the same f₀ instead: per f₀
-    column the width CDF is raised to the n before smoothing, and the tooltip's y-quantile becomes the
-    single source's y^(1/n)-quantile. A window of n sources fits R when its widest does.
-  - Below it, on the same f₀ axis, the share of sources per bin: the prior's f₀ marginal in the band
-    (the catalogue) and that of the counted sources (where `visible_snr = k` centres training windows)
-    (peaks 0.23 vs 1.6 mHz with the cut off).
-- **What this means:** the takeaways, computed from the data, and how each quantity is measured.
+- **How much SNR² does each R lose?** The share of the picked subband's visible sources that lose more than x.
+- **Which R does each f₀ need?** The 99% loss per f₀ bin, one line per R, and where the sources lie.
+- **The five subbands:** the table above, with median, 99.9% and the smallest R.
+- **What this means**, and how each quantity is measured.
 
 ## Method
 
-- `scripts/draw_span.py` runs on CPU under Slurm (`scripts/span.sbatch`, 5 min; job 66525776 at
-  `2643615` with `src/` dirty (16 mHz full band, narrow from 1 mHz)).
-  - It draws 65536 sources of `config.load("full-B")` from `jr.split(jr.key(0), 65536)`. Each draw
-    has log f0 uniform over the band, weighted back to the catalogue's f0 marginal, so the visible top
-    of the band gets as many sources as the bottom. ḟ, sky and orientation follow the prior, with ḟ
-    uncut.
-  - Each source's response comes from a 4096-point jaxgb reference at A = 1 (4× the hard bound, with
-    ι → π/2 − ι as in `source_segments`), A, E and T.
-  - The response is linear in A, so A is integrated out. Given (f0, ḟ), log₁₀ A is Gaussian. A source
-    has a bin above the noise iff A² · max power > 2, so the prior share of A that makes it seen is
-    closed form. 16 stratified draws of A inside that share then carry the rest.
-  - jaxgb centres an n-point response on rint(f0·T), so an R-point response holds the bins
-    [rint(f0·T) − R/2, rint(f0·T) + R/2). Per A draw the script records the above-noise share each R
-    in 4…2048 loses, and the x-width: the narrowest such centred band holding x, for
-    x = 50, 90, 99, 99.9, 100%.
-- `scripts/build_page.py` builds the page (numpy + hand-written JS, data inlined). A draw's weight is
-  its f0 weight × the seen share of A / 16; SNR ≥ k keeps the draws at A · SNR(A = 1) ≥ k, which
-  stays unbiased since the A draws are stratified. Quantiles are the weighted inverted CDF. An f0 bin stays
-  empty where fewer than 1/(1 − y) effective sources (Kish) lie above the quantile.
+- [`draw_span.py`](scripts/draw_span.py) draws single sources against the response on 4096 points, in A, E
+  and T, in float32 on a GPU. ḟ, sky and orientation follow the prior; ḟ is not cut.
+  - 9.3 million sources give every number here, kept as histograms of the loss. f₀ is stratified in log f₀
+    with more draws inside the subbands. Below 3.1 mHz half of them favour face-on orbits and a high ḟ, where
+    the visible sources are. Weights undo all of it.
+  - 131,072 sources are stored one by one for the paper scripts, log f₀ uniform over 0.1–16 mHz.
+- The loss counts the power below the noise too. It does not depend on A, so A is integrated out: a source
+  weighs its probability of reaching SNR 7.
+- [`cut_snr.py`](scripts/cut_snr.py) takes shares, quantiles and curves from the histograms. Standard errors
+  are over 16 independent blocks.
+- An f₀ bin with fewer than 100 effective draws is left out of the curves.
+
+Checks, run with every redraw and saved in `data/response-span.json`:
+
+- **float32 against float64**, 16,384 sources: single losses differ by 1% at the median at R = 128 and 2% at
+  R = 256, from rounding of f₀T. The quantiles at R move by at most 1.8% of their value.
+- **4096 against 16,384 reference points:** quantiles at R move by under 0.8%. Single losses at R = 1024 and
+  2048 are off by 5% and 20%, so read those lines of the page as approximate.
+- **Proposal against none**, 1.6 million sources: visible shares and 99% losses agree within errors in
+  subbands 2 to 5. Subband 1 has too few visible draws there to test its quantile; a separate run of 7.1
+  million untilted draws gave 5.56 ± 0.08% against 5.565 ± 0.008% (`data/check-band1.json`).
 
 ## How to rebuild
 
 From the repo root:
 
 ```bash
-# redraw and rebuild the page (CPU; an argument sets the source count, a multiple of 32, 32 for a smoke test)
-sbatch --partition=cpu,cpu-preempt --account=pi_mehuber_umass_edu --qos=normal reports/prior/response-span/scripts/span.sbatch
+# redraw, measure and rebuild the page (one GTX 1080 Ti, about 7 min)
+sbatch -p gpu,gpu-preempt --account=pi_mehuber_umass_edu --qos=normal --gres=gpu:1080_ti:1 reports/prior/response-span/scripts/span.sbatch
 # rebuild the page only (login node is fine)
 uv run --frozen python reports/prior/response-span/scripts/build_page.py
 ```
 
 ## Data
 
-`data/` (gitignored), written by `draw_span.py`:
+`data/` (gitignored, about 150 MB):
 
-- `response-span.npz`: per source f0, its f0 weight, SNR at A = 1, the mean of log₁₀ A and the seen
-  share of A; per A draw log₁₀ A, the x-widths and the share each R loses;
-- `response-span.json`: the commit, the config, the source and A-draw counts, A's conditional std,
-  R, narrow-B's R and f0 top, the x and R lists, the noise power and the hard-bound grid.
+- `response-span.npz`: the stored sources, with their weights and the share each R loses.
+- `span-hist.npz`: the loss histograms per block, f₀ bin and R.
+- `cut-snr.json`: the summary per subband and f₀ bin, with errors.
+- `response-span.json`: run settings and checks.
+- `span-check.npz`: the losses of the check sources.

@@ -84,8 +84,8 @@ const DATA = __DATA__;
 const GROUPS = {slot: "Per-slot ranks (γ test per slot)", joint: "Joint ranks over the window (γ test)", score: "Proper scores (worse than unperturbed, paired Wilcoxon)"};
 const fill = v => `color-mix(in oklab, var(--hi) ${Math.round(100 * Math.min(1, Math.max(0, v)))}%, var(--lo))`;
 const ink = v => v > 0.55 ? "var(--surface)" : "var(--ink)";
-const key = r => r.setting === "toy" ? "toy" : `${r.run}-${r.ode_steps}`;
-const label = r => r.setting === "toy" ? "toy" : `${r.run}, epoch ${r.epoch}, ${r.ode_steps} ODE steps`;
+const key = r => r.setting === "toy" ? "toy" : `${r.run}-${r.ode_steps}` + (r.band ? `-band${r.band}` : "");
+const label = r => r.setting === "toy" ? "toy" : `${r.run}, epoch ${r.epoch}, ${r.ode_steps} ODE steps` + (r.band ? `, band ${r.band}` : "");
 const S = {setting: key(DATA[0])};
 
 function readHash() {

@@ -32,7 +32,7 @@
 a path time t. A banner flags any run under 50k steps as a smoke run.
 
 1. **How much of the velocity moves with the data, and how much with x_t?** The data share and the
-   x_t share against t, one line per coordinate, for all slots or one slot.
+   x_t share against t, one line per coordinate, for all slots or a group of neighbouring slots.
 2. **Does a louder source's velocity depend more on the data?** The data share at the selected t
    by source SNR.
 3. **Is a slot sensitive to its own source's band?** The squared Jacobian's split into own band,
@@ -44,7 +44,7 @@ a path time t. A banner flags any run under 50k steps as a smoke run.
    and slot, with its sources' bands and f0 marked.
 6. **Has the network learned each coordinate, and does it read the data's phase?** The
    [velocity probe](scripts/velocity_probe.py), one card with a metric switch: R² of the predicted
-   velocity against the training target per coordinate and band of path position s; its spread and
+   velocity against the training target per coordinate and band of path time t; its spread and
    the output head's row norms; its response to rotating or swapping the data; and the head's φ±
    error against x_t's. A probe record is picked with the Probe switch when there is more than one.
 7. **What this means**: how to read each card. It lists which runs are smoke and which are
@@ -59,16 +59,18 @@ The URL hash `#run=<tag>` selects a run and `#probe=<tag>` a velocity-probe reco
 `config.load_run()`, `load_trained`, the run's own eval weights. It runs on the run's commit
 (`slurm/run-src.sh`).
 
-- **The velocity.** The one the sampler follows, `(m − x_t)/(1 − t)` with m the head's mean of x1
-  (one network call; data/ predates this and was measured on the earlier self-conditioned network).
-- **Observations.** 512 fresh training observations from `train_sample` (keys 300–307 × 64), at
+- **The velocity.** The straight path's, `(x1 − x_t)/(1 − t)`, with x1 the mean the flow implies: the
+  network's output m is the mean of `k cos θ − z0 sin θ` in the source's frame, so
+  `x1 = μ + σ (w sin θ + m cos θ)` with `w = (x_t − t μ)/√(σ²t² + (1 − t)²)`.
+- **Subbands.** One record per subband holding at least 5% of the run's windows.
+- **Observations.** 512 fresh training observations from `train_batch` (keys 300–307 × 64), at
   t ∈ {0.1, 0.5, 0.9, 0.99, 0.999, 0.9999}. Every t sees the same observations, with two base
   draws each.
 - **Shares (total effects).** The velocity is recomputed in two ways:
   - with the data swapped for another observation's y, x_t held: `data = E(v − v_y)² / 2 Var v`;
   - with x_t swapped for the second base draw, the data held: `x_t = E(v − v_x)² / 2 Var v`.
 
-  Both are per coordinate and are reported for all slots, per slot and per SNR bin (7–20–60–200–1000).
+  Both are per coordinate and are reported for all slots, per group of slots (at most 8) and per SNR bin (0–3–10–30–100–1000).
   1 means independent, 0 means no dependence. Interactions count in both, so the two need not add
   to 1, and either can exceed 1 when the swapped velocities anti-correlate.
 - **Sensitivity.** The Jacobian of the velocity in the whitened data `y` (`jax.jacrev`, the first
@@ -82,7 +84,8 @@ The URL hash `#run=<tag>` selects a run and `#probe=<tag>` a velocity-probe reco
 
   The baseline is each set's bin fraction. The ring enrichment pools slots and observations over
   |bin − f0 bin| ∈ {0, 1, 2–3, 4–7, …}.
-- Slots match sources by index, since sources are sorted loudest first, as in training.
+- Slots match sources by index: both are ordered by falling SNR over the instrument and the
+  unresolved sources.
 
 **Caveat.** The data swap keeps the observation's own `f`, so the swapped y comes from another
 window centre. The data share therefore includes the flow's reaction to a mismatched (y, f). That
@@ -100,16 +103,17 @@ An XS or S run fits the CPU partition (the smoke run took 2 min of probe on 4 CP
     sbatch $CANNA_SBATCH_CPU reports/architecture/data-dependence/scripts/data_dependence.sbatch <run>
 
 The optional arguments are `[tag] [training]`. The tag names the record (default `<run>`);
-`training` probes the training weights instead of the schedule-free average. The job writes
-`data/<tag>.json`, then rebuilds the page. To rebuild the page alone (stdlib only):
+`training` probes the training weights instead of their average. The job writes
+`data/<tag>-band<b>.json`, then rebuilds the page. To rebuild the page alone (stdlib only):
 
     uv run --frozen --no-sync python reports/architecture/data-dependence/scripts/build_page.py
 
 ### Velocity probe
 
 [`scripts/velocity_probe.py`](scripts/velocity_probe.py) measures one checkpoint on 1,024 fresh training
-samples (one draw each, the velocity the sampler follows) and writes `data/velocity-probe/<tag>.json`:
-the predicted velocity's spread over the target's, its R² per band of s, the φ±
+samples per subband (one draw each, the four loudest slots of each window, the same velocity) and writes
+`data/velocity-probe/<tag>-band<b>.json`:
+the predicted velocity's spread over the target's, its R² per band of t, the φ±
 error of the implied x₁ next to x_t's, the head's last-layer row norms, and the velocity's rms change under
 a rotation of the whitened data by e^{iα} or a swap with another sample's data. From the repo root, after
 `source slurm/unity.env`:
@@ -123,26 +127,25 @@ its checkpoint on the job's own GPU (rebuild the page after).
 
 ## Data
 
-`data/<tag>.json`, one per probed run. It holds:
-- the run's identity: `run`, `config`, `commit`, `epoch`, `steps`, `total_steps`, `weights`,
+`data/<tag>-band<b>.json`, one per probed run and subband. It holds:
+- the run's identity: `run`, `subband`, `f_mhz`, `config`, `commit`, `epoch`, `steps`, `total_steps`, `weights`,
   `bf16`, `device` and `seconds`;
 - the grids: `coordinates`, `t_grid`, `snr_edges`, `window_bins`, `patch`, `observations`,
   `jacobian_observations`, `band_power` and `rings`;
-- `shares[t]`: `{all, slot[s], snr[i]}`, each `{data[8], xt[8], n}`;
+- `shares[t]`: `{all, slot[g], snr[i]}`, each `{data[8], xt[8], n}`, with `slot_groups` the slots of each g;
 - `jacobian[t]`, with:
-  - `split` [slot, coord, own/other/rest];
-  - `split_snr[i]` [coord, 3];
+  - `split` [coord, own/other/rest], a mean over observations and slots;
   - `enrichment` [coord, ring];
   - `example` [slot, bin / stride];
-- `baseline` [slot, 3], the uniform shares;
-- `example`: observation 0's `snr`, `f0_bin`, `own` mask and `stride`.
+- `baseline` [3], the uniform shares;
+- `example`: observation 0's `slots` (at most 16), `snr`, `f0_bin`, `own` mask and `stride`.
 
 | record | run | steps | job |
 |---|---|---|---|
 | `dusty-otter-narrow-XS.json` | smoke, commit 11fc8a4 | 2000 | 66014207 (probe), 66014323 (end to end) |
 
-`data/velocity-probe/<tag>.json`, one per probed checkpoint: `run`, `config`, `epoch`, `weights`, `device`,
-`samples`, `coordinates`, `spread`, `head_rows`, `bands` (per s band: `n`, `r2`, `head_error`, `xt_error`)
+`data/velocity-probe/<tag>-band<b>.json`, one per probed checkpoint and subband: `run`, `subband`, `slots`, `config`, `epoch`, `weights`, `device`,
+`samples`, `coordinates`, `spread`, `head_rows`, `bands` (per t band: `n`, `r2`, `head_error`, `xt_error`)
 and `changes` (per rotation and `other data`).
 
 | record | run | steps | job |

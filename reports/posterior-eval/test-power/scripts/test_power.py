@@ -1,11 +1,11 @@
 """Size and power of canna.lisa.validate's tests: an exact null and known perturbations of the draws.
 
 toy: an 8-dimensional linear-Gaussian model per slot, exact posterior draws against the true θ.
-lisa: a run's scorecard.npz validation samples with one flow draw standing in for the truth, so the draws are
+lisa <band>: a run's band<b>/scorecard.npz validation samples with one flow draw standing in for the truth, so the draws are
 exchangeable with it under the flow itself.
 From the repo root, as power.sbatch does:
     uv run --frozen --extra cuda python reports/posterior-eval/test-power/scripts/test_power.py toy
-    LISA_RUN=<run> uv run --frozen --extra cuda python reports/posterior-eval/test-power/scripts/test_power.py lisa
+    LISA_RUN=<run> uv run --frozen --extra cuda python reports/posterior-eval/test-power/scripts/test_power.py lisa <band>
 """
 
 import json
@@ -166,22 +166,24 @@ def toy() -> dict:
     )
 
 
-def lisa() -> dict:
-    """The run's newest scorecard.npz validation samples: power with draw 1 standing in for the truth."""
+def lisa(band: int) -> dict:
+    """The subband's newest scorecard.npz validation samples: power with draw 1 standing in for the truth."""
     import jax
     import jax.random as jr
     from canna.lisa import config as run_config
     from canna.lisa.chart import flow_to_physical, sample_flow
-    from canna.lisa.problem import LisaGB, sample_f
-    from canna.lisa.simulator import sample_observation, sample_physical
+    from canna.lisa.injections import eval_galaxies
+    from canna.lisa.problem import subband_problems
+    from canna.lisa.simulator import add_noise, sample_scene, sample_window
     from canna.lisa.validate import quantities
 
     config = run_config.load_run()
-    problem = LisaGB(**config.problem)
+    problem = subband_problems(config.n_sources, **config.problem)[band]
     path = (
         config.run_dir
         / "eval"
         / f"{max(int(p.name.split('-')[0]) for p in (config.run_dir / 'eval').iterdir())}-{config.weights}-{config.ode_steps}"
+        / f"band{band}"
         / "scorecard.npz"
     )
     samples = load_samples(path)
@@ -190,14 +192,14 @@ def lisa() -> dict:
 
     # the observations again, from validate.sample's keys
     keys = jr.split(jr.fold_in(jr.key(config.seed), 1), n)
+    galaxies = eval_galaxies(problem, config.seed)
 
     @jax.jit
     def observe(key):
         key_f, key_p, key_n, _, _ = jr.split(key, 5)
-        f = sample_f(problem, key_f)
-        return f, sample_observation(
-            problem, key_n, sample_physical(problem, key_p, f), f
-        )
+        f = sample_window(problem, key_f)
+        scene = sample_scene(problem, key_p, f, galaxies)
+        return f, add_noise(problem, key_n, scene.signal, f)
 
     f, o = jax.lax.map(observe, keys)
     assert np.allclose(
@@ -227,6 +229,7 @@ def lisa() -> dict:
     return dict(
         setting="lisa",
         run=config.run,
+        band=band,
         epoch=int(samples["epoch"]),
         ode_steps=int(samples["ode_steps"]),
         injections=n,
@@ -239,9 +242,9 @@ def lisa() -> dict:
 
 def main() -> None:
     setting = sys.argv[1]
-    record = toy() if setting == "toy" else lisa()
+    record = toy() if setting == "toy" else lisa(int(sys.argv[2]))
     record |= dict(chunk=CHUNK, alpha=ALPHA, perturbations=PERTURBATIONS)
-    name = "toy" if setting == "toy" else f"{record['run']}-{record['ode_steps']}"
+    name = "toy" if setting == "toy" else f"{record['run']}-{record['ode_steps']}-band{record['band']}"
     out = REPORT / "data" / f"{name}.json"
     out.parent.mkdir(exist_ok=True)
     out.write_text(json.dumps(record, indent=1))

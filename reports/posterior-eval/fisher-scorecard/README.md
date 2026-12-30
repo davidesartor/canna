@@ -1,5 +1,7 @@
 # Fisher scorecard: is the flow as sharp as the Fisher bound, and are its widths honest? (2026-10-30)
 
+**2026-12-27:** Numbers from the 2026-10-30 mock flows of the old narrow and full bands (src at 8310cb3); the probe now reads a run's per-band eval dirs, and the page has to be redone on a trained five-subband run and on new mocks.
+
 No run is on the page: only the 14 mock settings (src at 8310cb3, job 66325250 on the mock-flows of jobs
 66324725/35/36/37). The 2026-10-24 `dusty-otter-narrow-XS-4-average-*` files stay in `data/` (old layout, 10 eval
 injections) but are filtered out. Real findings need an eval of a trained run on the current layout.
@@ -83,8 +85,8 @@ From the repo root, after `source slurm/unity.env` (CPU, a minute):
 ```bash
 # the defaults: every mock-flows setting
 sbatch $CANNA_SBATCH_CPU reports/posterior-eval/fisher-scorecard/scripts/fisher.sbatch
-# a real run (narrow-B, full-B) once its eval dir exists; any number of dirs
-sbatch $CANNA_SBATCH_CPU reports/posterior-eval/fisher-scorecard/scripts/fisher.sbatch outputs/runs/<run>/eval/<tag>
+# a run's per-band eval dirs; any number of dirs
+sbatch $CANNA_SBATCH_CPU reports/posterior-eval/fisher-scorecard/scripts/fisher.sbatch outputs/runs/<run>/eval/<tag>/band<b>
 # the page alone (stdlib, fine on a login node)
 uv run --frozen python reports/posterior-eval/fisher-scorecard/scripts/build_page.py
 ```

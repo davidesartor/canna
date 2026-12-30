@@ -6,11 +6,12 @@ Standard library only; run from the repo root:
 
 import json
 import math
+import sys
 from datetime import date
 from pathlib import Path
 
 REPORT = Path(__file__).parents[1]
-BANDS = ("narrow", "full")
+BANDS = [f"band{i}" for i in range(1, 6)]
 TAU = 2 * math.pi
 TINY = 1e-30
 PAGE = r"""<!doctype html>
@@ -101,11 +102,11 @@ button.plain { font: inherit; padding: 4px 12px; border: 1px solid var(--border)
 <main>
 <p class="nav">The LisaGB prior by parameter group: <a data-page="../f0-fdot-amplitude/f0-fdot-amplitude.html" href="../f0-fdot-amplitude/f0-fdot-amplitude.html">f₀, ḟ, A</a> · <b>polarization</b> · <a data-page="../sky/sky.html" href="../sky/sky.html">sky</a> · <a data-page="../response-span/response-span.html" href="../response-span/response-span.html">response span</a> · <a data-page="../source-count/source-count.html" href="../source-count/source-count.html">source count</a></p>
 <h1>The LisaGB prior: polarization</h1>
-<p class="sub">The three angles (sin ι, ψ, φ₀), the helicity chart z± they become, and the flow's coordinates, over __WINDOWS__ drawn windows of four sources per band: what the prior draws, how jaxgb turns it into a signal, where the chart is singular, and which of its four equivalent branches comes back. __SUB__</p>
-<div class="row"><span class="k">Band</span><span class="seg" id="band"></span></div>
+<p class="sub">The three angles (sin ι, ψ, φ₀), the helicity chart z± they become, and the flow's coordinates, for the sources to infer, the loudest S of each window (__WINDOWS__ windows per subband, stratified in f₀): what they look like against the galaxy's prior, how jaxgb turns it into a signal, where the chart is singular, and which of its four equivalent branches comes back. __SUB__</p>
+<div class="row"><span class="k">Subband</span><span class="seg" id="band"></span></div>
 <div class="tiles" id="tiles"></div>
 <div class="card">
-  <h2>Which angles does the prior draw?</h2>
+  <h2>Which angles do the inferred sources have?</h2>
   <span class="seg" id="angle"></span>
   <p class="note" id="n-angle"></p>
   <div class="legend" id="lg-angle"></div>
@@ -186,7 +187,8 @@ button.plain { font: inherit; padding: 4px 12px; border: 1px solid var(--border)
 </main>
 <script>
 const PG = __PAGE__;
-const BANDS_ORDER = ["narrow", "full"];
+const BANDS_ORDER = Object.keys(PG.bands);
+const bandText = k => PG.bands[k].problem.f0_range.map(f => +(f * 1e3).toFixed(2)).join("–");
 const PI = Math.PI, TAU = 2 * Math.PI, TINY = 1e-30;
 const COL = ["var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)"];
 const VIEWS = {
@@ -199,8 +201,8 @@ const VIEWS = {
   phase: [["cond", "conditional"], ["marg", "marginal"], ["sigma", "σ(φ)"]],
   coord: [["phys", "physical"], ["cart", "z± Cartesian"], ["polar", "z± polar"]],
 };
-const CHOICES = {band: ["narrow", "full"], ...Object.fromEntries(Object.entries(VIEWS).map(([k, v]) => [k, v.map(x => x[0])]))};
-const S = {band: "full", angle: "sin", pol: "axis", sys: "physical", flow: "hist", sing: "cond", branch: "variants", phase: "cond", coord: "phys", ex: [1, 0.5, 0.4, 1.0], om: 0};
+const CHOICES = {band: BANDS_ORDER, ...Object.fromEntries(Object.entries(VIEWS).map(([k, v]) => [k, v.map(x => x[0])]))};
+const S = {band: "band3", angle: "sin", pol: "axis", sys: "physical", flow: "hist", sing: "cond", branch: "variants", phase: "cond", coord: "phys", ex: [1, 0.5, 0.4, 1.0], om: 0};
 const B = () => PG.bands[S.band];
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 const sig = (v, n = 3) => Number.isFinite(v) ? (Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0) ? v.toExponential(n - 1) : (+v.toPrecision(n)).toString()) : "–";
@@ -210,6 +212,7 @@ const sup = e => String(e).replace("-", "⁻").replace(/\d/g, d => "⁰¹²³⁴
 const exp10 = (v, n = 3) => sig(10 ** v, n);
 
 const marks = {};
+const pm = (key, f = v => sig(v, 3), g = f) => `${f(B().stratified.values[key])} ± ${g(B().stratified.se[key])}`;
 function seg(id, items, key) {
   const host = document.getElementById(id);
   host.innerHTML = items.map(([v, text]) => `<button type="button" data-v="${v}">${text}</button>`).join("");
@@ -217,10 +220,10 @@ function seg(id, items, key) {
   host.querySelectorAll("button").forEach(b => b.addEventListener("click", () => { S[key] = b.dataset.v; marks[key](); schedule(); }));
   marks[key]();
 }
-seg("band", [["narrow", "narrow-B"], ["full", "full-B"]], "band");
+seg("band", BANDS_ORDER.map(k => [k, `${k.slice(4)}: ${bandText(k)} mHz`]), "band");
 for (const [k, v] of Object.entries(VIEWS)) seg(k, v, k);
 
-// state in the address bar: #band=full&angle=sin&…&ex=1,0.5,0.4,1&om=0; ex is (log10 A/unit, sin ι, ψ, φ₀)
+// state in the address bar: #band=band3&angle=sin&…&ex=1,0.5,0.4,1&om=0; ex is (log10 A/unit, sin ι, ψ, φ₀)
 function readHash() {
   const q = new URLSearchParams(location.hash.slice(1));
   for (const [k, vs] of Object.entries(CHOICES)) if (vs.includes(q.get(k))) S[k] = q.get(k);
@@ -322,7 +325,7 @@ function histChart(host, h, o) {
   if (dd.ref) layers.push({line: x.map((v, i) => [v, dd.ref[i]]), color: "var(--ink-2)", width: 1.5, dash: "4 3"});
   (o.extra ?? []).forEach(L => layers.push(L));
   chart(host, {x: pad(o.x ?? [e[0], e[e.length - 1]], 0.02), y: [0, top * 1.15], xlog: o.xlog, xlabel: o.xlabel, ylabel: o.ylabel, label: o.label, layers,
-    hover: ({x: v}) => { const i = nearest(x, v); return {cross: x[i], html: `<b>${o.xlabel}: ${o.fmt(e[i])} – ${o.fmt(e[i + 1])}</b>` + trow("var(--bar)", `${h.counts[i].toLocaleString()} drawn${dd.ref ? `, prior ${sig(h.reference[i], 4)}` : ""}`) + (o.tipExtra ? o.tipExtra(i) : "")}; }});
+    hover: ({x: v}) => { const i = nearest(x, v); return {cross: x[i], html: `<b>${o.xlabel}: ${o.fmt(e[i])} – ${o.fmt(e[i + 1])}</b>` + trow("var(--bar)", `${h.counts[i].toLocaleString()}${h.se ? ` ± ${Math.round(h.se[i]).toLocaleString()}` : ""} drawn${dd.ref ? `, prior ${sig(h.reference[i], 4)}` : ""}`) + (o.tipExtra ? o.tipExtra(i) : "")}; }});
 }
 // a binned conditional statistic as [x, y] points, empty bins dropped
 const binLine = (bn, key, f = v => v, g = v => v) => centres(bn.edges).map((x, i) => [g(x), bn[key][i]]).filter(p => p[1] !== null && p[1] > -Infinity).map(([x, y]) => [x, f(y)]);
@@ -383,6 +386,7 @@ function portBanner(pc) {
 }
 
 const table = (head, rows, on = -1) => `<table><thead><tr>${head.map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+const flatness = b => { const c = b.physical.orientation["psi [rad]"].counts, m = sum(c) / c.length; return Math.max(...c.map(x => Math.abs(x / m - 1))); };
 const chi = h => h.chi2 === undefined ? "" : ` χ²/dof ${h.chi2.toFixed(0)}/${h.dof}.`;
 const hline = (h, k = 1) => { const d = density(h); return centres(h.edges).map((x, i) => [x, d.v[i] * k]); };
 const fix2 = v => v.toFixed(2);
@@ -394,10 +398,10 @@ function tiles() {
   document.getElementById("tiles").innerHTML = [
     ["z± std", `${sig(Math.min(...zs), 3)}–${sig(Math.max(...zs), 3)}`, `against ${sig(Math.min(...fs), 2)}–${sig(Math.max(...fs), 2)} for f₀, ḟ, l and b`],
     ["four equivalent (ψ, φ₀)", `≤ ${sig(Math.max(...d.variants.map(v => v.signal)), 2)}`, `signal mismatch; a wrong step gives ${sig(d.wrong_step_median, 3)} (median)`],
-    ["round trip, float64 / float32", `${sig(f64.signal_max, 2)} / ${sig(f32.signal_max, 2)}`, "largest signal mismatch over 256 sources"],
-    ["corr(f₀, φ), start → middle", `${ph.start.f0_phi_conditional_median.toFixed(2)} → ${ph.middle.f0_phi_conditional_median.toFixed(2)}`, "conditional Fisher correlation, median"],
+    ["round trip, float64 / float32", `${sig(f64.signal_max_same_response, 2)} / ${sig(f32.signal_max_same_response, 2)}`, `largest signal mismatch over ${f64.signal_sources.toLocaleString()} windows, response bins kept`],
+    ["corr(f₀, φ), start → middle", `${ph.start.f0_phi_conditional_median.toFixed(2)} → ${ph.middle.f0_phi_conditional_median.toFixed(2)}`, `conditional Fisher correlation, median ± ${sig(ph.start.se.f0_phi_conditional_median, 1)}, ${sig(ph.middle.se.f0_phi_conditional_median, 1)}`],
     ["condition number, angles / z", `${sig(Math.max(...fin("cond_angles")), 2)} / ${sig(Math.max(...fin("cond_z")), 3)}`, `worst over the sin ι grid, to |sin ι| = ${edge}`],
-    ["largest |Re z±|, |Im z±|", sig(Math.max(...b.flow.map(f => Math.max(Math.abs(f.hist.edges[0]), Math.abs(f.hist.edges.at(-1))))), 3), "warped, over the band's sources"],
+    ["99.9% of |Re z±|, |Im z±|", sig(b.stratified.values.abs_z_tail, 3), `± ${sig(b.stratified.se.abs_z_tail, 1)}, warped; largest of ${b.sources.toLocaleString()} sources ${sig(b.abs_z_max, 3)}`],
   ].map(([k, v, d]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="d">${d}</div></div>`).join("");
 }
 
@@ -407,20 +411,20 @@ function angleCard() {
   const v = S.angle;
   if (v === "sin") {
     histChart(host, o["sin iota"], {xlabel: "sin ι", ylabel: "density", label: "sin iota prior", fmt: fix2});
-    html("lg-angle", legendBox("var(--bar)", `${b.sources.toLocaleString()} sources`) + legendItem("var(--ink-2)", "uniform on [−1, 1]", "4 3"));
-    html("n-angle", `<code>simulator.py:78-82</code> draws ι = arcsin U(−1, 1), and :20 hands <code>jaxgb</code> π/2 − ι (a colatitude), so sin ι takes the usual cos ι's place and is uniform.${chi(o["sin iota"])} Face-on (+1) shows only φ₋ = φ₀ − 2ψ, face-off (−1) only φ₊; edge-on (0) shows both.`);
+    html("lg-angle", legendBox("var(--bar)", `${b.sources.toLocaleString()} sources`) + legendItem("var(--ink-2)", "the galaxy: uniform on [−1, 1]", "4 3"));
+    html("n-angle", `The galaxy draws ι = arcsin U(−1, 1), and <code>simulator.py</code> hands <code>jaxgb</code> π/2 − ι (a colatitude), so sin ι takes the usual cos ι's place and is uniform. The inferred sources are the loudest of each window, and a face-on binary is louder at the same A, so they lean towards |sin ι| = 1: ${pm("pole_share", v => pct(v, 2))} have |sin ι| &gt; 0.75, against 25% for the galaxy.${chi(o["sin iota"])} Face-on (+1) shows only φ₋ = φ₀ − 2ψ, face-off (−1) only φ₊; edge-on (0) shows both.`);
   } else if (v === "iota") {
     histChart(host, o["iota [rad]"], {xlabel: "ι [rad]", ylabel: "density", label: "iota prior", fmt: fix2});
-    html("lg-angle", legendBox("var(--bar)", `${b.sources.toLocaleString()} sources`) + legendItem("var(--ink-2)", "cos ι / 2", "4 3"));
-    html("n-angle", `ι itself has density cos ι / 2 on (−π/2, π/2): few sources are face-on or face-off in ι, though every sin ι is equally likely.${chi(o["iota [rad]"])}`);
+    html("lg-angle", legendBox("var(--bar)", `${b.sources.toLocaleString()} sources`) + legendItem("var(--ink-2)", "the galaxy: cos ι / 2", "4 3"));
+    html("n-angle", `In the galaxy ι has density cos ι / 2 on (−π/2, π/2). Ranking by SNR moves the inferred sources towards the poles.${chi(o["iota [rad]"])}`);
   } else if (v === "psi") {
     histChart(host, o["psi [rad]"], {xlabel: "ψ [rad]", ylabel: "density", label: "psi prior", fmt: fix2});
     html("lg-angle", legendBox("var(--bar)", `${b.sources.toLocaleString()} sources`) + legendItem("var(--ink-2)", "uniform on [0, 2π)", "4 3"));
-    html("n-angle", `ψ is uniform on [0, 2π) (<code>simulator.py:80</code>) and enters only through φ± = φ₀ ± 2ψ, which is why the flow predicts z± rather than ψ and φ₀.${chi(o["psi [rad]"])}`);
+    html("n-angle", `ψ is drawn uniform on [0, 2π) and enters only through φ± = φ₀ ± 2ψ, which is why the flow predicts z± rather than ψ and φ₀. The SNR ranking depends weakly on ψ: the bins here are within ${pct(flatness(b), 1)} of flat.${chi(o["psi [rad]"])}`);
   } else {
     histChart(host, o["phi0 [rad]"], {xlabel: "φ₀ [rad]", ylabel: "density", label: "phi0 prior", fmt: fix2});
     html("lg-angle", legendBox("var(--bar)", `${b.sources.toLocaleString()} sources`) + legendItem("var(--ink-2)", "uniform on [0, 2π)", "4 3"));
-    html("n-angle", `φ₀ is uniform on [0, 2π) (<code>simulator.py:82</code>).${chi(o["phi0 [rad]"])}`);
+    html("n-angle", `φ₀ is drawn uniform on [0, 2π), and the SNR does not depend on it.${chi(o["phi0 [rad]"])}`);
   }
 }
 
@@ -538,22 +542,22 @@ function polCard() {
   if (v === "axis") {
     histChart(host, h["axis ratio"], {xlabel: "ε = minor / major", ylabel: "density", label: "axis ratio", fmt: v => v.toFixed(3)});
     html("lg-pol", legendBox("var(--bar)", src) + legendItem("var(--ink-2)", "from sin ι uniform", "4 3"));
-    html("n-pol", `ε = 2|s|/(1 + s²) with s uniform on [−1, 1]; the dashed curve is the exact density of that map. Median ε = ${sig(histQuantile(h["axis ratio"], 0.5), 3)}.${chi(h["axis ratio"])}`);
+    html("n-pol", `ε = 2|s|/(1 + s²); the dashed curve is its density for the galaxy's uniform s, and the inferred sources sit above it towards circular. Median ε = ${pm("axis_ratio_median", v => sig(v, 4), v => sig(v, 2))}.${chi(h["axis ratio"])}`);
   } else if (v === "vi") {
     histChart(host, h["V/I"], {xlabel: "V/I", ylabel: "density", label: "circular polarization fraction", fmt: v => v.toFixed(3)});
     html("lg-pol", legendBox("var(--bar)", src) + legendItem("var(--ink-2)", "from sin ι uniform", "4 3"));
-    html("n-pol", `V/I = 4s(1 + s²)/(1 + 6s² + s⁴) runs from −1 (face-off) to +1 (face-on) and is odd in s; its density (dashed) is the uniform s pushed through that map.${chi(h["V/I"])}`);
+    html("n-pol", `V/I = 4s(1 + s²)/(1 + 6s² + s⁴) runs from −1 (face-off) to +1 (face-on) and is odd in s; the dashed density is the galaxy's uniform s pushed through that map.${chi(h["V/I"])}`);
   } else if (v === "ratio") {
     histChart(host, h["log10 |z+|/|z-|"], {xlabel: "log₁₀ |z₊|/|z₋|", ylabel: "density", label: "helicity ratio", fmt: v => v.toFixed(2)});
     html("lg-pol", legendBox("var(--bar)", src) + legendItem("var(--ink-2)", "(ln 10 / 8) sech²(q ln 10 / 4)", "4 3"));
-    html("n-pol", `The log ratio q = log₁₀|z₊|/|z₋| = 2 log₁₀((1 − s)/(1 + s)) has the density (ln 10 / 8) sech²(q ln 10 / 4) (dashed) and is odd in s: negative where z₋ dominates (s &gt; 0). ${pct(share(h["log10 |z+|/|z-|"], 0), 1)} of sources have z₋ larger.${chi(h["log10 |z+|/|z-|"])}`);
+    html("n-pol", `The log ratio q = log₁₀|z₊|/|z₋| = 2 log₁₀((1 − s)/(1 + s)) has the density (ln 10 / 8) sech²(q ln 10 / 4) in the galaxy (dashed) and is odd in s: negative where z₋ dominates (s &gt; 0). ${pm("z_minus_larger_share", v => pct(v, 2))} of sources have z₋ larger.${chi(h["log10 |z+|/|z-|"])}`);
   } else if (v === "mod") {
     const hs = [h["log10 |z+|"], h["log10 |z-|"], h["log10 A/unit"]], lines = hs.map(x => hline(x)), top = Math.max(...lines.flat().map(p => p[1])), cs = [COL[0], COL[1], "var(--ink)"];
     chart(host, {x: pad([hs[0].edges[0], hs[0].edges.at(-1)], 0.02), y: [0, top * 1.12], xlog: true, xlabel: "amplitude [amplitude_unit]", ylabel: "density per dex", label: "z modulus and amplitude",
       layers: lines.map((l, i) => ({line: l, color: cs[i], width: 2})),
       hover: ({x}) => { const i = nearest(lines[0].map(p => p[0]), x); return {cross: lines[0][i][0], html: `<b>${exp10(lines[0][i][0])} units</b>` + ["|z₊|", "|z₋|", "A"].map((n, k) => trow(cs[k], `${n}: ${sig(lines[k][nearest(lines[k].map(p => p[0]), lines[0][i][0])][1], 3)}`)).join("")}; }});
     html("lg-pol", legendItem(COL[0], "|z₊|") + legendItem(COL[1], "|z₋|") + legendItem("var(--ink)", "A"));
-    html("n-pol", `The unwarped moduli |z±| = A(1 ∓ s)²/4 in units of <code>amplitude_unit</code>, against A itself. |z₊| and |z₋| are mirror images, with the long tail toward small values where (1 ∓ s)² → 0, and neither exceeds A: √|z₊| + √|z₋| = √A. A's own prior is on the <a href="../f0-fdot-amplitude/f0-fdot-amplitude.html">f₀, ḟ, A page</a>.`);
+    html("n-pol", `The unwarped moduli |z±| = A(1 ∓ s)²/4 in units of <code>amplitude_unit</code>, against A itself. |z₊| and |z₋| are mirror images, with the long tail toward small values where (1 ∓ s)² → 0, and neither exceeds A: √|z₊| + √|z₋| = √A. A itself is on the <a href="../f0-fdot-amplitude/f0-fdot-amplitude.html">f₀, ḟ, A page</a>.`);
   } else {
     const a = h["arg z+ [rad]"], c = h["arg z- [rad]"];
     histChart(host, a, {xlabel: "arg z± [rad]", ylabel: "density", label: "arg of z plus and z minus", fmt: v => v.toFixed(2), extra: [{line: hline(c), color: COL[1], width: 1.5}]});
@@ -561,6 +565,7 @@ function polCard() {
     html("n-pol", `φ± = φ₀ ± 2ψ, each uniform because φ₀ and ψ are. They are not independent: z₊ and z₋ share φ₀ and ψ, which is the four-fold ambiguity of card 9.${chi(a)}${chi(c).replace("χ²", " arg z₋ χ²")}`);
   }
 }
+const poles = h => sum(h.counts.filter((_, i) => Math.max(Math.abs(h.edges[i]), Math.abs(h.edges[i + 1])) > 0.7501)) / sum(h.counts);
 const share = (h, edge) => { let n = 0; h.counts.forEach((c, i) => { if (h.edges[i + 1] <= edge) n += c; }); return n / sum(h.counts); };
 
 function sysCard() {
@@ -580,7 +585,7 @@ function sysCard() {
   chart(host, {x: pad(pairs[4], 0.02), y: pad(extent(pts.map(p => p[1])), 0.04), xlabel: pairs[2], ylabel: pairs[3], label: "scatter in the chosen coordinates", H: 300, layers: [{dots: pts, color: "var(--muted)", opacity: 0.35}],
     hover: h => { const hit = nearestPoint(pts, h); if (!hit) return null; const [[x, y]] = hit; return {ring: [x, y], html: trow("var(--muted)", `${pairs[2]} ${x.toFixed(3)}, ${pairs[3]} ${y.toFixed(3)}`)}; }});
   const note = {
-    physical: `log₁₀ A, sin ι, ψ and φ₀, as drawn. Off-diagonal |r| is at most all below ${sig(Math.max(...sy.corr.flatMap((r, i) => r.filter((_, j) => i !== j).map(Math.abs))), 2)}.`,
+    physical: `log₁₀ A, sin ι, ψ and φ₀ of the inferred sources. Every off-diagonal |r| is below ${sig(Math.max(...sy.corr.flatMap((r, i) => r.filter((_, j) => i !== j).map(Math.abs))), 2)}.`,
     polar: `The two warped moduli asinh|z±| and the two phases. The corr table gives their linear correlations.`,
     cartesian: `What the flow actually predicts: Re and Im of z± after the warp. Each pair is a ring whose radius depends on sin ι and whose angle is uniform.`,
   }[S.sys];
@@ -596,7 +601,7 @@ function flowCard() {
       layers: lines.map((l, i) => ({line: l, color: COL[i], width: 1.8})),
       hover: ({x}) => { const i = nearest(lines[0].map(p => p[0]), x); return {cross: lines[0][i][0], html: `<b>${sig(lines[0][i][0], 3)}</b>` + b.flow.map((f, k) => trow(COL[k], `${f.name}: ${sig(lines[k][nearest(lines[k].map(p => p[0]), lines[0][i][0])][1], 3)}`)).join("")}; }});
     html("lg-flow", b.flow.map((f, i) => legendItem(COL[i], `${f.name}, std ${f.std.toFixed(3)}`)).join(""));
-    html("n-flow", `The four z± coordinates have std ${sig(Math.min(...b.flow.map(f => f.std)), 3)}–${sig(Math.max(...b.flow.map(f => f.std)), 3)}, ${sig(mean(b.flow.map(f => f.std)) / mean(b.flow_std.slice(0, 4)), 2)}× the mean of f₀, ḟ, l and b (${sig(Math.min(...b.flow_std.slice(0, 4)), 2)}–${sig(Math.max(...b.flow_std.slice(0, 4)), 2)}). The radius asinh|z±| has rms ${b.radius.map(r => sig(r.rms, 4)).join(" and ")}.`);
+    html("n-flow", `The four z± coordinates have std ${sig(Math.min(...b.flow.map(f => f.std)), 3)}–${sig(Math.max(...b.flow.map(f => f.std)), 3)} (each ± ${sig(Math.max(...[4, 5, 6, 7].map(k => b.stratified.se[`std${k}`])), 1)}), ${sig(mean(b.flow.map(f => f.std)) / mean(b.flow_std.slice(0, 4)), 2)}× the mean of f₀, ḟ, l and b (${sig(Math.min(...b.flow_std.slice(0, 4)), 2)}–${sig(Math.max(...b.flow_std.slice(0, 4)), 2)}). The radius asinh|z±| has rms ${b.radius.map(r => sig(r.rms, 4)).join(" and ")}.`);
   } else if (v === "std") {
     const mx = Math.max(...b.flow_std);
     html("p-flow", table(["coordinate", "std", ""], b.flow_std.map((s, i) => [names[i], s.toFixed(4), `<span style="display:inline-block;height:10px;width:${(s / mx * 200).toFixed(0)}px;background:${i > 3 ? "var(--c2)" : "var(--c1)"};border-radius:2px"></span>`])));
@@ -656,7 +661,7 @@ function branchCard() {
     const h = d.returned_phi0, x = centres(h.edges);
     histChart(host, h, {xlabel: "returned φ₀ [rad]", ylabel: "density", label: "returned phi0", fmt: fix2, extra: [{line: x.map(t => [t, (PI - Math.abs(wrap(t))) / PI ** 2]), color: COL[1], width: 1.5, dash: "2 3"}]});
     html("lg-branch", legendBox("var(--bar)", `${b.sources.toLocaleString()} sources`) + legendItem("var(--ink-2)", "uniform (phase at the middle)", "4 3") + legendItem(COL[1], "(π − |c|)/π² (phase at the start)", "2 3"));
-    html("n-branch", `φ₀ comes back as (φ₊ + φ₋)/2. With the phase referenced at the window middle (<code>problem.phase_reference</code> = ${b.problem.phase_reference}) it is uniform; referenced at the start it would be the triangle (π − |c|)/π², whereas the start reference adds an f₀-dependent shift of ${sig(b.phase.shift.min, 3)}–${sig(b.phase.shift.max, 3)} rad.${chi(h)}`);
+    html("n-branch", `φ₀ comes back as (φ₊ + φ₋)/2. The chart takes the phase at mid-observation, and there it is uniform; referenced at the start it would be the triangle (π − |c|)/π², whereas the start reference adds an f₀-dependent shift of ${sig(b.phase.shift.min, 3)}–${sig(b.phase.shift.max, 3)} rad.${chi(h)}`);
   } else {
     const p = d.pole_phase;
     html("p-branch", table(["pole", "kept: shift φ∓ by 0", "lost: move φ± by 2 × " + d.pole_shift], Object.keys(p).map(k => [`sin ι = ${k}`, sig(p[k].kept, 3), sig(p[k].lost, 3)])));
@@ -666,11 +671,11 @@ function branchCard() {
 }
 
 function tripCard() {
-  const b = B(), r = b.round_trip, f = r.float64, g = r.float32, names = [["f0", "f₀ (relative)"], ["fdot", "ḟ (relative)"], ["A", "A (relative)"], ["sky", "sky (unit vector)"], ["sin_iota", "sin ι"], ["z", "z (flow coordinates)"], ["phase_minus", "φ₋ = φ₀ − 2ψ"], ["phase_plus", "φ₊ = φ₀ + 2ψ"], ["signal_median", "signal mismatch, median"], ["signal_max", "signal mismatch, max"]];
+  const b = B(), r = b.round_trip, f = r.float64, g = r.float32, names = [["f0", "f₀ (relative)"], ["fdot", "ḟ (relative)"], ["A", "A (relative)"], ["sky", "sky (unit vector)"], ["sin_iota", "sin ι"], ["z", "z (flow coordinates)"], ["phase_minus", "φ₋ = φ₀ − 2ψ"], ["phase_plus", "φ₊ = φ₀ + 2ψ"], ["signal_median", "signal mismatch, median"], ["signal_p999", "signal mismatch, 99.9% of windows"], ["signal_max_same_response", "signal mismatch, max with the response bins kept"], ["signal_max", "signal mismatch, max"], ["moved_response_windows", "windows whose response bins move"]];
   html("p-trip", table(["round trip", "float64", "float32 flow output"], names.map(([k, n]) => [n, sig(f[k], 2), sig(g[k], 2)])));
   const poles = r.poles;
   html("p-poles", table(["sin ι", "gap", "float64 sin ι", "float64 signal", "float32 sin ι", "float32 signal"], poles.map(p => [p.sin_iota, p.gap, sig(p.float64.sin_iota, 2), sig(p.float64.signal, 2), sig(p.float32.sin_iota, 2), sig(p.float32.signal, 2)])));
-  html("n-trip", `physical → flow → physical over ${b.sources.toLocaleString()} sources (signal mismatch over ${f.signal_sources}). The angles come back only up to the four-fold choice, so the test is on φ± and on the signal itself. In float64 the worst signal mismatch is ${sig(f.signal_max, 2)} (median ${sig(f.signal_median, 2)}). The float32 row feeds the flow's float32-rounded output into the float64 chart, not a full float32 chart, and reaches ${sig(g.signal_max, 2)} (median ${sig(g.signal_median, 2)}). The second table pushes sources to |sin ι| = 1 − gap: sin ι is recovered to ${sig(Math.max(...poles.filter(p => p.gap >= 1e-6).map(p => p.float64.sin_iota)), 2)} (float64) for gap ≥ 10⁻⁶ and to ${sig(Math.max(...poles.map(p => p.float64.sin_iota)), 2)} at worst, the clip at ±(1 − 10⁻⁶); the float32 signal error is ${sig(Math.min(...poles.map(p => p.float32.signal)), 2)}–${sig(Math.max(...poles.map(p => p.float32.signal)), 2)}.`);
+  html("n-trip", `physical → flow → physical over ${b.sources.toLocaleString()} sources (signal mismatch over the sources of ${f.signal_sources.toLocaleString()} windows). A window’s response bins move when rounding takes a source’s f₀T across a half bin, where jaxgb’s rint(f₀T) recentres its response: ${f.moved_response_windows} windows in float64, ${g.moved_response_windows} in float32. The angles come back only up to the four-fold choice, so the test is on φ± and on the signal itself. In float64 the worst signal mismatch is ${sig(f.signal_max, 2)} (median ${sig(f.signal_median, 2)}). The float32 row feeds the flow's float32-rounded output into the float64 chart, not a full float32 chart, and reaches ${sig(g.signal_max_same_response, 2)} with the response bins kept and ${sig(g.signal_max, 2)} over all windows (median ${sig(g.signal_median, 2)}). The second table pushes sources to |sin ι| = 1 − gap: sin ι is recovered to ${sig(Math.max(...poles.filter(p => p.gap >= 1e-6).map(p => p.float64.sin_iota)), 2)} (float64) for gap ≥ 10⁻⁶ and to ${sig(Math.max(...poles.map(p => p.float64.sin_iota)), 2)} at worst, the clip at ±(1 − 10⁻⁶); the float32 signal error is ${sig(Math.min(...poles.map(p => p.float32.signal)), 2)}–${sig(Math.max(...poles.map(p => p.float32.signal)), 2)}.`);
 }
 
 function phaseCard() {
@@ -684,27 +689,27 @@ function phaseCard() {
       layers: ls.map(x => ({line: x.l, color: x.c, width: 2})),
       hover: ({x}) => { const i = nearest(ls[0].l.map(p => p[0]), x); return {cross: ls[0].l[i][0], html: `<b>r ≈ ${ls[0].l[i][0].toFixed(2)}</b>` + ls.map(l => trow(l.c, `${l.n}: ${sig(l.l[i][1], 3)}`)).join("")}; }});
     html("lg-phase", ls.map(x => legendItem(x.c, `phase at the ${x.n}`)).join(""));
-    html("n-phase", `The Fisher correlation of f₀ with the phase φ over ${ph.sources} sources of the band (${v === "cond" ? "the other parameters held" : "all others marginalised"}). Referenced at the window start the median is ${ph.start[med].toFixed(3)}; at the middle it is ${ph.middle[med].toFixed(3)}. ${v === "cond" ? `ḟ with φ goes ${ph.start.fdot_phi_conditional_median.toFixed(3)} → ${ph.middle.fdot_phi_conditional_median.toFixed(3)}.` : `ḟ with φ goes ${ph.start.fdot_phi_marginal_median.toFixed(3)} → ${ph.middle.fdot_phi_marginal_median.toFixed(3)}.`} Moving the reference from the middle to the start shifts the phase by ${sig(sh.min, 3)}–${sig(sh.max, 3)} rad (chirp part ≤ ${sig(sh.chirp_part_max, 3)}), so φ and f₀ are almost the same parameter. Referencing t at the middle removes most of that shift.`);
+    html("n-phase", `The Fisher correlation of f₀ with the phase φ over ${ph.sources} sources of the subband (${v === "cond" ? "the other parameters held" : "all others marginalised"}). Referenced at the window start the median is ${ph.start[med].toFixed(4)} ± ${sig(ph.start.se[med], 1)}; at the middle it is ${ph.middle[med].toFixed(4)} ± ${sig(ph.middle.se[med], 1)}. ${v === "cond" ? `ḟ with φ goes ${ph.start.fdot_phi_conditional_median.toFixed(3)} → ${ph.middle.fdot_phi_conditional_median.toFixed(3)}.` : `ḟ with φ goes ${ph.start.fdot_phi_marginal_median.toFixed(3)} → ${ph.middle.fdot_phi_marginal_median.toFixed(3)}.`} Moving the reference from the middle to the start shifts the phase by ${sig(sh.min, 3)}–${sig(sh.max, 3)} rad (chirp part ≤ ${sig(sh.chirp_part_max, 3)}), so φ and f₀ are almost the same parameter. Referencing t at the middle removes most of that shift.`);
   } else {
-    const pts = ph.middle.phi_std.map((m, i) => [Math.log10(m), Math.log10(ph.start.phi_std[i])]), lo = Math.min(...pts.flat()), hi = Math.max(...pts.flat());
+    const singular = Math.max(ph.start.singular, ph.middle.singular), pts = ph.middle.phi_std.map((m, i) => [Math.log10(m), Math.log10(ph.start.phi_std[i])]).filter(p => p.every(Number.isFinite)), lo = Math.min(...pts.flat()), hi = Math.max(...pts.flat());
     chart(host, {x: pad([lo, hi], 0.04), y: pad([lo, hi], 0.04), xlog: true, ylog: true, xlabel: "σ(φ), middle reference [rad]", ylabel: "σ(φ), start reference [rad]", label: "phase uncertainty, start against middle", H: 320,
       layers: [{line: [[lo, lo], [hi, hi]], color: "var(--ink-2)", width: 1, dash: "4 3"}, {dots: pts, color: "var(--c1)", opacity: 0.5}],
       hover: h => { const hit = nearestPoint(pts, h); if (!hit) return null; const [[x, y]] = hit; return {ring: [x, y], html: trow("var(--c1)", `middle ${sig(10 ** x, 3)}, start ${sig(10 ** y, 3)}`)}; }});
-    html("lg-phase", legendDot("var(--c1)", `${pts.length} sources`) + legendItem("var(--ink-2)", "equal", "4 3"));
-    html("n-phase", `The Fisher standard deviation of φ in each reference, per source. It is ${sig(ph.phi_std_ratio_median, 3)}× larger at the start (median ${sig(ph.start.phi_std_median, 3)} rad against ${sig(ph.middle.phi_std_median, 3)}): the start phase carries f₀'s uncertainty over half the window. In float32 the start's shift (up to ${sig(sh.max, 3)} rad) would be rounded by a median ${sig(sh.float32_error_median, 2)} rad (max ${sig(sh.float32_error_max, 2)}), another reason to keep the reference at the middle.`);
+    html("lg-phase", legendDot("var(--c1)", `${pts.length} of the sources`) + legendItem("var(--ink-2)", "equal", "4 3"));
+    html("n-phase", `The Fisher standard deviation of φ in each reference, per source${singular ? ` (up to ${singular} of ${ph.sources} left out, their matrix singular in float64)` : ""}. It is ${ph.phi_std_ratio_median.toFixed(4)} ± ${sig(ph.phi_std_ratio_se, 1)} times as large at the start (median ${sig(ph.start.phi_std_median, 3)} rad against ${sig(ph.middle.phi_std_median, 3)}), so once every parameter is free the reference hardly changes what the data say about φ; it changes how φ is tied to f₀ at fixed values of the others. In float32 the start's shift (up to ${sig(sh.max, 3)} rad) would be rounded by a median ${sig(sh.float32_error_median, 2)} rad (max ${sig(sh.float32_error_max, 2)}), another reason to keep the reference at the middle.`);
   }
 }
 
 function meaning() {
-  const n = PG.bands.narrow, f = PG.bands.full, fs = f.flow.map(x => x.std), d = f.degeneracy, f64 = f.round_trip.float64, f32 = f.round_trip.float32, ph = f.phase, rows = f.singularity.rows;
+  const all = BANDS_ORDER.map(k => PG.bands[k]), f = B(), fs = f.flow.map(x => x.std), d = f.degeneracy, f64 = f.round_trip.float64, f32 = f.round_trip.float32, ph = f.phase, rows = f.singularity.rows;
   const cmax = Math.max(...rows.map(r => r.cond_angles).filter(Number.isFinite));
   html("meaning", [
-    `<b>The prior is uniform in orientation.</b> sin ι, ψ and φ₀ are uniform, and the χ²/dof of each histogram is in the notes of card 1 and card 5. κ, the SNR of one amplitude unit averaged over ι, sets the SNR-7 line on the <a href="../f0-fdot-amplitude/f0-fdot-amplitude.html">f₀, ḟ, A page</a>.`,
-    `<b>The flow predicts z±, not the angles.</b> z± = A(1 ∓ s)²/4 · e^{i(φ₀ ± 2ψ)} are the two circular components of the polarization ellipse. Their warped Re/Im have std ${sig(Math.min(...fs), 3)}–${sig(Math.max(...fs), 3)} (narrow ${sig(Math.min(...n.flow.map(x => x.std)), 3)}–${sig(Math.max(...n.flow.map(x => x.std)), 3)}) against ≈ 1 for the other coordinates.`,
+    `<b>The galaxy is uniform in orientation, the inferred sources are not.</b> Keeping the loudest S favours face-on binaries: |sin ι| &gt; 0.75 for ${all.map((b, i) => `${pct(b.stratified.values.pole_share, 2)} ± ${pct(b.stratified.se.pole_share, 2)} (${i + 1})`).join(", ")} by subband, against 25%. φ₀ stays uniform, and so does ψ to within ${pct(Math.max(...all.map(flatness)), 1)} per bin. κ, the SNR of one amplitude unit averaged over ι, sets the SNR-7 line on the <a href="../f0-fdot-amplitude/f0-fdot-amplitude.html">f₀, ḟ, A page</a>.`,
+    `<b>The flow predicts z±, not the angles.</b> z± = A(1 ∓ s)²/4 · e^{i(φ₀ ± 2ψ)} are the two circular components of the polarization ellipse. Their warped Re/Im have std ${sig(Math.min(...fs), 3)}–${sig(Math.max(...fs), 3)} in subband ${S.band.slice(4)}; the mean over the four is ${all.map((b, i) => `${sig(mean(b.flow.map(x => x.std)), 2)} (${i + 1})`).join(", ")} by subband.`,
     `<b>The angles are singular where the chart is not.</b> The Fisher condition number is ${sig(cmax, 2)} in (ln A, s, ψ, φ₀) toward the poles, ${sig(Math.max(...rows.map(r => r.cond_z).filter(Number.isFinite)), 3)} in z and ≤ ${sig(Math.max(...rows.map(r => r.cond_flow).filter(Number.isFinite)), 2)} in the flow's coordinates.`,
     `<b>Four angle choices are one signal.</b> (ψ + kπ/2, φ₀ + (k mod 2)π) agree to ${sig(Math.max(...d.variants.map(v => v.signal)), 2)}, against ${sig(d.wrong_step_median, 3)} for a wrong step, so evaluation must compare signals or z±, never ψ and φ₀ one by one. At a pole only one phase survives.`,
-    `<b>The round trip is exact to the float.</b> Signal mismatch ${sig(f64.signal_max, 2)} in float64 and ${sig(f32.signal_max, 2)} from a float32 flow output; sin ι is recovered to ${sig(Math.max(...f.round_trip.poles.filter(p => p.gap >= 1e-6).map(p => p.float64.sin_iota)), 2)} for gap ≥ 10⁻⁶.`,
-    `<b>The phase is referenced at the window middle.</b> That cuts corr(f₀, φ) from ${ph.start.f0_phi_conditional_median.toFixed(2)} to ${ph.middle.f0_phi_conditional_median.toFixed(2)} (narrow-B ${n.phase.middle.f0_phi_conditional_median.toFixed(2)}) and makes the returned φ₀ uniform; the start reference's phase also needs shifts of up to ${sig(ph.shift.max, 3)} rad, which float32 rounds by up to ${sig(ph.shift.float32_error_max, 2)} rad.`,
+    `<b>The round trip is exact to the float.</b> Signal mismatch at most ${sig(f64.signal_max_same_response, 2)} in float64 and ${sig(f32.signal_max_same_response, 2)} from a float32 flow output, unless rounding moves a response by a bin (${f32.moved_response_windows} of ${f32.signal_sources.toLocaleString()} windows in float32, up to ${sig(f32.signal_max, 2)}); sin ι is recovered to ${sig(Math.max(...f.round_trip.poles.filter(p => p.gap >= 1e-6).map(p => p.float64.sin_iota)), 2)} for gap ≥ 10⁻⁶.`,
+    `<b>The phase is taken at mid-observation.</b> That cuts corr(f₀, φ) from ${ph.start.f0_phi_conditional_median.toFixed(2)} to ${ph.middle.f0_phi_conditional_median.toFixed(2)} in this subband and makes the returned φ₀ uniform; the start reference's phase also needs shifts of up to ${sig(ph.shift.max, 3)} rad, which float32 rounds by up to ${sig(ph.shift.float32_error_max, 2)} rad.`,
   ].map(t => `<li>${t}</li>`).join(""));
 }
 
@@ -807,7 +812,7 @@ def with_chi2(tree):
 
 
 def page_data(drawn: dict) -> dict:
-    """What the page plots, per band."""
+    """What the page plots, per subband."""
     bands = {}
     for band in BANDS:
         b = {k: v for k, v in drawn["bands"][band].items() if k != "seconds"}
@@ -819,6 +824,12 @@ def page_data(drawn: dict) -> dict:
     for band in BANDS:
         data["bands"][band]["test_vectors"] = drawn["bands"][band]["test_vectors"]
     return data
+
+
+def window_range(data: dict) -> str:
+    """The fewest and most stratified windows of a subband."""
+    counts = [b["windows"] for b in data["bands"].values()]
+    return f"{min(counts):,}–{max(counts):,}"
 
 
 def referenced(tree, path=""):
@@ -836,11 +847,16 @@ def referenced(tree, path=""):
 def report(data: dict) -> None:
     """Print every number the README quotes."""
     for band, b in data["bands"].items():
-        print(f"== {band}: {b['windows']} windows, {b['sources']} sources, phase reference {b['problem']['phase_reference']}")
+        st, ph = b["stratified"], b["phase"]
+        print(f"== {band}: {b['windows']} windows, {b['sources']} sources, {st['blocks']} blocks")
+        print("  stratified: " + "; ".join(f"{k} {v:.5g} +- {st['se'][k]:.2g}" for k, v in st["values"].items()))
+        print(f"  iid: {st['iid']}; abs z max {b['abs_z_max']:.3f}")
+        print("  phase medians: " + "; ".join(f"{n} {k} {ph[n][k]:.5g} +- {v:.2g}" for n in ("start", "middle") for k, v in ph[n]["se"].items()))
+        print(f"  phi std ratio {ph['phi_std_ratio_median']:.5f} +- {ph['phi_std_ratio_se']:.2g}; singular {ph['start']['singular']}, {ph['middle']['singular']} of {ph['sources']}")
         print("  chi2/dof: " + "; ".join(f"{p.split('/', 1)[1]} {h['chi2']:.0f}/{h['dof']}" for p, h in referenced(b)))
         tv = b["test_vectors"]
         e = port_errors(tv["rows"])
-        print(f"  python port vs test vectors (max, angles wrapped): " + ", ".join(f"{k} {v:.2e}" for k, v in e.items()) + f"; ellipse identity {tv['ellipse_identity']:.2e}")
+        print("  python port vs test vectors (max, angles wrapped): " + ", ".join(f"{k} {v:.2e}" for k, v in e.items()) + f"; ellipse identity {tv['ellipse_identity']:.2e}")
         zs = [f["std"] for f in b["flow"]]
         fs = b["flow_std"]
         print(f"  z std {min(zs):.3f}-{max(zs):.3f} ({[round(z, 3) for z in zs]}); f0, fdot, l, b std {[round(f, 3) for f in fs[:4]]}; z/other {sum(zs) / 4 / (sum(fs[:4]) / 4):.2f}")
@@ -850,12 +866,16 @@ def report(data: dict) -> None:
         h = b["helicity"]
         sin = b["physical"]["orientation"]["sin iota"]
         pos = sum(c for c, hi in zip(sin["counts"], sin["edges"][1:]) if hi <= 0) / sum(sin["counts"])
+        ends = sum(c for c, lo, hi in zip(sin["counts"], sin["edges"], sin["edges"][1:]) if max(abs(lo), abs(hi)) > 0.7501) / sum(sin["counts"])
+        print(f"  share |sin iota| > 0.75: {ends:.4f}")
         print(f"  axis ratio median {hist_quantile(h['axis ratio'], 0.5):.3f}, check {b['axis_ratio_check']:.2e}; share sin iota<0 {pos:.3f}; split {b['split_check']:.2e}")
         q = h["log10 |z+|/|z-|"]
         print(f"  share log10|z+|/|z-| < 0 (z- larger) {sum(c for c, hi in zip(q['counts'], q['edges'][1:]) if hi <= 0) / sum(q['counts']):.3f}")
         d, r64, r32, ph, sg = b["degeneracy"], b["round_trip"]["float64"], b["round_trip"]["float32"], b["phase"], b["singularity"]
         print(f"  four equivalent: signal <= {max(v['signal'] for v in d['variants']):.2e}, z <= {max(v['z'] for v in d['variants']):.2e}, wrong step median {d['wrong_step_median']:.4f}; branches {d['branch_counts']}; phi0 offset {d['branch_phi0_offset']:.2e}")
         print(f"  pole: kept {[v['kept'] for v in d['pole_phase'].values()]}, lost {[v['lost'] for v in d['pole_phase'].values()]} (2 sin {2 * d['pole_shift']:.1f} = {2 * math.sin(2 * d['pole_shift']):.4f})")
+        for name, r in (("f64", r64), ("f32", r32)):
+            print(f"  round trip {name}: p99.9 {r['signal_p999']:.2e}, max same response {r['signal_max_same_response']:.2e}, moved {r['moved_response_windows']} of {r['signal_sources']}")
         print(f"  round trip signal_max f64 {r64['signal_max']:.2e} f32 {r32['signal_max']:.2e}; median {r64['signal_median']:.2e} / {r32['signal_median']:.2e}; poles sin_iota err f64 {[p['float64']['sin_iota'] for p in b['round_trip']['poles']]}")
         print(f"  corr(f0, phi) cond start {ph['start']['f0_phi_conditional_median']:.3f} -> middle {ph['middle']['f0_phi_conditional_median']:.3f}; marginal {ph['start']['f0_phi_marginal_median']:.3f} -> {ph['middle']['f0_phi_marginal_median']:.3f}; sigma ratio {ph['phi_std_ratio_median']:.3f}; shift {ph['shift']['min']:.3g}-{ph['shift']['max']:.3g}, f32 err max {ph['shift']['float32_error_max']:.3g}")
         rows = sg["rows"]
@@ -864,17 +884,18 @@ def report(data: dict) -> None:
 
 
 def main() -> None:
-    drawn = json.loads((REPORT / "data" / "polarization.json").read_text())
+    source = Path(sys.argv[1]) if len(sys.argv) > 1 else REPORT / "data" / "polarization.json"
+    drawn = json.loads(source.read_text())
     data = page_data(drawn)
     page = (
         PAGE.replace("__PAGE__", json.dumps(data, separators=(",", ":")))
-        .replace("__WINDOWS__", f"{drawn['windows']:,}")
+        .replace("__WINDOWS__", window_range(data))
         .replace(
             "__SUB__",
             f"Built {date.today().isoformat()} from <code>data/polarization.json</code>.",
         )
     )
-    out = REPORT / "polarization.html"
+    out = source.parent / "polarization.html" if len(sys.argv) > 1 else REPORT / "polarization.html"
     out.write_text(page)
     print(f"wrote {out} ({len(page) / 1024:.0f} KiB)")
     report(data)

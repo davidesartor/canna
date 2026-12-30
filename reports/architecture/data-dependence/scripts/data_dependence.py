@@ -6,7 +6,7 @@ At fixed path times t, on fresh training observations (the velocity the sampler 
 - sensitivity: the Jacobian of the velocity in the whitened data, its squared norm per window bin,
   split into the slot's own band (the bins holding 95% of its source's power), the other sources'
   bands and the rest, and against the distance from its own f0 bin.
-The record goes to a JSON that build_page.py, beside this script, turns into the page.
+One record per subband the run trained on, data/<tag>-band<b>.json; build_page.py makes the page.
 
 Run from the repo root on the run's commit (slurm/run-src.sh), as data_dependence.sbatch does:
     LISA_RUN=<run> uv run --extra cuda --frozen python reports/architecture/data-dependence/scripts/data_dependence.py [tag]
@@ -16,7 +16,6 @@ import json
 import sys
 import time
 import warnings
-from functools import partial
 from pathlib import Path
 
 warnings.filterwarnings("ignore")
@@ -26,52 +25,54 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 from einops import reduce
-from jaxtyping import Array, Float, Key
+from jaxtyping import Array, Complex, Float, Key
 
 from canna.lisa import config
-from canna.lisa.network import LisaFlow
+from canna.lisa.network import LisaFlow, path_angle, reference_frame
 from canna.lisa.problem import LisaGB, window_power, window_start
 from canna.lisa.simulator import (
-    sample_physical,
+    sample_galaxies,
+    sample_scene,
     sample_window,
     source_segments,
-    source_snrs,
+    subband_shares,
 )
-from canna.lisa.train import load_trained, train_sample
+from canna.lisa.train import load_trained, train_batch
 
 REPORT = Path(__file__).parents[1]
-COORDINATES = ["f0", "Mc", "l", "b", "Re z+", "Im z+", "Re z-", "Im z-"]
+COORDINATES = ["f0", "fdot", "l", "b", "Re z+", "Im z+", "Re z-", "Im z-"]
 T_GRID = (0.1, 0.5, 0.9, 0.99, 0.999, 0.9999)
-SNR_EDGES = (7.0, 20.0, 60.0, 200.0, 1000.0)
+SNR_EDGES = (0.0, 3.0, 10.0, 30.0, 100.0, 1000.0)
 BAND_POWER = 0.95
 SHARE_BATCHES, SHARE_BATCH = 8, 64
-JACOBIAN_OBSERVATIONS, JACOBIAN_BATCH = 32, 8
+JACOBIAN_OBSERVATIONS = 32
 EXAMPLE_COLUMNS = 512
+GALAXIES = 4
+# a run's subbands holding less than this share of its windows are not probed
+LEAST_SHARE = 0.05
+# the page's slot groups, and the slots its example map shows
+SLOT_GROUPS, EXAMPLE_SLOTS = 8, 16
 
 
 def source_bands(
-    problem: LisaGB, key: Key[Array, ""]
+    problem: LisaGB, key: Key[Array, ""], galaxies: Complex[Array, "G B 3"] | None
 ) -> tuple[Float[Array, " S"], Float[Array, "S F"], Float[Array, " S"]]:
     """train_sample's sources for this key: their snr, whitened power per window bin and f0 bin."""
-    key_c, key_p = jr.split(key, 5)[:2]
+    key_c, key_p = jr.split(key, 4)[:2]
     f = sample_window(problem, key_c)
-    p = sample_physical(problem, key_p, f)
-    idxs, segments = source_segments(problem, p, f)
+    scene = sample_scene(problem, key_p, f, galaxies)
+    idxs, segments = source_segments(problem, scene.p, f)
+    inside = (idxs >= 0) & (idxs < problem.window_bins)
+    bins = jnp.clip(idxs, 0, problem.window_bins - 1)
     power = reduce(
-        2
-        * jnp.abs(segments) ** 2
-        / window_power(problem, f)[jnp.clip(idxs, 0, problem.window_bins - 1)],
-        "s n c -> s n",
-        "sum",
+        2 * jnp.abs(segments) ** 2 / window_power(problem, f)[bins], "s n c -> s n", "sum"
     )
     rows = jnp.arange(problem.n_sources)[:, None]
-    dense = (
-        jnp.zeros((problem.n_sources, problem.window_bins)).at[rows, idxs].add(power)
-    )
+    dense = jnp.zeros((problem.n_sources, problem.window_bins))
     return (
-        source_snrs(problem, p, f),
-        dense,
-        p[:, 0] * problem.t_obs - window_start(problem, f),
+        scene.snr,
+        dense.at[rows, bins].add(power * inside),
+        scene.p[:, 0] * problem.t_obs - window_start(problem, f),
     )
 
 
@@ -87,15 +88,21 @@ def band_masks(power: np.ndarray) -> np.ndarray:
 
 
 def velocity(
+    problem: LisaGB,
     flow: LisaFlow,
     xt: Float[Array, "S X"],
     t: Float[Array, ""],
     y: Float[Array, "F 6"],
     f: Float[Array, ""],
-) -> Float[Array, "S X"]:
-    """The velocity (m - xt) / (1 - t) the sampler follows, m the flow's mean of x1."""
-    m, _ = jnp.split(flow(xt, t, y, f), 2, axis=-1)
-    return (m - xt) / (1 - t)
+) -> tuple[Float[Array, "S X"], Float[Array, "S X"]]:
+    """The straight path's velocity (x1 - xt) / (1 - t), and the mean x1 the flow implies at xt."""
+    delta, m = flow(problem, xt, t, y, f)
+    mu, log_sigma = reference_frame(problem, delta, f)
+    sigma, theta = jnp.exp(log_sigma), path_angle(log_sigma, t)
+    # w = k sin + z0 cos and m = E[k cos - z0 sin], so E[k] = w sin + m cos
+    w = (xt - t * mu) / jnp.hypot(sigma * t, 1 - t)
+    x1 = mu + sigma * (w * jnp.sin(theta) + m * jnp.cos(theta))
+    return (x1 - xt) / (1 - t), x1
 
 
 def offset_rings(window_bins: int) -> list[int]:
@@ -106,31 +113,38 @@ def offset_rings(window_bins: int) -> list[int]:
     return edges
 
 
-def main(tag: str | None) -> None:
-    cfg = config.load_run()
-    out = REPORT / "data" / f"{tag or cfg.run}.json"
-    problem, flow, epoch = load_trained(cfg)
-    n_bins, n_slots, n_coords = problem.window_bins, problem.n_sources, len(COORDINATES)
+def probe_subband(cfg: config.Config, band: int, problem: LisaGB, flow: LisaFlow) -> dict:
+    """The record of one subband."""
+    n_bins, n_slots = problem.window_bins, problem.n_sources
     started = time.perf_counter()
 
-    v = velocity
+    galaxies = sample_galaxies(problem, jr.key(299), GALAXIES)
     draws = jax.jit(
-        jax.vmap(
-            lambda key, t: train_sample(problem, key, jnp.full((2,), t)),
-            in_axes=(0, None),
+        lambda key, t: train_batch(problem, key, jnp.full((SHARE_BATCH, 2), t), galaxies)
+    )
+    # train_batch splits its key into the observations'
+    bands = jax.jit(
+        lambda key: jax.vmap(lambda k: source_bands(problem, k, galaxies))(
+            jr.split(key, SHARE_BATCH)
         )
     )
-    bands = jax.jit(jax.vmap(partial(source_bands, problem)))
+
     @eqx.filter_jit
     def batched(flow, xt, t, y, f):
-        return jax.vmap(lambda xt, y, f: v(flow, xt, t, y, f))(xt, y, f)
+        return jax.vmap(lambda xt, y, f: velocity(problem, flow, xt, t, y, f)[0])(xt, y, f)
 
     @eqx.filter_jit
-    def jacobian(flow, xt, t, y, f):
-        return jax.vmap(lambda xt, y, f: jax.jacrev(lambda y: v(flow, xt, t, y, f))(y))(xt, y, f)
+    def jacobian_power(flow, xt, t, y, f):
+        def one(inputs):
+            xt, y, f = inputs
+            J = jax.jacrev(lambda y: velocity(problem, flow, xt, t, y, f)[0])(y)
+            return reduce(jnp.square(J.astype(jnp.float32)), "s x f c -> s x f", "sum")
+
+        # one observation at a time: its Jacobian has a row per slot and coordinate
+        return jax.lax.map(one, (xt, y, f))
 
     # every t sees the same observations: their sources' snr, bands and f0 bins once
-    keys = [jr.split(jr.key(300 + k), SHARE_BATCH) for k in range(SHARE_BATCHES)]
+    keys = [jr.key(300 + k) for k in range(SHARE_BATCHES)]
     snr, power, f0_bin = (
         np.concatenate(a) for a in zip(*(map(np.asarray, bands(k)) for k in keys))
     )
@@ -145,6 +159,8 @@ def main(tag: str | None) -> None:
     snr_bin = np.clip(np.digitize(snr, SNR_EDGES) - 1, 0, len(SNR_EDGES) - 2)
     rings = offset_rings(n_bins)
     stride = max(1, n_bins // EXAMPLE_COLUMNS)
+    slot_groups = np.array_split(np.arange(n_slots), min(n_slots, SLOT_GROUPS))
+    shown = np.unique(np.linspace(0, n_slots - 1, min(n_slots, EXAMPLE_SLOTS)).round().astype(int))
     ring = np.clip(
         np.searchsorted(
             rings, np.abs(np.arange(n_bins) - f0_bin[..., None]), side="right"
@@ -155,38 +171,28 @@ def main(tag: str | None) -> None:
     )
     ring_counts = np.stack([(ring == r).sum(-1) for r in range(len(rings) - 1)], -1)
 
-    shares, jac = [], []
+    shares, jac, centres = [], [], []
     for t in T_GRID:
         # the velocity, with x_t swapped for another base draw, with the data swapped for another observation's
         parts = {k: [] for k in ("v", "x", "y")}
-        jac_maps = []
-        for k, batch_keys in enumerate(keys):
-            b = draws(batch_keys, t)
+        for k, key in enumerate(keys):
+            b = draws(key, t)
             tt = jnp.asarray(t)
-            parts["v"].append(np.asarray(batched(flow, b.xt[:, 0], tt, b.y, b.f)))
-            parts["x"].append(np.asarray(batched(flow, b.xt[:, 1], tt, b.y, b.f)))
+            xt, xt_other = ((1 - t) * b.z0[:, i] + t * b.x1 for i in range(2))
+            parts["v"].append(np.asarray(batched(flow, xt, tt, b.y, b.f)))
+            parts["x"].append(np.asarray(batched(flow, xt_other, tt, b.y, b.f)))
             parts["y"].append(
-                np.asarray(batched(flow, b.xt[:, 0], tt, jnp.roll(b.y, 1, axis=0), b.f))
+                np.asarray(batched(flow, xt, tt, jnp.roll(b.y, 1, axis=0), b.f))
             )
-            for lo in range(
-                0,
-                min(JACOBIAN_OBSERVATIONS - k * SHARE_BATCH, SHARE_BATCH),
-                JACOBIAN_BATCH,
-            ):
-                sl = slice(lo, lo + JACOBIAN_BATCH)
-                J = jacobian(flow, b.xt[sl, 0], tt, b.y[sl], b.f[sl])
-                jac_maps.append(
-                    np.asarray(
-                        reduce(
-                            jnp.square(J.astype(jnp.float32)),
-                            "b s x f c -> b s x f",
-                            "sum",
-                        )
-                    )
-                )
+            centres.append(np.asarray(b.f))
+            if k == 0:
+                sl = slice(JACOBIAN_OBSERVATIONS)
+                M = np.asarray(jacobian_power(flow, xt[sl], tt, b.y[sl], b.f[sl]))
         V, VX, VY = (np.concatenate(parts[k]) for k in ("v", "x", "y"))
 
         def share_of(mask):
+            if mask.sum() < 2:
+                return dict(data=None, xt=None, n=int(mask.sum()))
             var = V[mask].var(0)
             return dict(
                 data=(((V - VY)[mask] ** 2).mean(0) / (2 * var)).tolist(),
@@ -199,15 +205,14 @@ def main(tag: str | None) -> None:
                 t=t,
                 all=share_of(np.ones_like(snr, bool)),
                 slot=[
-                    share_of(np.broadcast_to(np.arange(n_slots) == s, snr.shape))
-                    for s in range(n_slots)
+                    share_of(np.broadcast_to(np.isin(np.arange(n_slots), group), snr.shape))
+                    for group in slot_groups
                 ],
                 snr=[share_of(snr_bin == i) for i in range(len(SNR_EDGES) - 1)],
             )
         )
 
         # each slot's squared Jacobian per bin, as shares of its total: own band, other bands, rest; enrichment per ring
-        M = np.concatenate(jac_maps)
         n = len(M)
         total = M.sum(-1)
         split = (
@@ -230,15 +235,7 @@ def main(tag: str | None) -> None:
         jac.append(
             dict(
                 t=t,
-                split=split.mean(0).tolist(),
-                split_snr=[
-                    (
-                        split[snr_bin[:n] == i].mean(0).tolist()
-                        if (snr_bin[:n] == i).any()
-                        else None
-                    )
-                    for i in range(len(SNR_EDGES) - 1)
-                ],
+                split=split.mean((0, 1)).tolist(),
                 enrichment=(
                     np.where(present, enrichment, 0).sum(0)
                     / np.maximum(present.sum(0), 1)
@@ -247,7 +244,7 @@ def main(tag: str | None) -> None:
                 .tolist(),
                 # one observation, summed over coordinates, as each slot's share per `stride` bins
                 example=reduce(
-                    M[0].sum(1) / M[0].sum((1, 2))[:, None],
+                    (M[0].sum(1) / M[0].sum((1, 2))[:, None])[shown],
                     "s (f k) -> s f",
                     "sum",
                     k=stride,
@@ -260,12 +257,12 @@ def main(tag: str | None) -> None:
 
     n_jac = len(M)
     baseline = np.stack([own[:n_jac].mean(-1), others[:n_jac].mean(-1)], -1)
-    record = dict(
+    return dict(
         run=cfg.run,
+        subband=band,
+        f_mhz=float(np.median(np.concatenate(centres))) * 1e3,
         config=cfg.name,
         commit=cfg.commit,
-        epoch=epoch,
-        steps=epoch * cfg.log_interval,
         total_steps=cfg.total_steps,
         weights=cfg.weights,
         bf16=cfg.bf16,
@@ -283,32 +280,39 @@ def main(tag: str | None) -> None:
         shares=shares,
         jacobian=jac,
         baseline=np.concatenate([baseline, 1 - baseline.sum(-1, keepdims=True)], -1)
-        .mean(0)
+        .mean((0, 1))
         .tolist(),
+        slot_groups=[[int(g[0]), int(g[-1])] for g in slot_groups],
         example=dict(
-            snr=snr[0].tolist(),
-            f0_bin=f0_bin[0].tolist(),
-            own=reduce(own[0], "s (f k) -> s f", "max", k=stride).astype(int).tolist(),
+            slots=shown.tolist(),
+            snr=snr[0, shown].tolist(),
+            f0_bin=f0_bin[0, shown].tolist(),
+            own=reduce(own[0, shown], "s (f k) -> s f", "max", k=stride).astype(int).tolist(),
             stride=stride,
         ),
     )
-    with open(out, "w") as fh:
-        json.dump(record, fh)
 
+
+def main(tag: str | None) -> None:
+    cfg = config.load_run()
+    problems, flow, epoch = load_trained(cfg)
     row = lambda label, values: print(
         f"{label:<22}" + " ".join(f"{v:7.3f}" for v in values)
     )
-    print(
-        f"{cfg.name} {cfg.run} epoch {epoch} ({cfg.weights}), {len(snr)} obs, {n_jac} Jacobians -> {out}"
-    )
-    print(f"{'':<22}" + " ".join(f"{n:>7s}" for n in COORDINATES))
-    for s, j in zip(shares, jac):
-        row(f"t {s['t']} data share", s["all"]["data"])
-        row(f"t {s['t']} x_t share", s["all"]["xt"])
-        row(f"t {s['t']} own band", np.asarray(j["split"])[:, :, 0].mean(0))
-    print(
-        "own-band bin fraction per slot", np.asarray(record["baseline"])[:, 0].round(3)
-    )
+    for (band, problem), held in zip(problems.items(), subband_shares(problems)):
+        if held < LEAST_SHARE:
+            continue
+        record = probe_subband(cfg, band, problem, flow)
+        record |= dict(epoch=epoch, steps=epoch * cfg.log_interval)
+        out = REPORT / "data" / f"{tag or cfg.run}-band{band}.json"
+        out.write_text(json.dumps(record))
+        print(f"{cfg.name} {cfg.run} epoch {epoch} ({cfg.weights}), subband {band} -> {out}")
+        print(f"{'':<22}" + " ".join(f"{n:>7s}" for n in COORDINATES))
+        for s, j in zip(record["shares"], record["jacobian"]):
+            row(f"t {s['t']} data share", s["all"]["data"])
+            row(f"t {s['t']} x_t share", s["all"]["xt"])
+            row(f"t {s['t']} own band", np.asarray(j["split"])[:, 0])
+        print(f"own-band bin fraction {record['baseline'][0]:.3f}")
 
 
 if __name__ == "__main__":

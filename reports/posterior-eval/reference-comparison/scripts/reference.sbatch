@@ -1,5 +1,5 @@
 #!/bin/bash
-# Flow draws against the MCMC reference (reference_probe.py beside this file), on CPU, then the page (build_page.py).
+# Flow draws against the MCMC reference (reference_probe.py beside this file), on CPU. It does not touch the page (build_page.py), which reads paper/numbers/results.tex.
 # Settings are name=eval_dir pairs; the records go to reports/posterior-eval/reference-comparison/data/<name>.json.
 # A run needs its --run; the mocks use the narrow-B config. On the working tree's src; from the repo root, PYTHON=<venv python> exported (default .venv/bin/python):
 #     sbatch $CANNA_SBATCH_CPU reports/posterior-eval/reference-comparison/scripts/reference.sbatch --run <run> <run>-32=outputs/runs/<run>/eval/<epoch>-average-32
@@ -30,4 +30,3 @@ echo "date      : $(date)"
 echo "args      : $*"
 "$PYTHON" --version
 "$PYTHON" -u "$HERE/scripts/reference_probe.py" "$@"
-"$PYTHON" "$HERE/scripts/build_page.py"

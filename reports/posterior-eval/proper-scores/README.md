@@ -1,5 +1,7 @@
 # Proper scores: energy score, CRPS and width ratio against the fisher mock (2026-10-30)
 
+**2026-12-27:** Numbers from the 2026-10-30 mock flows of the old narrow and full bands (src at 8310cb3); the probe now reads a run's per-band eval dirs, and the page has to be redone on a trained five-subband run and on new mocks.
+
 ## Takeaways
 
 - **Mocks only, no run yet** (src at 8310cb3). Run rows drop in once a run has an eval of the current layout (`crps_fdot` in place of `crps_mc`); the `dusty-otter-narrow-XS` files of 2026-10-24 stay in `data/` but are filtered out of the page.
@@ -42,14 +44,14 @@
 
 ## How to rebuild
 
-CPU only, ~15 s; from the repo root after `source slurm/unity.env`. The first eval dir is the paired baseline; `--mocks` lists bands whose ladder to score. Narrow-B and full-B drop in by naming their eval dirs (`--band` if the run name lacks `-narrow-`/`-full-`):
+CPU only, ~15 s; from the repo root after `source slurm/unity.env`. The first eval dir is the paired baseline; `--mocks` lists bands whose ladder to score. A run drops in by naming its per-band eval dirs:
 
 ```bash
 sbatch $CANNA_SBATCH_CPU reports/posterior-eval/proper-scores/scripts/scores.sbatch \
-    outputs/runs/<run>/eval/<tag-a> outputs/runs/<run>/eval/<tag-b> --mocks narrow full
+    outputs/runs/<run>/eval/<tag-a>/band<b> outputs/runs/<run>/eval/<tag-b>/band<b> --mocks narrow full
 ```
 
-The job writes `data/<run>-<ode_steps>.json` per eval dir and `data/mocks-<band>.json` per band, then rebuilds the page. The page alone (stdlib only):
+The job writes `data/<run>-<ode_steps>-band<b>.json` per eval dir and `data/mocks-<band>.json` per band, then rebuilds the page. The page alone (stdlib only):
 
 ```bash
 uv run --frozen python reports/posterior-eval/proper-scores/scripts/build_page.py

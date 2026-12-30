@@ -1,4 +1,4 @@
-"""Write sky.html from data/sky.json: LisaGB's galactic sky prior, per component, in three frames, against the chart.
+"""Write sky.html from data/sky.json: LisaGB's galactic sky prior, per component, in three frames, and the sky of the sources each subband infers.
 
 Standard library only; run from the repo root:
     uv run --frozen python reports/prior/sky/scripts/build_page.py
@@ -11,7 +11,7 @@ from datetime import date
 from pathlib import Path
 
 REPORT = Path(__file__).parents[1]
-BANDS = ("narrow", "full")
+BANDS = [f"band{i}" for i in range(1, 6)]
 # the retired Gaussian sky proxy's centre: the galactic centre in ecliptic coordinates, which jaxgb read as (RA, Dec)
 OLD_PROXY_RADEC = (4.6574, -0.0966)
 PAGE = r"""<!doctype html>
@@ -104,8 +104,8 @@ td.on, th.on { background: color-mix(in srgb, var(--c1) 10%, transparent); }
 <main>
 <p class="nav">The LisaGB prior by parameter group: <a data-page="../f0-fdot-amplitude/f0-fdot-amplitude.html" href="../f0-fdot-amplitude/f0-fdot-amplitude.html">f₀, ḟ, A</a> · <a data-page="../polarization/polarization.html" href="../polarization/polarization.html">polarization</a> · <b>sky</b> · <a data-page="../response-span/response-span.html" href="../response-span/response-span.html">response span</a> · <a data-page="../source-count/source-count.html" href="../source-count/source-count.html">source count</a></p>
 <h1>The LisaGB prior: sky</h1>
-<p class="sub">Where on the sky a source sits: the galactic mixture of <code>sample_sky</code> (a bulge Gaussian, a thick and a thin Laplace disk in (l, sin b), and an isotropic floor), each part on its own and summed, in the galactic, ecliptic and equatorial frames, against the quadrature of <code>sky_log_density</code>; then why the frame matters to LISA, whether the rotations are exact, and how (l, b) reach the flow. The sky does not depend on the band, so there is no band picker. __SUB__</p>
-<div class="bar"><div class="row" style="margin:0"><span class="k">Frame</span><span class="seg" id="frame"></span><span class="k">Part</span><span class="seg" id="part"></span></div></div>
+<p class="sub">Where on the sky a source sits: the galactic mixture of <code>sample_sky</code> (a bulge Gaussian, a thick and a thin Laplace disk in (l, sin b), and an isotropic floor), each part on its own and summed, in the galactic, ecliptic and equatorial frames, against the quadrature of <code>sky_log_density</code>; then why the frame matters to LISA, whether the rotations are exact, and how (l, b) reach the flow. A galaxy draws every source's sky independently of its band; the subband picker chooses the sources to infer, the loudest S of a window. __SUB__</p>
+<div class="bar"><div class="row" style="margin:0"><span class="k">Frame</span><span class="seg" id="frame"></span><span class="k">Part</span><span class="seg" id="part"></span><span class="k">Subband</span><span class="seg" id="band"></span></div></div>
 <div class="tiles" id="tiles"></div>
 <div class="card">
   <h2>Where on the sky does the prior put sources?</h2>
@@ -155,7 +155,7 @@ td.on, th.on { background: color-mix(in srgb, var(--c1) 10%, transparent); }
   <h3>How much mass sits near the wrap at l = ±π?</h3>
   <p class="note" id="n-wrap"></p>
   <div class="tablewrap" id="t-wrap"></div>
-  <h3>Is every source's sky the same, and is it independent of the other coordinates?</h3>
+  <h3>Does a source's sky depend on its SNR rank or on the other coordinates?</h3>
   <p class="note" id="n-slots"></p>
   <div class="pair"><div class="tablewrap" id="t-slots"></div><div class="tablewrap" id="t-corr"></div></div>
 </div>
@@ -170,8 +170,8 @@ const DEG = Math.PI / 180, TAU = 2 * Math.PI, deg = v => v / DEG;
 const FRAMES = [["galactic", "galactic (l, b)", "l", "b"], ["ecliptic", "ecliptic (λ, β)", "λ", "β"], ["equatorial", "equatorial (RA, Dec)", "RA", "Dec"]];
 const NAMES = PG.sky.components.names;
 const PARTS = [["sum", "sum", "var(--ink)"], ["bulge", NAMES[0], "var(--c2)"], ["thick", NAMES[1], "var(--c1)"], ["thin", NAMES[2], "var(--c3)"], ["floor", NAMES[3], "var(--c4)"]];
-const CHOICES = {frame: FRAMES.map(f => f[0]), part: PARTS.map(p => p[0]), src: ["sky", "windows"], band: ["narrow", "full"]};
-const S = {frame: "galactic", part: "sum", src: "sky", band: "full"};
+const CHOICES = {frame: FRAMES.map(f => f[0]), part: PARTS.map(p => p[0]), src: ["sky", "windows"], band: Object.keys(PG.bands)};
+const S = {frame: "galactic", part: "sum", src: "sky", band: "band3"};
 const partName = id => PARTS.find(p => p[0] === id)[1];
 const partColor = id => PARTS.find(p => p[0] === id)[2];
 const partIndex = id => PARTS.findIndex(p => p[0] === id) - 1;
@@ -179,9 +179,12 @@ const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 const sig = (v, n = 3) => Number.isFinite(v) ? (Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0) ? v.toExponential(n - 1) : (+v.toPrecision(n)).toString()) : "–";
 const pct = (v, d = 1) => `${(100 * v).toFixed(d)}%`;
 const sum = a => a.reduce((x, y) => x + y, 0);
+const many = n => n >= 1e9 ? `${(n / 1e9).toFixed(2)}×10⁹` : n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e8 ? 0 : 1)}M` : n.toLocaleString();
+const pm = (v, e, d = 1) => `${pct(v, d)} <span style="color:var(--muted)">± ${sig(100 * e, 1)}</span>`;
 const sup = e => String(e).replace("-", "⁻").replace(/\d/g, d => "⁰¹²³⁴⁵⁶⁷⁸⁹"[d]);
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-const W1 = PG.bands.full, SD = PG.sky_draws, CH = PG.chart, LI = PG.lisa, RT = PG.checks.rotation;
+let W1 = PG.bands[S.band];
+const SD = PG.sky_draws, SE = PG.sky_se, CH = PG.chart, LI = PG.lisa, RT = PG.checks.rotation;
 
 const marks = {};
 function seg(id, items, key) {
@@ -193,7 +196,8 @@ function seg(id, items, key) {
 }
 seg("frame", FRAMES.map(([k, n]) => [k, n.replace(/ \(.*/, "")]), "frame");
 seg("part", PARTS.map(([k, n]) => [k, n]), "part");
-seg("src", [["sky", `2²⁰ sky draws, per part`], ["windows", `${W1.sources.toLocaleString()} training-window sources`]], "src");
+seg("src", [["sky", `${many(PG.sky_draws.n)} sky draws, per part`], ["windows", "the subband's inferred sources"]], "src");
+seg("band", Object.keys(PG.bands).map(k => [k, k.slice(4)]), "band");
 
 // state in the address bar: #frame=galactic&part=sum&src=sky (and band, carried to the sibling pages)
 function readHash() {
@@ -318,13 +322,14 @@ function skyPixels(frame, part) {
 const partKey = id => id === "sum" ? "sum" : partName(id);
 
 function tiles() {
-  const P = W1.sky.abs_lat_below_10deg, W = W1.sky.within_rad_of_centre, fl = W1.flow, wr = CH.near_wrap["0.1"];
+  const P = Object.fromEntries(Object.entries(SD.abs_lat_below_10deg).map(([k, v]) => [k, v.sum.draws])), W = Object.fromEntries(Object.entries(SD.within_rad_of_centre.sum).map(([k, v]) => [k, v.draws])), fl = W1.flow, wr = CH.near_wrap["0.1"];
+  const err = f => `± ${sig(100 * SE.abs_lat_below_10deg[f].sum, 1)} points`, flowErr = sig(Math.max(...W1.se.flow.map(f => f.std)), 1);
   document.getElementById("tiles").innerHTML = [
-    ["|b| < 10°, galactic", pct(P.galactic), "the plane holds the draws"],
-    ["|β| < 10°, ecliptic", pct(P.ecliptic), `the plane crosses the ecliptic at ${LI.galactic_to_ecliptic_tilt_deg.toFixed(0)}°`],
-    ["|Dec| < 10°, equatorial", pct(P.equatorial), "jaxgb's frame"],
+    ["|b| < 10°, galactic", pct(P.galactic), `${err("galactic")} on ${many(SD.n)} draws`],
+    ["|β| < 10°, ecliptic", pct(P.ecliptic), `${err("ecliptic")}; tilted ${LI.galactic_to_ecliptic_tilt_deg.toFixed(0)}° to the ecliptic`],
+    ["|Dec| < 10°, equatorial", pct(P.equatorial), `${err("equatorial")}; jaxgb's frame`],
     ["within 0.5 rad of the centre", pct(W["0.5"], 0), `${pct(W["0.1"], 0)} within 0.1 rad`],
-    ["flow std of l / b", fl.map(f => f.std.toFixed(3)).join(" / "), "galactic (l, b) over GALACTIC_SCALE"],
+    ["flow std of l / b", fl.map(f => f.std.toFixed(3)).join(" / "), `subband ${S.band.slice(4)}'s inferred sources, ± ${flowErr}`],
     ["within 0.1 rad of l = ±π", pct(wr.draws, 2), `where the flow's l jumps by ${(2 * CH.wrap_flow[0]).toFixed(1)}`],
     ["frame round trip", `${sig(RT.round_trip_rad.equatorial_max, 2)} rad`, `centre ${sig(RT.centre_err_arcsec, 2)}″ from Hipparcos`],
   ].map(([k, v, d]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="d">${d}</div></div>`).join("");
@@ -384,7 +389,7 @@ function compCard() {
   const P = CH.parts, Wd = SD.within_rad_of_centre;
   const rows = [
     ["weight w", ...PARTS.map(([id], j) => j ? pct(c.weights[j - 1], 2) : "1")],
-    ["drawn share (2²⁰ draws)", ...PARTS.map(([id], j) => j ? pct(SD.component_counts[j - 1] / n, 2) : pct(1, 0))],
+    [`drawn share (${many(n)} draws)`, ...PARTS.map(([id], j) => j ? pct(SD.component_counts[j - 1] / n, 2) : pct(1, 0))],
     ["scales (l, sin b)", "–", ...c.scales.map(scale)],
     ...FRAMES.map(([f, , , lat]) => [`|${lat}| &lt; 10°`, ...PARTS.map(([id]) => pct(SD.abs_lat_below_10deg[f][partKey(id)].quadrature))]),
     ...["0.1", "0.5"].map(r => [`within ${r} rad of the centre`, ...PARTS.map(([id]) => pct(Wd[partKey(id)][r].quadrature))]),
@@ -393,7 +398,7 @@ function compCard() {
   ];
   html("t-comp", table(["", ...PARTS.map(p => p[1])], rows, on));
   const b = P.bulge, fl = P[NAMES[3]];
-  html("n-comp", `Each part of <code>SKY_WEIGHTS</code> on its own, fitted to a ${c.catalogue_sources.toLocaleString()}-source WD–WD catalogue (the catalogue is not in the repo, so the fit itself is not re-checked here). Shares near the plane and the centre are quadratures of each part's density; the flow columns come from 2²⁰ draws split by the component <code>sample_sky</code> picked. The bulge is ${sig(b.flow_std[0], 2)} flow units wide in l. The isotropic floor holds ${pct(c.weights[3], 2)} of the sources but ${pct(fl.variance_share[1], 0)} of b's second moment (the thick disk ${pct(P[NAMES[1]].variance_share[1], 0)}), so the two set the scale <code>GALACTIC_SCALE</code> divides b by, and the flow's b is far wider than the thin disk the most sources sit in.`);
+  html("n-comp", `Each part of <code>SKY_WEIGHTS</code> on its own, fitted to a ${c.catalogue_sources.toLocaleString()}-source WD–WD catalogue (the catalogue is not in the repo, so the fit itself is not re-checked here). Shares near the plane and the centre are quadratures of each part's density; the flow columns come from ${many(n)} draws split by the component <code>sample_sky</code> picked. The bulge is ${sig(b.flow_std[0], 2)} flow units wide in l. The isotropic floor holds ${pct(c.weights[3], 2)} of the sources but ${pct(fl.variance_share[1], 0)} of b's second moment (the thick disk ${pct(P[NAMES[1]].variance_share[1], 0)}), so the two set the scale <code>GALACTIC_SCALE</code> divides b by, and the flow's b is far wider than the thin disk the most sources sit in.`);
 }
 
 function margCard() {
@@ -409,11 +414,11 @@ function margCard() {
   });
   const out = M.lat.outside, total = sum(M.lat.counts) + out, X = PG.chi2;
   html("lg-marg", legendBox(color, `${total.toLocaleString()} drawn sources${windows ? "" : `, ${partName(S.part)}`}`) + legendItem("var(--ink-2)", windows || S.part === "sum" ? "quadrature of <code>sky_log_density</code>" : `quadrature of the ${partName(S.part)}'s density`, "4 3"));
-  const chi = windows ? X.windows[frame] : X.sky[partKey(S.part)][frame];
-  html("n-marg", `The drawn sources' latitude and longitude in the ${frame} frame against the quadrature marginals. ${windows ? `These are the ${W1.windows.toLocaleString()} full-B training windows' sources (the old page's draws), the sum only${S.part !== "sum" ? "; pick 2²⁰ sky draws to see one part" : ""}.` : `These are 2²⁰ draws of <code>sample_sky</code>, ${S.part === "sum" ? "all of them" : `the ones it drew from the ${partName(S.part)}`}.`} χ²/dof is ${chi.lat.v.toFixed(2)} (${latName}, ${chi.lat.dof} dof) and ${chi.lon.v.toFixed(2)} (${lonName}, ${chi.lon.dof} dof).${out ? ` The galactic latitude histogram spans ±30°; ${out.toLocaleString()} draws (${pct(out / total)}) lie beyond.` : ""}`);
+  const chi = windows ? X.windows[S.band][frame] : X.sky[partKey(S.part)][frame];
+  html("n-marg", `The drawn sources' latitude and longitude in the ${frame} frame against the quadrature marginals. ${windows ? `These are the ${W1.windows.toLocaleString()} subband-${S.band.slice(4)} windows' inferred sources, the sum only${S.part !== "sum" ? "; pick the sky draws to see one part" : ""}.` : `These are ${many(SD.n)} draws of <code>sample_sky</code>, ${S.part === "sum" ? "all of them" : `the ones it drew from the ${partName(S.part)}`}.`} χ²/dof is ${chi.lat.v.toFixed(2)} (${latName}, ${chi.lat.dof} dof) and ${chi.lon.v.toFixed(2)} (${lonName}, ${chi.lon.dof} dof).${out ? ` The galactic latitude histogram spans ±30°; ${out.toLocaleString()} draws (${pct(out / total)}) lie beyond.` : ""}`);
   const cols = FRAMES.flatMap(([f, , lo, la]) => [[f, "lat", `${la}`], [f, "lon", `${lo}`]]);
   const row = (label, o) => [label, ...cols.map(([f, k]) => `${o[f][k].v.toFixed(2)} (${o[f][k].dof})`)];
-  const rows = [row(`training windows (${W1.sources.toLocaleString()}), sum`, X.windows), ...PARTS.map(([id, name]) => row(`2²⁰ draws, ${name}`, X.sky[partKey(id)]))];
+  const rows = [row(`subband ${S.band.slice(4)}'s inferred sources (${W1.sources.toLocaleString()})`, X.windows[S.band]), ...PARTS.map(([id, name]) => row(`${many(SD.n)} draws, ${name}`, X.sky[partKey(id)]))];
   html("t-chi", table(["", ...cols.map(([f, , n]) => `${f.slice(0, 3)}. ${n}`)], rows, j => j > 0 && cols[j - 1][0] === frame));
 }
 
@@ -424,11 +429,11 @@ function distCard() {
   chart(host, {x: [0, Math.PI], y: [0, 1], xlabel: "angle from the galactic centre [rad]", ylabel: "share of sources within", label: "distance from the galactic centre", H: 260,
     layers: [{line: e.map((v, i) => [v, d.draws[i]]), color, width: 2}, {line: e.map((v, i) => [v, d.quadrature[i]]), color: "var(--ink-2)", width: 1.5, dash: "4 3"}, {line: rec, color: "var(--c2)", width: 0, marks: true}],
     hover: ({x}) => { const i = nearest(e, x); return {cross: e[i], html: `<b>${e[i].toFixed(3)} rad (${deg(e[i]).toFixed(1)}°)</b>` + trow(color, `${pct(d.draws[i])} of the draws within`) + trow("var(--ink-2)", `${pct(d.quadrature[i])} by quadrature`)}; }});
-  html("lg-dist", legendItem(color, `2²⁰ draws, ${partName(S.part)}`) + legendItem("var(--ink-2)", "quadrature", "4 3") + legendDot("var(--c2)", S.part === "sum" ? `the ${W1.sources.toLocaleString()} training-window sources, at 0.1, 0.2, 0.3 and 0.5 rad` : "the part's draws at 0.1, 0.2, 0.3 and 0.5 rad"));
-  const W = W1.sky.within_rad_of_centre;
-  html("n-dist", `The cumulative share of sources within an angle of the galactic centre; the largest gap between draws and quadrature (KS) is ${sig(d.ks, 2)} for the ${partName(S.part)}. The bulge puts ${pct(W["0.1"], 0)} of all sources within 0.1 rad, but the disks spread the rest along the plane: only ${pct(W["0.5"], 0)} lie within 0.5 rad, so a quiet source's sky posterior is mostly prior.`);
+  html("lg-dist", legendItem(color, `${many(SD.n)} draws, ${partName(S.part)}`) + legendItem("var(--ink-2)", "quadrature", "4 3") + legendDot("var(--c2)", S.part === "sum" ? `subband ${S.band.slice(4)}'s ${W1.sources.toLocaleString()} inferred sources, at 0.1, 0.2, 0.3 and 0.5 rad` : "the part's draws at 0.1, 0.2, 0.3 and 0.5 rad"));
+  const W = W1.sky.within_rad_of_centre, all = SD.within_rad_of_centre.sum;
+  html("n-dist", `The cumulative share of sources within an angle of the galactic centre; the largest gap between draws and quadrature (KS) is ${sig(d.ks, 2)} for the ${partName(S.part)}. The bulge puts ${pct(all["0.1"].draws, 0)} of all sources within 0.1 rad, but the disks spread the rest along the plane: only ${pct(all["0.5"].draws, 0)} lie within 0.5 rad, so a quiet source's sky posterior is mostly prior.`);
   const radii = Object.keys(W);
-  html("t-dist", table(["within", ...radii.map(r => `${r} rad`)], [["training windows, sum", ...radii.map(r => pct(W[r]))], ...PARTS.map(([id, name]) => [`quadrature, ${name}`, ...radii.map(r => pct(SD.within_rad_of_centre[partKey(id)][r].quadrature))])], null));
+  html("t-dist", table(["within", ...radii.map(r => `${r} rad`)], [[`subband ${S.band.slice(4)}'s inferred sources (± points)`, ...radii.map(r => pm(W[r], W1.se.within_rad_of_centre[r], 2))], ...PARTS.map(([id, name]) => [`quadrature, ${name}`, ...radii.map(r => pct(SD.within_rad_of_centre[partKey(id)][r].quadrature))])], null));
 }
 
 function lisaCard() {
@@ -438,10 +443,10 @@ function lisaCard() {
   chart(host, {x: [0, 90], y: [0, Math.max(...dd.v, ...iso.map(p => p[1])) * 1.1], xn: 6, yn: 3, xlabel: "|β|, ecliptic latitude [deg]", ylabel: "density per degree", label: "ecliptic latitude", H: 230,
     layers: [{bars: {e, v: dd.v}, color}, {line: iso, color: "var(--ink-2)", width: 1.5, dash: "4 3"}],
     hover: ({x: v}) => { const i = nearest(x, v); return {cross: x[i], html: `<b>|β| ${e[i]}° – ${e[i + 1]}°</b>` + trow(color, `${pct(h.counts[i] / dd.n, 2)} of the ${partName(S.part)}`) + trow("var(--ink-2)", `${pct(Math.sin(e[i + 1] * DEG) - Math.sin(e[i] * DEG), 2)} if isotropic`)}; }});
-  html("lg-lisa", legendBox(color, `2²⁰ draws, ${partName(S.part)}`) + legendItem("var(--ink-2)", "isotropic sky, cos β", "4 3"));
+  html("lg-lisa", legendBox(color, `${many(SD.n)} draws, ${partName(S.part)}`) + legendItem("var(--ink-2)", "isotropic sky, cos β", "4 3"));
   const I = LI.isotropic, c = LI.centre_ecliptic_deg;
   html("n-lisa", `LISA's constellation orbits the Sun in the ecliptic, so the ecliptic (λ, β) is the frame its response is simple in. The yearly Doppler shift of a source's phase has amplitude 2π f<sub>0</sub> (1 AU / c) cos β, largest in the ecliptic and gone at its poles, and its phase in the year is set by λ; the antenna patterns of the rotating constellation also change with (λ, β) over the year. So β sets how well the orbit can localise a source and, with the inclination, how loud it is: the SNR side of this lives on <a href="../f0-fdot-amplitude/f0-fdot-amplitude.html">the f₀, ḟ, A page</a>. The galactic plane is tilted by ${LI.galactic_to_ecliptic_tilt_deg.toFixed(1)}° to the ecliptic (${LI.galactic_to_equator_tilt_deg.toFixed(1)}° to the equator), and the galactic centre sits at (λ, β) = (${c[0].toFixed(1)}°, ${c[1].toFixed(1)}°), close to the ecliptic: the prior's sources have a median |β| of ${A.median.toFixed(1)}° (${I.median_deg.toFixed(0)}° if isotropic) for the ${partName(S.part)}.`);
-  const rows = PARTS.map(([id, name]) => { const a = LI.abs_beta[partKey(id)]; return [name, `${a.median.toFixed(1)}°`, pct(a.below_10deg), pct(a.below_30deg), a.cos_beta_mean.toFixed(3), a.cos_beta_median.toFixed(3)]; });
+  const rows = PARTS.map(([id, name]) => { const a = LI.abs_beta[partKey(id)]; const e = SE.abs_beta[partKey(id)]; return [name, `${a.median.toFixed(2)}° <span style="color:var(--muted)">± ${sig(e.median, 1)}</span>`, pm(a.below_10deg, e.below_10deg, 2), pm(a.below_30deg, e.below_30deg, 2), a.cos_beta_mean.toFixed(4), a.cos_beta_median.toFixed(4)]; });
   rows.push(["isotropic sky", `${I.median_deg.toFixed(1)}°`, pct(I.below_10deg), pct(I.below_30deg), I.cos_beta_mean.toFixed(3), (Math.sqrt(3) / 2).toFixed(3)]);
   html("t-lisa", table(["", "median |β|", "|β| &lt; 10°", "|β| &lt; 30°", "mean cos β", "median cos β"], rows, null));
 }
@@ -487,8 +492,8 @@ function flowCard() {
   });
   s += `<text x="${(l + W - r) / 2}" y="${H - 2}" text-anchor="middle">flow coordinate</text>`;
   host.innerHTML = s + "</svg>";
-  html("lg-flow", legendBox("var(--bar)", `${W1.sources.toLocaleString()} training-window sources`) + legendItem("var(--ink-2)", "quadrature", "4 3") + legendItem("var(--c2)", "l = ±π, the wrap"));
-  html("n-flow", `The flow sees galactic (l, b) divided by <code>GALACTIC_SCALE</code> = (${gs[0].toFixed(5)}, ${gs[1].toFixed(5)}) rad, the prior's own root-mean-square l and b (recomputed by <code>galactic_scales()</code>: ${CH.galactic_scale_recomputed.map(v => v.toFixed(5)).join(", ")}), so both come out whitened: std ${fl.map(f => `${f.std.toFixed(3)} (${f.name})`).join(" and ")} over the training windows, ${CH.parts.sum.flow_std.map(v => v.toFixed(3)).join(" and ")} over 2²⁰ draws. Both are flat coordinates and nothing clips them: 98% of the sources lie in ${fl.map(f => `[${f.quantiles[0].toFixed(2)}, ${f.quantiles[4].toFixed(2)}] (${f.name})`).join(" and ")}. l wraps at ±π/${gs[0].toFixed(3)} = ±${wf[0].toFixed(2)}; b's poles are at ±${wf[1].toFixed(1)}. ${PG.bands_same ? "The narrow-B windows draw the same sky from the same keys, so these rows hold for both bands; only the correlations below, with the band-dependent coordinates, differ." : "The narrow-B windows draw a different sky."}`);
+  html("lg-flow", legendBox("var(--bar)", `${W1.sources.toLocaleString()} inferred sources`) + legendItem("var(--ink-2)", "quadrature", "4 3") + legendItem("var(--c2)", "l = ±π, the wrap"));
+  html("n-flow", `The flow sees galactic (l, b) divided by <code>GALACTIC_SCALE</code> = (${gs[0].toFixed(5)}, ${gs[1].toFixed(5)}) rad, the prior's own root-mean-square l and b (recomputed by <code>galactic_scales()</code>: ${CH.galactic_scale_recomputed.map(v => v.toFixed(5)).join(", ")}), so both come out whitened: std ${fl.map(f => `${f.std.toFixed(3)} (${f.name})`).join(" and ")} over subband ${S.band.slice(4)}'s inferred sources, ${CH.parts.sum.flow_std.map(v => v.toFixed(3)).join(" and ")} over ${many(SD.n)} draws. Both are flat coordinates and nothing clips them: 98% of the sources lie in ${fl.map(f => `[${f.quantiles[0].toFixed(2)}, ${f.quantiles[4].toFixed(2)}] (${f.name})`).join(" and ")}. l wraps at ±π/${gs[0].toFixed(3)} = ±${wf[0].toFixed(2)}; b's poles are at ±${wf[1].toFixed(1)}.`);
   const N = CH.near_wrap, deltas = Object.keys(N), pd = CH.plane_density;
   html("t-wrap", table(["|l| &gt; π − δ", ...deltas.map(d => `δ = ${d} rad`)], [
     ["share of draws", ...deltas.map(d => pct(N[d].draws, 3))],
@@ -497,29 +502,29 @@ function flowCard() {
   ], null));
   html("n-wrap", `The flow's l jumps from +${wf[0].toFixed(2)} to −${wf[0].toFixed(2)} across the anticentre, so a posterior there would be split across the chart. Little prior mass sits there: ${pct(N["0.1"].draws, 2)} of draws lie within 0.1 rad of l = ±π, against ${pct(0.1 / Math.PI, 2)} for a uniform l. In the plane the density falls from ${sig(pd.centre, 3)} sr⁻¹ at the centre to ${sig(pd.quarter, 3)} at l = 90° and ${sig(pd.anticentre, 3)} at the anticentre, ${sig(pd.anticentre / pd.floor, 3)}× the floor's ${sig(pd.floor, 3)}.`);
   const slots = W1.slots;
-  html("t-slots", table(["source", "std l", "std b", "|b| &lt; 10°"], slots.map((sl, k) => [k + 1, sl.l.std.toFixed(3), sl.b.std.toFixed(3), pct(sl.abs_b_below_10deg)]), null));
+  html("t-slots", table(["SNR rank", "std l", "std b", "|b| &lt; 10° (± points)"], slots.map((sl, k) => { const e = W1.se.slots[k], f = (v, x) => `${v.toFixed(3)} <span style="color:var(--muted)">± ${sig(x, 1)}</span>`; return [k + 1, f(sl.l.std, e.l_std), f(sl.b.std, e.b_std), pm(sl.abs_b_below_10deg, e.abs_b_below_10deg, 2)]; }), null));
   const names = W1.corr_names, cols = names.map((n, j) => j).filter(j => j !== 2 && j !== 3);
   html("t-corr", table(["r with", ...cols.map(j => names[j]), "l ↔ b"], [
     ["l", ...cols.map(j => W1.corr_l[j].toFixed(3)), W1.corr_l[3].toFixed(3)],
     ["b", ...cols.map(j => W1.corr_b[j].toFixed(3)), ""],
   ], null));
   const offs = [...cols.map(j => W1.corr_l[j]), ...cols.map(j => W1.corr_b[j]), W1.corr_l[3]].map(Math.abs);
-  html("n-slots", `The sources are unordered and the sky is drawn independently of everything else, so every source index should see the same sky. Correlations of l and b with the window's other flow coordinates stay within |r| ≤ ${Math.max(...offs).toFixed(3)}, against a noise level of 1/√${W1.sources.toLocaleString()} = ${(1 / Math.sqrt(W1.sources)).toFixed(4)}.`);
+  html("n-slots", `The galaxy draws the sky independently of everything else, but the inferred sources are the loudest of each window and the SNR depends on the sky through the response, so a rank need not see the same sky. The share at |b| &lt; 10° runs from ${pct(Math.min(...slots.map(s => s.abs_b_below_10deg)))} to ${pct(Math.max(...slots.map(s => s.abs_b_below_10deg)))} over the ranks, against ${pct(SD.abs_lat_below_10deg.galactic.sum.draws)} of all sources. Correlations of l and b with the window's other flow coordinates stay within |r| ≤ ${Math.max(...offs).toFixed(3)}, against a standard error of up to ${sig(Math.max(...cols.map(j => W1.se.corr_l[j]), ...cols.map(j => W1.se.corr_b[j])), 1)}.`);
 }
 
 function meaning() {
-  const P = W1.sky.abs_lat_below_10deg, W = W1.sky.within_rad_of_centre, fl = W1.flow, X = PG.chi2, b = CH.parts.bulge, N = CH.near_wrap;
-  const chis = [...Object.values(X.windows), ...Object.values(X.sky).flatMap(p => Object.values(p))].flatMap(f => Object.values(f)), zs = chis.map(c => Math.abs(c.v - 1) / Math.sqrt(2 / c.dof));
+  const P = Object.fromEntries(Object.entries(SD.abs_lat_below_10deg).map(([k, v]) => [k, v.sum.draws])), W = Object.fromEntries(Object.entries(SD.within_rad_of_centre.sum).map(([k, v]) => [k, v.draws])), fl = W1.flow, X = PG.chi2, b = CH.parts.bulge, N = CH.near_wrap;
+  const chis = [...Object.values(X.sky).flatMap(p => Object.values(p))].flatMap(f => Object.values(f)), zs = chis.map(c => Math.abs(c.v - 1) / Math.sqrt(2 / c.dof));
   html("meaning", [
-    `<b>The galactic sky prior traces the plane, not a point.</b> ${pct(P.galactic)} of draws have |b| &lt; 10°, but only ${["0.1", "0.2", "0.3", "0.5"].map(k => pct(W[k], 0)).join(", ")} lie within 0.1, 0.2, 0.3 and 0.5 rad of the centre, so a quiet source's sky posterior is mostly prior.`,
+    `<b>The galactic sky prior traces the plane, not a point.</b> ${pct(P.galactic, 2)} of draws have |b| &lt; 10°, but only ${["0.1", "0.2", "0.3", "0.5"].map(k => pct(W[k], 0)).join(", ")} lie within 0.1, 0.2, 0.3 and 0.5 rad of the centre, so a quiet source's sky posterior is mostly prior.`,
     `<b>Other frames see the plane tilted.</b> Only ${pct(P.ecliptic)} of draws have |β| &lt; 10° and ${pct(P.equatorial)} |Dec| &lt; 10°: in jaxgb's equatorial frame the galaxy is a band that crosses the equator, and in LISA's ecliptic it crosses at ${LI.galactic_to_ecliptic_tilt_deg.toFixed(0)}° with the centre ${Math.abs(LI.centre_ecliptic_deg[1]).toFixed(1)}° off the plane.`,
     `<b>Each part does one job.</b> The bulge (${pct(PG.sky.components.weights[0], 1)}) makes the central peak and is ${sig(b.flow_std[0], 2)} flow units wide in l; the disks make the band; the ${pct(PG.sky.components.weights[3], 2)} isotropic floor carries ${pct(CH.parts[NAMES[3]].variance_share[1], 0)} of b's second moment, and with the thick disk it sets the scale <code>GALACTIC_SCALE</code> divides b by, so the flow's b is far wider than the thin disk the most sources sit in.`,
     `<b>The draws match the density in every frame and for every part</b> (χ²/dof ${Math.min(...chis.map(c => c.v)).toFixed(2)}–${Math.max(...chis.map(c => c.v)).toFixed(2)}, every cell within ${Math.max(...zs).toFixed(1)}σ of 1 for its dof), and the rotations are exact to ${sig(Math.max(RT.round_trip_rad.equatorial_max, RT.round_trip_rad.galactic_max), 1)} rad and ${sig(RT.astropy_galactic_max_arcsec, 2)}″ of astropy.`,
-    `<b>l and b reach the flow whitened</b> (std ${fl.map(f => `${f.std.toFixed(2)} (${f.name})`).join(" and ")}), with ${pct(N["0.1"].draws, 2)} of the mass within 0.1 rad of the wrap at l = ±π.`,
+    `<b>l and b reach the flow whitened</b> (std ${fl.map(f => `${f.std.toFixed(2)} (${f.name})`).join(" and ")} over subband ${S.band.slice(4)}'s inferred sources), with ${pct(N["0.1"].draws, 2)} of the mass within 0.1 rad of the wrap at l = ±π.`,
   ].map(t => `<li>${t}</li>`).join(""));
 }
 
-function render() { tiles(); skyCard(); compCard(); margCard(); distCard(); lisaCard(); rotCard(); flowCard(); meaning(); writeHash(); }
+function render() { W1 = PG.bands[S.band]; tiles(); skyCard(); compCard(); margCard(); distCard(); lisaCard(); rotCard(); flowCard(); meaning(); writeHash(); }
 let pending = 0;
 const schedule = () => { if (!pending) pending = requestAnimationFrame(() => { pending = 0; render(); }); };
 addEventListener("resize", schedule);
@@ -548,12 +553,15 @@ def chi2_per_bin(h: dict) -> dict:
 
 
 def chi2(sky: dict) -> dict:
-    """χ²/dof of every marginal: the full-B windows' sum, and each part of the sky draws."""
-    windows = sky["bands"]["full"]["sky"]["marginals"]
+    """χ²/dof of every marginal: each subband's inferred sources, and each part of the sky draws."""
     draws = sky["sky_draws"]["marginals"]
     return dict(
         windows={
-            f: {k: chi2_per_bin(h) for k, h in m.items()} for f, m in windows.items()
+            band: {
+                f: {k: chi2_per_bin(h) for k, h in m.items()}
+                for f, m in sky["bands"][band]["sky"]["marginals"].items()
+            }
+            for band in BANDS
         },
         sky={
             part: {
@@ -590,17 +598,15 @@ def cusp_integrals(sky: dict) -> dict:
 
 
 def page_data(sky: dict) -> dict:
-    """What the page plots: everything in sky.json but the narrow band, which the page only compares."""
-    bands = sky["bands"]
-    same = all(bands["narrow"][k] == bands["full"][k] for k in ("sky", "flow", "slots"))
+    """What the page plots: sky.json with every χ² and check the page quotes."""
     data = dict(
         sky=sky["sky"],
         sky_draws=sky["sky_draws"],
         checks=sky["checks"],
         lisa=sky["lisa"],
         chart=sky["chart"],
-        bands=dict(full=bands["full"]),
-        bands_same=same,
+        bands=sky["bands"],
+        sky_se=sky["sky_se"],
         chi2=chi2(sky),
         old_proxy=list(OLD_PROXY_RADEC),
         old_proxy_offset_deg=old_proxy_offset(sky),
@@ -621,8 +627,9 @@ def report(sky: dict, data: dict) -> None:
     )
     bands = sky["bands"]
     print(
-        f"draws {d['n']}, windows {bands['full']['windows']} ({bands['full']['sources']} sources); bands identical: {data['bands_same']}"
+        f"draws {d['n']}, {sky['blocks']} error blocks, windows {[b['windows'] for b in bands.values()]}, sources {[b['sources'] for b in bands.values()]}"
     )
+    report_errors(sky)
     print(
         "components: "
         + "; ".join(
@@ -648,19 +655,14 @@ def report(sky: dict, data: dict) -> None:
             f" map/quadrature log err {sky['checks']['frames'][frame]['map_log_err']:.1e}/{sky['checks']['frames'][frame]['quadrature_log_err']:.1e}"
         )
         print(
-            f"  |lat| < 10°: windows {bands['full']['sky']['abs_lat_below_10deg'][frame]:.4f}; "
+            f"  |lat| < 10°: inferred {[round(b['sky']['abs_lat_below_10deg'][frame], 4) for b in bands.values()]}; "
             + ", ".join(
                 f"{p} {v['quadrature']:.4f} ({v['draws']:.4f})"
                 for p, v in d["abs_lat_below_10deg"][frame].items()
             )
         )
-    print(
-        "within rad of the centre, windows: "
-        + ", ".join(
-            f"{r} {v:.4f}"
-            for r, v in bands["full"]["sky"]["within_rad_of_centre"].items()
-        )
-    )
+    for band, b in bands.items():
+        print(f"within rad of the centre, {band}: {b['sky']['within_rad_of_centre']}")
     for part, w in d["within_rad_of_centre"].items():
         print(
             f"  {part}: "
@@ -668,15 +670,15 @@ def report(sky: dict, data: dict) -> None:
             + f"; KS {d['from_centre'][part]['ks']:.2e}"
         )
     X = data["chi2"]
-    groups = dict(windows=X["windows"], **X["sky"])
+    groups = dict(X["windows"], **X["sky"])
     worst_z = 0.0
     for name, g in groups.items():
         cells = [c for f in g.values() for c in f.values()]
         vs = [c["v"] for c in cells]
         z = max(abs(c["v"] - 1) / math.sqrt(2 / c["dof"]) for c in cells)
-        worst_z = max(worst_z, z)
+        worst_z = max(worst_z, z) if name in X["sky"] else worst_z
         print(f"chi2/dof {name}: {min(vs):.3f}–{max(vs):.3f}, worst z {z:.2f}")
-    print(f"chi2/dof worst z over all cells {worst_z:.2f}")
+    print(f"chi2/dof worst z over the sky draws' cells {worst_z:.2f}")
     print(
         f"lisa: tilt to ecliptic {li['galactic_to_ecliptic_tilt_deg']:.2f}°, to equator {li['galactic_to_equator_tilt_deg']:.2f}°;"
         f" centre (λ, β) = ({li['centre_ecliptic_deg'][0]:.2f}°, {li['centre_ecliptic_deg'][1]:.2f}°); isotropic {li['isotropic']}"
@@ -713,7 +715,41 @@ def report(sky: dict, data: dict) -> None:
                 f"{f['name']} std {f['std']:.4f}, 1-99% {f['quantiles'][0]:.2f} to {f['quantiles'][4]:.2f}"
                 for f in b["flow"]
             )
-            + f"; max |r| {max(offs):.4f}; sources l std {[round(sl['l']['std'], 3) for sl in b['slots']]}, b std {[round(sl['b']['std'], 3) for sl in b['slots']]}"
+            + f"; max |r| {max(offs):.4f}; sources l std {[round(sl['l']['std'], 3) for sl in b['slots']]}, b std {[round(sl['b']['std'], 3) for sl in b['slots']]}, |b|<10 {[round(sl['abs_b_below_10deg'], 3) for sl in b['slots']]}"
+        )
+
+
+def largest(tree) -> float:
+    """The largest number in a tree."""
+    if isinstance(tree, dict):
+        tree = list(tree.values())
+    return max(map(largest, tree)) if isinstance(tree, list) else tree
+
+
+def report_errors(sky: dict) -> None:
+    """Print the quoted shares with their standard errors, and the largest error of each kind."""
+    se, d = sky["sky_se"], sky["sky_draws"]
+    print("sky draws, largest se: " + ", ".join(f"{k} {largest(v):.1e}" for k, v in se.items()))
+    print("quadrature error (half grid), largest: " + ", ".join(f"{k} {largest(v):.1e}" for k, v in sky["quadrature_error"].items()))
+    gap = max(
+        abs(v["draws"] - v["quadrature"])
+        for group in [*d["abs_lat_below_10deg"].values(), *d["within_rad_of_centre"].values()]
+        for v in group.values()
+    )
+    print(f"largest |draws - quadrature| of a share {gap:.1e}")
+    for band, b in sky["bands"].items():
+        e, s = b["se"], b["sky"]
+        for frame, v in s["abs_lat_below_10deg"].items():
+            q = d["abs_lat_below_10deg"][frame]["sum"]["quadrature"]
+            print(f"  {band} |lat|<10 {frame} {100 * v:.3f} ± {100 * e['abs_lat_below_10deg'][frame]:.3f} (galaxy {100 * q:.3f})")
+        for r, v in s["within_rad_of_centre"].items():
+            q = d["within_rad_of_centre"]["sum"][r]["quadrature"]
+            print(f"  {band} within {r} {100 * v:.3f} ± {100 * e['within_rad_of_centre'][r]:.3f} (galaxy {100 * q:.3f})")
+        for f, ef in zip(b["flow"], e["flow"]):
+            print(f"  {band} flow {f['name']} std {f['std']:.4f} ± {ef['std']:.4f}; q {[round(q, 3) for q in f['quantiles']]} ± {largest(ef['quantiles']):.3f}")
+        print(
+            f"  {band} largest se: corr {max(largest(e['corr_l']), largest(e['corr_b'])):.1e}, slot l std {max(x['l_std'] for x in e['slots']):.1e},"
+            f" b std {max(x['b_std'] for x in e['slots']):.1e}, |b|<10 {max(x['abs_b_below_10deg'] for x in e['slots']):.1e}"
         )
 
 
@@ -727,7 +763,7 @@ def main() -> None:
     page = PAGE.replace("__PAGE__", json.dumps(data, separators=(",", ":"))).replace(
         "__SUB__", f"Built {date.today().isoformat()} from <code>data/sky.json</code>."
     )
-    out = REPORT / "sky.html"
+    out = Path(sys.argv[1]).parent / "sky.html" if len(sys.argv) > 1 else REPORT / "sky.html"
     out.write_text(page)
     print(f"wrote {out} ({len(page) / 1024:.0f} KiB)")
     report(sky, data)

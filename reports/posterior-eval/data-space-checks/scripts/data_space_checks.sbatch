@@ -4,7 +4,7 @@
 # From the repo root, with one bare sbatch per setting:
 #     sbatch $CANNA_SBATCH_CPU reports/posterior-eval/data-space-checks/scripts/data_space_checks.sbatch <setting> <band> [--smoke] <eval-dir>...
 # mocks:  ... mocks-narrow narrow reports/posterior-eval/mock-flows/data/narrow/{fisher,wide,narrow,biased,prior,phases-prior,loud-floor}
-# a run:  ... <run>-narrow-B-32 narrow outputs/runs/<run>/eval/<tag>
+# a run:  ... <run>-32-band3 band3 outputs/runs/<run>/eval/<tag>/band3
 
 #SBATCH --job-name=canna-data-space
 #SBATCH --output=.slurm-logs/%x-%j.out

@@ -1,56 +1,39 @@
-"""Write data-tokens.html from data/tokens.json: the STFT patch tokens per band and where each source's power lands among them.
+"""Write data-tokens.html from data/tokens.json: the STFT patch tokens per subband and where each source's power lands among them.
 
 Stdlib only; run from the repo root:
     uv run --frozen python reports/architecture/data-tokens/scripts/build_page.py
 """
 
 import json
-import statistics
 from pathlib import Path
 
 REPORT = Path(__file__).parents[1]
-DAY = 86400.0
 
 
-def quantiles(values: list[float], qs=(0.05, 0.5, 0.95)) -> list[float]:
-    s = sorted(values)
-    return [s[min(len(s) - 1, int(q * len(s)))] for q in qs]
-
-
-def summary(band: dict) -> dict:
-    """The numbers the tiles and the README quote."""
-    pop = band["population"]
-    col = lambda k: [s[k] for s in pop]
-    loud = [s for s in pop if s["snr"] >= 100]
-    f_lo, f_hi = band["f0_range"]
-    top = [s for s in pop if s["f0"] >= f_lo * (f_hi / f_lo) ** 0.9]
-    bottom = [s for s in pop if s["f0"] <= f_lo * (f_hi / f_lo) ** 0.1]
-    pick = lambda rows, k: statistics.median(s[k] for s in rows) if rows else None
-    return dict(
-        sources=len(pop),
-        tokens99=quantiles(col("tokens99")),
-        tokens90=quantiles(col("tokens90")),
-        greedy99=quantiles(col("greedy99")),
-        greedy90=quantiles(col("greedy90")),
-        width99=quantiles(col("width99")),
-        own_share=quantiles(col("own_share")),
-        top_share=quantiles(col("top_share")),
-        tokens99_max=max(col("tokens99")),
-        guard_share_max=max(col("guard_share")),
-        guard_sources=sum(s["guard_share"] > 1e-3 for s in pop),
-        tokens99_top=pick(top, "tokens99"),
-        tokens99_bottom=pick(bottom, "tokens99"),
-        greedy99_loud=pick(loud, "greedy99"),
-        sample_days=band["t_obs"] / band["patch"] / DAY,
-        token_nhz=band["patch"] / band["t_obs"] * 1e9,
-        drawable_tokens=(band["window_bins"] - 2 * band["guard"]) // band["patch"],
-        guard_tokens=band["guard"] / band["patch"],
+def means(bands: list[dict]) -> str:
+    """The closing list, every number from the record, subbands 1 to 5 in order."""
+    each = lambda form: " / ".join(form(b["summary"]) for b in bands)
+    ratio = [b["summary"]["measured_over_analytic"] for b in bands]
+    items = [
+        f"<b>The 99% span of a source, in tokens.</b> Subbands 1 to 5: median {each(lambda s: str(s['tokens99'][1]))}, "
+        f"95th percentile {each(lambda s: str(s['tokens99'][2]))}, 99.9th {each(lambda s: str(s['tokens99_p999']))}; "
+        f"in bins a median {each(lambda s: str(s['width99'][1]))}. The windows have {' / '.join(str(b['tokens']) for b in bands)} tokens.",
+        f"<b>The power in the token holding f0.</b> A median {each(lambda s: format(s['own_share'][1], '.0%'))} of SNR²; "
+        f"{each(lambda s: format(s['own_below_half'], '.0%'))} of the sources keep less than half there.",
+        f"<b>Sky position.</b> |cos β| of the inferred sources has median {each(lambda s: format(s['cos_beta'][1], '.2f'))} "
+        f"(5th percentile {each(lambda s: format(s['cos_beta'][0], '.2f'))}), so the Doppler band of most is near its maximum.",
+        f"<b>The analytic width against the measured one.</b> The 99% width is a median {' / '.join(format(r[1], '.2f') for r in ratio)} "
+        f"of 2 × (Doppler + drift + 4 T/yr); over all subbands the 5–95% ranges lie within {min(r[0] for r in ratio):.2f}–{max(r[2] for r in ratio):.2f}.",
+        f"<b>The guard holds signal.</b> More than 1% of SNR² falls in the guard for {each(lambda s: format(s['guard_1pct'], '.0%'))} of the sources, "
+        f"one source in a thousand more than {each(lambda s: format(s['guard_share_p999'], '.0%'))}.",
+    ]
+    worst = max(b["error"][k] for b in bands for k in ("guard_1pct", "own_below_half"))
+    items.append(
+        f"<b>Precision.</b> {' / '.join(format(b['draws'] / 1e6, '.1f') for b in bands)} million sources in subbands 1 to 5; "
+        f"the standard errors over {bands[0]['blocks']} independent blocks are at most {100 * worst:.3f} points on the shares of sources. "
+        f"The points and drawn windows on this page are a subsample: 1024 sources, each from its own window, and 6 example windows per subband."
     )
-
-
-def report(data: dict) -> None:
-    for name, band in data["bands"].items():
-        print(name, json.dumps(band["summary"]))
+    return "<ul>" + "".join(f"<li>{item}</li>" for item in items) + "</ul>"
 
 
 PAGE = r"""<!doctype html>
@@ -124,9 +107,9 @@ table.t th { color: var(--ink-2); font-weight: 600; }
 <main>
 <div id="err"></div>
 <h1>What does the data stream see?</h1>
-<p class="sub">How <code>stft_tokens</code> cuts a whitened window into patch tokens, and how many of them one galactic binary's power covers. Draws from the visible-window prior on the working-tree code; the per-bin window itself is in the <a href="../../diagnostics/window-viewer/window-viewer.html">window viewer</a>.</p>
+<p class="sub">How <code>stft_tokens</code> cuts a whitened window into patch tokens, and how many of them one galactic binary's power covers. Window centres follow one broken power law in frequency (peak at 3.2 mHz, e-folding widths 0.15 below and 0.3 above in ln f), split between neighbouring subbands over a factor 1.1 on each side of their edge, each window with its loudest sources; the per-bin window itself is in the <a href="../../diagnostics/window-viewer/window-viewer.html">window viewer</a>.</p>
 <div class="bar">
-  <div><span class="k">Band</span><span class="seg" id="band"></span></div>
+  <div><span class="k">Subband</span><span class="seg" id="band"></span></div>
 </div>
 <div class="tiles" id="tiles"></div>
 
@@ -138,7 +121,7 @@ table.t th { color: var(--ink-2); font-weight: 600; }
 
 <div class="card">
   <h2>What do the tokens of a drawn window look like?</h2>
-  <p class="note">Top: the whitened magnitude per bin, asinh of the rms over A, E, T (one noise σ ≈ 0.88), with each source's central-99% SNR² span shaded and its f0 marked. Bottom: the tokens, one column each, rows the token's time samples over the observation. Grey columns are guard tokens. Hover for values.</p>
+  <p class="note">Top: the whitened magnitude per bin, asinh of the rms over A, E, T (one noise σ ≈ 0.88), with the central-99% SNR² span of the four loudest sources shaded and their f0 marked. The fainter inferred sources and the unresolved galaxy are in the data, unmarked. Bottom: the tokens, one column each, rows the token's time samples over the observation. Grey columns are guard tokens; where the guard is half a token, the edge token is half guard. Hover for values.</p>
   <div class="controls">
     <div><span class="k">Window</span><span class="seg" id="obs"></span></div>
     <div><span class="k">Content</span><span class="seg" id="content"></span></div>
@@ -151,8 +134,8 @@ table.t th { color: var(--ink-2); font-weight: 600; }
 </div>
 
 <div class="card">
-  <h2>How many tokens does one source cover, across the band and the sky?</h2>
-  <p class="note">Each point is one prior source (four per window). The span is the tokens touched by the central 99% (or 90%) of its SNR²; "fewest" counts only the tokens needed to hold that share. The line is the analytic span at the ecliptic plane (|cos β| = 1) with ḟ 5σ above the prior's mean at f0: 2 × (Doppler + drift + antenna sidebands) bins.</p>
+  <h2>How many tokens does one source cover, across the subband and the sky?</h2>
+  <p class="note">Each point is one prior source (the window's 4 to 64 inferred ones, down to faint), 1024 per subband from as many windows; the solid lines are the median (thick) and the 5th and 95th percentiles (thin) of millions of sources in bins of f0. The span is the tokens touched by the central 99% (or 90%) of its SNR²; "fewest" counts only the tokens needed to hold that share. The line is the analytic span at the ecliptic plane (|cos β| = 1) with ḟ 5σ above the prior's mean at f0: 2 × (Doppler + drift + antenna sidebands) bins.</p>
   <div class="controls"><div><span class="k">Count</span><span class="seg" id="measure"></span></div></div>
   <div class="legend" id="lg-span"></div>
   <div id="p-span"></div><div class="tip"></div>
@@ -167,7 +150,7 @@ table.t th { color: var(--ink-2); font-weight: 600; }
 
 <div class="card">
   <h2>How concentrated is a source's power?</h2>
-  <p class="note">Share of a source's SNR² in the token holding f0, and in its loudest token, as cumulative fractions of sources.</p>
+  <p class="note">Share of a source's SNR² in the token holding f0, and in its loudest token, as cumulative fractions of millions of sources.</p>
   <div class="legend" id="lg-share"></div>
   <div id="p-share"></div><div class="tip"></div>
 </div>
@@ -180,7 +163,7 @@ table.t th { color: var(--ink-2); font-weight: 600; }
 <script>
 window.onerror = (msg, src, line) => { const e = document.getElementById("err"); e.style.display = "block"; e.textContent = `Script error: ${msg} (line ${line})`; };
 const D = __DATA__;
-const S = {band: "full", obs: 0, content: "data", chan: 0, feat: "amp", measure: "tokens99"};
+const S = {band: "band3", obs: 0, content: "data", chan: 0, feat: "amp", measure: "tokens99"};
 const marks = {};
 const esc = s => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -194,8 +177,8 @@ function seg(id, items, key) {
   marks[key] = () => host.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === String(S[key]))));
   host.querySelectorAll("button").forEach(b => b.addEventListener("click", () => { S[key] = typeof S[key] === "number" ? Number(b.dataset.v) : b.dataset.v; schedule(); }));
 }
-seg("band", [["narrow", "narrow"], ["full", "full"]], "band");
-seg("obs", D.bands.full.observations.map((_, i) => [i, String(i + 1)]), "obs");
+seg("band", Object.keys(D.bands).map(b => [b, b.slice(4)]), "band");
+seg("obs", D.bands.band3.observations.map((_, i) => [i, String(i + 1)]), "obs");
 seg("content", [["data", "data"], ["signal", "signal only"]], "content");
 seg("chan", [[0, "A"], [1, "E"], [2, "T"]], "chan");
 seg("feat", [["amp", "asinh|z|"], ["re", "gated Re"], ["im", "gated Im"]], "feat");
@@ -233,7 +216,7 @@ function tiles() {
     tile("Tokens per window", `${b.tokens}`, `${b.window_bins} bins ÷ patch ${b.patch}; ${b.features} features each`),
     tile("Drawable tokens", `${s.drawable_tokens}`, `${fmt(s.guard_tokens)} guard token${s.guard_tokens === 1 ? "" : "s"} each side (${b.guard} bins)`),
     tile("One token", `${fmt(s.token_nhz)} nHz`, `${b.patch} time samples, ${fmt(s.sample_days)} d apart`),
-    tile("Source span, median", `${s.tokens99[1]} tokens`, `central 99% of SNR²; 5–95%: ${s.tokens99[0]}–${s.tokens99[2]}, max ${s.tokens99_max}`),
+    tile("Source span, median", `${s.tokens99[1]} tokens`, `central 99% of SNR²; 5–95%: ${s.tokens99[0]}–${s.tokens99[2]}, 99.9%: ${s.tokens99_p999}`),
     tile("Fewest tokens for 99%", `${s.greedy99[1]}`, `median; 5–95%: ${s.greedy99[0]}–${s.greedy99[2]}`),
   ].join("");
 }
@@ -242,7 +225,7 @@ function tiles() {
 function layout() {
   const b = B(), s = b.summary, host = document.getElementById("p-layout");
   const W = Math.max(320, host.clientWidth), H = 120, l = 10, r = 10, X = v => l + v / b.window_bins * (W - l - r);
-  document.getElementById("layout-note").innerHTML = `A ${S.band}-band window is ${b.window_bins} rfft bins of A, E, T (${fmt(b.window_bins / b.t_obs * 1e6)} µHz). <code>stft_tokens</code> groups them ${b.patch} at a time and takes the orthonormal inverse DFT of each group, so a token is the band's complex time series at ${b.patch} samples ${fmt(s.sample_days)} d apart over the ${fmt(b.t_obs / 86400 / 365.25)}-yr observation. Its ${b.features} features are asinh|z| and the gated phase z/√(1+|z|²) (real, imaginary) of each sample and channel. f0 is drawn only where the whole response fits, so ${b.guard} bins (${fmt(s.guard_tokens)} token${s.guard_tokens === 1 ? "" : "s"}) at each edge hold only the neighbours' tails.`;
+  document.getElementById("layout-note").innerHTML = `A window of subband ${S.band.slice(4)} (${fmt(b.f0_range[0] * 1e3)}–${fmt(b.f0_range[1] * 1e3)} mHz) is ${b.window_bins} rfft bins of A, E, T (${fmt(b.window_bins / b.t_obs * 1e6)} µHz). <code>stft_tokens</code> groups them ${b.patch} at a time and takes the orthonormal inverse DFT of each group, so a token is the band's complex time series at ${b.patch} samples ${fmt(s.sample_days)} d apart over the ${fmt(b.t_obs / 86400 / 365.25)}-yr observation. Its ${b.features} features are asinh|z| and the gated phase z/√(1+|z|²) (real, imaginary) of each sample and channel. f0 is drawn only where the whole response fits, so ${b.guard} bins (${fmt(s.guard_tokens)} token${s.guard_tokens === 1 ? "" : "s"}) at each edge hold only the neighbours' tails.`;
   let svg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" role="img" aria-label="window layout">`;
   svg += `<rect x="${X(0)}" y="34" width="${X(b.guard) - X(0)}" height="36" fill="var(--guard)"/><rect x="${X(b.window_bins - b.guard)}" y="34" width="${X(b.window_bins) - X(b.window_bins - b.guard)}" height="36" fill="var(--guard)"/>`;
   const every = Math.max(1, Math.ceil(b.tokens / ((W - l - r) / 4)));
@@ -316,7 +299,8 @@ function spanPanel() {
   const b = B(), host = document.getElementById("p-span"), pop = b.population, key = S.measure, stops = seqStops().slice(1);
   const vals = pop.map(s => s[key]), c = b.curve;
   const analytic = c.f0.map((f0, i) => 2 * (c.doppler[i] + c.drift[i] + c.antenna) / b.patch + 1);
-  const ymax = Math.max(...vals, ...analytic) * 1.3;
+  const q = b.dist.spans[key], f0s = b.dist.f0;
+  const ymax = Math.max(...vals, ...analytic, ...q[2]) * 1.3;
   const f = frame(host, {x: b.f0_range, y: [0.8, ymax], logx: true, logy: true, xt: ticks(...b.f0_range), yt: ticks(1, ymax), xfmt: v => (v * 1e3).toPrecision(1), xlabel: "f0 [mHz]", ylabel: "tokens", label: "tokens spanned against f0"});
   let s = f.s;
   s += `<path d="${c.f0.map((v, i) => `${i ? "L" : "M"}${f.X(v).toFixed(1)},${f.Y(analytic[i]).toFixed(1)}`).join("")}" fill="none" stroke="var(--ref)" stroke-width="2" stroke-dasharray="5 4"/>`;
@@ -325,8 +309,12 @@ function spanPanel() {
     const tip = `<b>f0 ${(p.f0 * 1e3).toFixed(4)} mHz, SNR ${p.snr.toFixed(1)}</b><br>99% span ${p.tokens99} tokens (${p.width99} bins), 90% ${p.tokens90}<br>fewest for 99%: ${p.greedy99}, for 90%: ${p.greedy90}<br>|cos β| ${cb.toFixed(2)}, ḟ ${p.fdot.toExponential(2)} Hz/s<br>Doppler ${p.doppler.toFixed(1)}, drift ${p.drift.toFixed(2)} bins`;
     s += `<circle cx="${f.X(p.f0)}" cy="${f.Y(p[key] * (1 + 0.06 * (Math.sin(p.f0 * 1e9) )))}" r="3.5" fill="${ramp(stops, cb)}" stroke="var(--surface)" stroke-width="1" data-tip="${esc(tip)}"/>`;
   }
+  const inBand = i => f0s[i] >= b.f0_range[0] && f0s[i] <= b.f0_range[1];
+  const idx = f0s.map((_, i) => i).filter(inBand);
+  q.forEach((line, j) => s += `<path d="${idx.map((i, n) => `${n ? "L" : "M"}${f.X(f0s[i]).toFixed(1)},${f.Y(line[i]).toFixed(1)}`).join("")}" fill="none" stroke="var(--s2)" stroke-width="${j === 1 ? 2.5 : 1}"/>`);
+  idx.forEach(i => s += `<circle cx="${f.X(f0s[i])}" cy="${f.Y(q[1][i])}" r="3" fill="var(--s2)" data-tip="${esc(`<b>f0 ≈ ${(f0s[i] * 1e3).toFixed(4)} mHz</b><br>median ${q[1][i]} tokens, 5–95%: ${q[0][i]}–${q[2][i]}`)}"/>`);
   host.innerHTML = s + "</svg>";
-  document.getElementById("lg-span").innerHTML = rampLegend(stops, 0, 1, "|cos β|, ecliptic") + `<span><svg width="24" height="10"><line x1="1" x2="23" y1="5" y2="5" stroke="var(--ref)" stroke-width="2" stroke-dasharray="5 4"/></svg>analytic span at |cos β| = 1, ḟ at +5σ</span><span>points jittered ±6% vertically</span>`;
+  document.getElementById("lg-span").innerHTML = rampLegend(stops, 0, 1, "|cos β|, ecliptic") + `<span><svg width="24" height="10"><line x1="1" x2="23" y1="5" y2="5" stroke="var(--s2)" stroke-width="2.5"/></svg>median, 5th and 95th percentile</span><span><svg width="24" height="10"><line x1="1" x2="23" y1="5" y2="5" stroke="var(--ref)" stroke-width="2" stroke-dasharray="5 4"/></svg>analytic span at |cos β| = 1, ḟ at +5σ</span><span>points jittered ±6% vertically</span>`;
 }
 
 function predPanel() {
@@ -345,14 +333,14 @@ function predPanel() {
 }
 
 function sharePanel() {
-  const b = B(), host = document.getElementById("p-share"), pop = b.population;
+  const b = B(), host = document.getElementById("p-share");
   const f = frame(host, {x: [0, 1], y: [0, 1], xt: [0, 0.2, 0.4, 0.6, 0.8, 1], yt: [0, 0.25, 0.5, 0.75, 1], xlabel: "share of the source's SNR² in one token", ylabel: "fraction of sources below", label: "token shares"});
   let s = f.s;
   [["own_share", "--s1", "f0's own token"], ["top_share", "--s2", "loudest token"]].forEach(([k, c, name]) => {
-    const v = pop.map(p => p[k]).sort((a, z) => a - z);
-    s += `<path d="${v.map((x, i) => `${i ? "L" : "M"}${f.X(x).toFixed(1)},${f.Y((i + 1) / v.length).toFixed(1)}`).join("")}" fill="none" stroke="var(${c})" stroke-width="2"/>`;
-    const med = v[Math.floor(v.length / 2)];
-    s += `<circle cx="${f.X(med)}" cy="${f.Y(0.5)}" r="4" fill="var(${c})" stroke="var(--surface)" stroke-width="2" data-tip="${esc(`<b>${name}</b><br>median share ${med.toFixed(2)}`)}"/><text class="lbl" x="${f.X(med) + 7}" y="${f.Y(0.5) - 6}">${name}: median ${med.toFixed(2)}</text>`;
+    const cdf = b.dist.share_cdf[k], n = cdf.length - 1;
+    s += `<path d="${cdf.map((y, i) => `${i ? "L" : "M"}${f.X(i / n).toFixed(1)},${f.Y(y).toFixed(1)}`).join("")}" fill="none" stroke="var(${c})" stroke-width="2"/>`;
+    const med = b.summary[k][1], err = b.error[k][1];
+    s += `<circle cx="${f.X(med)}" cy="${f.Y(0.5)}" r="4" fill="var(${c})" stroke="var(--surface)" stroke-width="2" data-tip="${esc(`<b>${name}</b><br>median share ${med.toFixed(4)} ± ${err.toFixed(4)}<br>5–95%: ${b.summary[k][0].toFixed(3)}–${b.summary[k][2].toFixed(3)}`)}"/><text class="lbl" x="${f.X(med) + 7}" y="${f.Y(0.5) - 6}">${name}: median ${med.toFixed(2)}</text>`;
   });
   host.innerHTML = s + "</svg>";
   document.getElementById("lg-share").innerHTML = `<span><svg width="24" height="10"><line x1="1" x2="23" y1="5" y2="5" stroke="var(--s1)" stroke-width="2"/></svg>token holding f0</span><span><svg width="24" height="10"><line x1="1" x2="23" y1="5" y2="5" stroke="var(--s2)" stroke-width="2"/></svg>loudest token</span>`;
@@ -392,26 +380,14 @@ def main() -> None:
 
     name = sys.argv[1] if len(sys.argv) > 1 else "tokens.json"
     data = json.loads((REPORT / "data" / name).read_text())
-    for band in data["bands"].values():
-        band["summary"] = summary(band)
-    report(data)
-    page = PAGE.replace("__MEANS__", MEANS_HTML).replace(
+    page = PAGE.replace("__MEANS__", means(list(data["bands"].values()))).replace(
         "__DATA__", json.dumps(data, separators=(",", ":"))
     )
-    out = REPORT / "data-tokens.html"
+    # only the real data writes the report's page
+    out = REPORT / "data-tokens.html" if name == "tokens.json" else (REPORT / "data" / name).with_suffix(".html")
     out.write_text(page)
     print(f"wrote {out} ({len(page) / 1024:.0f} KiB)")
 
-
-MEANS_HTML = """
-<ul>
-<li><b>A source is a few tokens, not one.</b> Its central 99% of SNR² spans a median 3 tokens on both bands (5–95%: 2–4 and 2–5, at most 4 and 7). The span grows with f0: a median 3 tokens (27 bins) below 1.5 mHz, 4 tokens (54 bins) above 3 mHz (full only). Narrow sources sit at 0.82–2.97 mHz.</li>
-<li><b>The token holding f0 carries little more than half the power.</b> It holds a median 60% of SNR² on narrow and 57% on full, and 13% (narrow) and 29% (full) of sources keep less than half there.</li>
-<li><b>The sky barely changes the span under this prior.</b> The sources' sky prior puts them near the ecliptic, so |cos β| has median 0.989 and the Doppler band is nearly at its maximum for almost every source. Span varies with f0, not with sky position.</li>
-<li><b>The analytic band is slightly wide.</b> The measured 99% width is 0.77–0.93 (narrow) and 0.78–0.94 (full) of 2 × (Doppler + drift + 4 T/yr) at 5–95%, median 0.86 for both; the extremes are 0.64–1.33 and 0.66–1.99.</li>
-<li><b>The guard holds real signal for some sources.</b> More than 1% of SNR² falls in a guard token for 16% of narrow sources (up to 55%) and 10% of full sources (up to 55%).</li>
-</ul>
-"""
 
 if __name__ == "__main__":
     main()

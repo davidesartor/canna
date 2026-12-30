@@ -4,7 +4,7 @@
 # CPU only, on the working tree's src/. A new run drops in by its eval dirs (each needs a scorecard.npz with validation).
 # From the repo root, after `source slurm/unity.env`:
 #     sbatch $CANNA_SBATCH_CPU reports/posterior-eval/calibration/scripts/calibration.sbatch
-#     sbatch $CANNA_SBATCH_CPU reports/posterior-eval/calibration/scripts/calibration.sbatch outputs/runs/<run>/eval/<tag> [...]
+#     sbatch $CANNA_SBATCH_CPU reports/posterior-eval/calibration/scripts/calibration.sbatch outputs/runs/<run>/eval/<tag>/band<b> [...]
 
 #SBATCH --job-name=canna-lisa-calibration
 #SBATCH --output=.slurm-logs/%x-%j.out

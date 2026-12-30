@@ -11,8 +11,6 @@ import jax.random as jr
 import numpy as np
 from einops import rearrange
 
-from joint_mcmc import WINDOWS
-
 from canna.lisa import config as run_config
 from canna.lisa.injections import eval_injections, sort_by_f0
 from canna.lisa.mcmc import COLUMNS, MCMC_ROOT, cache_dir, fold, make_window, problem_id
@@ -20,6 +18,7 @@ from canna.lisa.problem import LisaGB
 from canna.lisa.simulator import sample_physical
 
 REPORT = Path(__file__).parents[1]
+WINDOWS = [15, 29, 43, 57]
 TRACES = MCMC_ROOT / "convergence" / "traces"
 # draws are stored as integer hundredths of the source's reference width (both seeds pooled)
 QUANT = 100

@@ -37,7 +37,6 @@ from canna.lisa.simulator import (
     sample_observation,
     sample_physical,
     sample_window,
-    snr,
     source_snrs,
 )
 from canna.lisa.train import load_trained
