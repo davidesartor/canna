@@ -20,12 +20,12 @@ sbatch --partition=cpu,cpu-preempt --account=pi_mehuber_umass_edu --qos=normal \
 
 Commit a script together with the figures and numbers it changed.
 
-Six report data folders the scripts read are gitignored because they regenerate in minutes, so
-on a fresh clone run their CPU jobs first (from the repo root, `source slurm/unity.env`):
+The report data under `reports/prior` and `reports/diagnostics/forward-model` is gitignored because it regenerates
+in minutes, so on a fresh clone run those CPU jobs first (from the repo root, `source slurm/unity.env`):
 
 ```bash
-for name in frequency chirp-mass amplitude sky polarization; do                        # reports/prior/<name>/data/<name>.json
-    sbatch $CANNA_SBATCH_CPU reports/prior/$name/scripts/$name.sbatch
+for script in reports/prior/*/scripts/*.sbatch; do
+    sbatch $CANNA_SBATCH_CPU $script
 done
 sbatch $CANNA_SBATCH_CPU reports/diagnostics/forward-model/scripts/forward-model.sbatch  # reports/diagnostics/forward-model/data/forward-model.json
 ```
@@ -51,6 +51,8 @@ puts `main.pdf` and every build product in `build/` (ignored).
 | `references.bib` | checked against arXiv and INSPIRE-HEP; the 2026-11-09 survey (DINGO line, Korsakova group, AI for GW workshop) is in `notes/literature-2026-11-09/` |
 | `scripts/import_runs.py` | collects the source-count runs (`outputs/runs/261103-*`) into `data/runs/source-count.json` (local); run from a checkout at cc93fb2 with its `src` on `PYTHONPATH` |
 | `scripts/numbers_results.py`, `fig_results.py` | `appendix/results.tex` from `data/runs/source-count.json` |
-| `scripts/fig_prior-corner.py` | `figures/prior-corner.pdf` and `numbers/prior-corner.tex` (`appendix/priors.tex`): the per-source prior of each band; its draws are cached in `data/prior-corner/` (local) |
+| `scripts/draw_figure_data.py` | simulates what `fig_forward-model`, `fig_chart`, `fig_warp`, `fig_slots` and `fig_subbands` draw, into `data/figures/` (local); run it in a CPU job before them |
+| `scripts/numbers_subbands.py`, `numbers_drawn.py` | the five subbands (`numbers/subbands.tex`) and the numbers of the drawn figures (`numbers/drawn.tex`) |
+| `numbers/earlier-compute.tex`, `evaluation.tex`, `amortisation.tex`, `results.tex` | measured on the earlier configuration (`appendix/earlier.tex`); frozen, their scripts need the commit 2bdd0ff where they read its configs |
 | `scripts/numbers_rates.py` | sources per window (`appendix/priors.tex`), from `reports/prior/source-count/data` |
 | `icml2026.*`, `algorithm*.sty`, `fancyhdr.sty`, `siunitx*` | style files: ICML's, and siunitx 3.3.10 vendored |

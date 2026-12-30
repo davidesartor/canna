@@ -1,11 +1,9 @@
 """Figures: one corner per band and source count (corner-<band>-<n>.pdf), flow, joint MCMC and Fisher on the closest loud
 pair of one eval window (axes: 2-98% of flow and MCMC), from data/corners/<band>-<n>.npz (import_corners.py). Offsets from the truth, sources relabelled by
-f0 order for display; f0, ln A and right ascension of both sources. MCMC filled, flow solid, Fisher dashed; 68% and 95%."""
+f0 order for display; f0, ln A and right ascension of both sources. Flow a wash, MCMC solid, Fisher dashed; 68% and 95%."""
 
 import numpy as np
-from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
-from scipy.ndimage import gaussian_filter
 
 import style
 from style import plt
@@ -15,31 +13,9 @@ CONFIGS = [("narrow", 2), ("narrow", 4), ("narrow", 8), ("full", 4), ("full", 8)
 COLUMNS = [0, 2, 3]  # of mcmc.COLUMNS: f0 [bins], log A, lon (equatorial)
 NAMES = [r"\Delta f_0", r"\Delta\ln\mathcal{A}", r"\Delta\alpha"]
 UNITS = [" [bins]", "", " [rad]"]
-MASSES = (0.95, 0.68)
+SHARES = (0.95, 0.68)
 BINS = 36
-SETS = [("mcmc", style.BLUE, True, "-"), ("flow", style.ORANGE, False, "-"), ("fisher", style.MUTED, False, "--")]
-
-
-def credible_levels(density, masses):
-    ordered = np.sort(density.ravel())[::-1]
-    cumulative = np.cumsum(ordered) / ordered.sum()
-    return sorted({ordered[min(np.searchsorted(cumulative, m), len(ordered) - 1)] for m in masses})
-
-
-def contours(ax, x, y, extent, filled, color, ls):
-    hist, xe, ye = np.histogram2d(x, y, bins=BINS, range=extent)
-    density = gaussian_filter(hist.T, 1.2)
-    if density.max() <= 0:
-        return
-    xc, yc = (xe[1:] + xe[:-1]) / 2, (ye[1:] + ye[:-1]) / 2
-    levels = credible_levels(density, MASSES)
-    if len(levels) < 2:
-        return
-    if filled:
-        ax.contourf(xc, yc, density, levels=[*levels, density.max() * 1.01],
-                    colors=[to_rgba(color, 0.3), to_rgba(color, 0.75)])
-    else:
-        ax.contour(xc, yc, density, levels=levels, colors=color, linewidths=[0.55, 0.95], linestyles=ls)
+SETS = [("flow", style.SOURCE, "-"), ("mcmc", style.REFERENCE, "-"), ("fisher", style.MUTED, "--")]
 
 
 def extent_of(sets, c):
@@ -73,21 +49,23 @@ for band, n in CONFIGS:
                 ax.axis("off")
                 continue
             if r == c:
-                for name, color, filled, ls in SETS:
-                    ax.hist(sets[name][:, c], bins=BINS, range=ext[c], density=True, histtype="step",
-                            color=color, lw=0.9, ls=ls)
-                    if filled:
-                        ax.hist(sets[name][:, c], bins=BINS, range=ext[c], density=True, color=to_rgba(color, 0.2))
+                for name, color, ls in SETS:
+                    height, edges = np.histogram(sets[name][:, c], bins=BINS, range=ext[c], density=True)
+                    if name == "flow":
+                        style.area(ax, edges, height, color)
+                    else:
+                        ax.stairs(height, edges, color=color, lw=style.OUTLINE + 0.15, ls=ls, zorder=2.5)
                 ax.set_yticks([])
                 ax.axvline(0, **style.GUIDE)
             else:
-                for name, color, filled, ls in SETS:
-                    contours(ax, sets[name][:, c], sets[name][:, r], [ext[c], ext[r]], filled, color, ls)
+                for name, color, ls in SETS:
+                    style.region(ax, sets[name][:, c], sets[name][:, r], color, [ext[c], ext[r]], bins=BINS, passes=2,
+                                 shares=SHARES, fill=name == "flow", linestyles=ls)
                 ax.axvline(0, **style.GUIDE)
                 ax.axhline(0, **style.GUIDE)
                 ax.set_ylim(ext[r])
             ax.set_xlim(ext[c])
-            ax.tick_params(labelsize=5, length=2, pad=1)
+            ax.tick_params(labelsize=6, length=2, pad=1)
             if r < k - 1:
                 ax.set_xticklabels([])
             else:
@@ -98,8 +76,8 @@ for band, n in CONFIGS:
                 ax.set_ylabel(labels[r], fontsize=7)
     snr = d["snr"]
     fig.legend(
-        handles=[Line2D([], [], color=color, lw=1.0, ls=ls) for _, color, _, ls in SETS],
-        labels=["joint MCMC", "flow", "Fisher"], loc="upper right", frameon=False, fontsize=7,
+        handles=[style.key(style.SOURCE, "flow"), *(Line2D([], [], color=color, lw=style.LINE, ls=ls) for _, color, ls in SETS[1:])],
+        labels=["flow", "joint MCMC", "Fisher"], loc="upper right", frameon=False, fontsize=7,
         title=(f"{band} band, S = {n}: injection {int(d['injection'])}\n"
                f"sources at SNR {snr[0]:.0f} and {snr[1]:.0f}, {float(d['sep_bins']):.2f} bins apart"),
         title_fontsize=7, bbox_to_anchor=(0.98, 0.98),

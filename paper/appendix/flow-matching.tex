@@ -4,8 +4,8 @@
 % =======================================================================================
 
 This appendix derives the objective and the sampler of \cref{sec:method-fm}: the frame and the
-straight paths, the endpoint likelihood and what it optimises, the Gaussian model of one coordinate
-that shows why that loss and a frame are needed for narrow posteriors
+straight paths, the squared error of the flow's direction and what it optimises, the Gaussian model of
+one coordinate that shows what the loss, the times and the sampler each do for narrow posteriors
 (\cref{prop:fm-sensitivity}), and the sampler with its cost. \Cref{tab:fm-recipe} lists the choices.
 The network is described in \cref{app:network}, the optimiser in \cref{app:training}.
 
@@ -18,133 +18,169 @@ The network is described in \cref{app:network}, the optimiser in \cref{app:train
     \toprule
     component & setting & reason \\
     \midrule
-    sources & slots in order of $f_0$ & one copy of each mode, no labels to learn \\
-    frame & $(\mu,\log\sigma)$ per slot from the data, around the prior's moments & posterior widths of order one in $Z$ \\
-    base & $Z_0\sim\Normal(0,I)$ in the frame & matched to the frame \\
-    path & straight, $Z_s = Z_0 + s(Z_1 - Z_0)$ & flat coordinates (\cref{app:chart}) \\
-    output & endpoint mean $\hat Z_1$ and $\log\tau$ & bounded output, a width per coordinate \\
-    loss & Gaussian likelihood of $X_1$ in the frame and of $Z_1$ in the flow & rewards narrowing relative to each width \\
-    time & uniform, stratified over the batch & every stratum in every batch \\
-    sampler & \FlowMatchingOdeSteps{} midpoint steps, \FlowMatchingEvaluations{} evaluations & data encoded once per window \\
+    sources & the $S$ loudest (\BandSlotsMin{} to \BandSlotsMax{} by subband), slots by falling $\tilde\snr$ & one copy of each mode; the rest marginalised \\
+    frame & $(\mu,\log\sigma)$ per slot from the data, around the prior's & one scale for every posterior width \\
+    base & $Z_0\sim\Normal(0,I)$ in the flow coordinates & the prior's scale (\cref{app:chart}) \\
+    path & straight, $X_s = (1-s)Z_0 + sX_1$ & flat coordinates (\cref{app:chart-flat}) \\
+    output & mean $m$ of the direction $U$ & order one at every time, zero in the frame's own normal \\
+    frame loss & \qty{10}{\percent} and \qty{90}{\percent} quantile losses of $X_1$ & bounded gradients, any shape \\
+    flow loss & squared error of $U$ & errors in units of each posterior's width \\
+    time & $1-s$ log-uniform over \FlowMatchingDecades{} decades, stratified over the batch & the same share for every width \\
+    sampler & \FlowMatchingOdeSteps{} Heun steps on a geometric grid of $1-s$ & the same relative error at every width \\
     \bottomrule
   \end{tabular}
 \end{table*}
 
-\subsection{Straight Paths in the Frame}
+\subsection{Straight Paths in the Flow Coordinates}
 \label{app:fm-paths}
 
-A window with centre frequency $\fw$ holds $S$ sources $\theta_{1:S}$, and its data $d$ enter the
-network as the input $y = y(d,\fw)$ (\cref{app:network}). Write $X = \varphi(\theta_{1:S};\fw)\in
-\R^{8S}$ for the sources in the flow coordinates of \cref{eq:chart}, listed in order of $f_0$
-(\cref{app:chart-slots}). The target is the posterior $p(X\mid y,\fw)\propto p(d\mid
-X)\,\pi(X\mid\fw)$ over ordered sources, with the likelihood of \cref{eq:loglik} and the prior of
-\cref{app:priors}. Given the frame $(\mu,\sigma)$ of the window (\cref{app:fm-frame}), a function
-of $(y,\fw)$ alone, the flow transports standard normal draws $Z(0)$ along
+A window with centre frequency $\fw$ holds the $S$ inferred sources $\Theta_w$ among many others, and
+its data $d$ enter the network as the input $y = y(d,\fw)$ (\cref{app:network}). Write $X =
+\varphi(\Theta_w;\fw)\in\R^{8S}$ for the inferred sources in the flow coordinates of \cref{eq:chart},
+by falling $\tilde\snr$ (\cref{app:chart-slots}). The target is the marginal posterior $p(X\mid y,\fw)$ of
+\cref{eq:gw-factorisation}, with every other source of the window integrated out. The flow transports
+standard normal draws $X(0)=Z_0$ along
 \begin{equation}
-  \frac{\dd Z}{\dd s} = \vnet\bigl(Z, s; y, \fw\bigr),\qquad s\in[0,1],
+  \frac{\dd X}{\dd s} = \vnet\bigl(X, s; y, \fw\bigr),\qquad s\in[0,1],
   \label{eq:fm-ode}
 \end{equation}
-so that $X = \mu + \sigma Z(1)$ is a posterior draw, elementwise. The position $s$ along the path is
-the network's time input, written $t$ in \cref{app:network}.
+so that $X(1)$ is a posterior draw.
 
 Training uses conditional flow matching \citep{lipman2023flow,liu2023flow,albergo2023building}.
-One training observation draws $\fw$ and $\theta_{1:S}$ from the prior, simulates the data
-(\cref{app:forward-model,app:noise}) and sets $X_1 = \varphi(\theta_{1:S};\fw)$ and
-$Z_1 = (X_1-\mu)/\sigma$ in the frame the network reads off the data. It then draws
+One training observation draws $\fw$ and a window's sources from the prior, simulates the data
+(\cref{app:priors-training,app:forward-model,app:noise}) and sets $X_1 = \varphi(\Theta_w;\fw)$. The other sources
+never enter the loss, which is all it takes to marginalise over them: the regression averages over
+whatever the simulator varies and the target leaves out. It then draws
 \FlowMatchingDraws{} independent base points $Z_0\sim\Normal(0,I)$, each with its own time; a batch
 holds \FlowMatchingWindows{} observations, \FlowMatchingBatch{} points in all. On the path of
-\cref{eq:fm-path} the target velocity is $u = Z_1 - Z_0$. Regressing a field on $u$ has the marginal
-field $v^\star(Z,s;y,\fw) = \E[u\mid Z_s = Z, y,\fw]$ as its minimiser, which carries $\Normal(0,I)$
-to the posterior of $Z_1$ \citep{lipman2023flow}. The frame is an affine map per coordinate, so
-straight lines in $Z$ are straight lines in $X$, and all eight coordinates are flat
-(\cref{app:chart-flat}): the path needs no geodesics. \Ac{fmpe} with a Gaussian base is studied by
+\cref{eq:fm-path} the target velocity is $u = X_1 - Z_0$. Regressing a field on $u$ has the marginal
+field $v^\star(X,s;y,\fw) = \E[u\mid X_s = X, y,\fw]$ as its minimiser, which carries $\Normal(0,I)$
+to the posterior \citep{lipman2023flow}. All eight coordinates are flat and unbounded
+(\cref{app:chart-flat}), so straight paths stay in the space and need no geodesics. The network does
+not regress on $u$ itself but on a rescaled direction that carries the same information
+(\cref{app:fm-frame,app:fm-loss}). \Ac{fmpe} with a Gaussian base is studied by
 \citet{dax2023flow}, and has been applied to \ac{lisa} massive black-hole binaries
 \citep{liang2024rapid} and to a single \ac{gb}-like source in gapped data \citep{mao2025robust};
-here the Gaussian is placed and scaled by the data.
+here the regression target is placed and scaled by the data.
 
 \subsection{The Frame}
 \label{app:fm-frame}
 
 The frame is the network's first output (\cref{app:network-frame}): for each of the $S$ slots and
-each coordinate, a shift and a log scale $(\delta_\mu,\delta_s)$ around the prior's moments,
+each coordinate, a shift and a log scale $(\delta_\mu,\delta_s)$ around the prior's interval,
 \begin{equation}
   \mu = \mu_\pi + \sigma_\pi\,\delta_\mu,\qquad \log\sigma = \log\sigma_\pi + \delta_s,
   \label{eq:fm-frame}
 \end{equation}
-with $(\mu_\pi,\sigma_\pi)$ the mean and standard deviation of the slot's coordinate under the prior,
-sources in order of $f_0$. For $x_f$ these are the moments of the $k$-th of $S$ uniform order
-statistics on $[-1,1]$, mean $2k/(S+1)-1$ and standard deviation
-$2\sqrt{k(S+1-k)/((S+1)^2(S+2))}$; $x_{\fdot}$ and the sky are standardised by the chart and have
-$(0,1)$; for $z_\pm$ the mean is zero and the variance $\E\lvert z_\pm\rvert^2/2$, by quadrature over
-the amplitude prior at the window's centre and the inclination. The frame head starts at zero, so an
-untrained network's frame is the prior's.
+with $\mu_\pi$ the coordinate's mean over the window's loud sources and $\sigma_\pi$ its standard
+deviation times $1.28$, the \qty{90}{\percent} quantile of a standard normal, so that
+$\mu_\pi\pm\sigma_\pi$ is roughly the prior's own interval. They are the same for every slot. $x_f$ is
+uniform on $[-1,1]$, with mean $0$ and standard deviation $1/\sqrt3$; the sky is standardised by the
+chart; for $x_{\fdot}$ and $z_\pm$ the moments come from a quadrature over the amplitudes above the
+cut of \cref{eq:priors-loud} and the inclination, because loud sources are not typical ones. The
+frame head starts at zero, so an untrained network's frame is $\mu_\pi\pm\sigma_\pi$.
 
 \paragraph{Loss.}
-The frame is trained on the Gaussian negative log-likelihood of $X_1$, up to a constant and a
-factor of two, with a weight and a ridge,
+The frame is trained by the quantile loss of \cref{eq:frame-loss}, with centre and half-width treated
+separately. In units of $\sigma_\pi$, let $x = (X_1-\mu_\pi)/\sigma_\pi$, $h = e^{\delta_s}$ and
+$\bar\cdot$ denote the stop-gradient. Each slot and coordinate contributes
 \begin{equation}
-  \mathcal L_{\rm frame} = \E\;\frac{1}{8S}\sum_{k=1}^{S}\sum_{i=1}^{8}
-  \Bigl[\operatorname{sg}\bigl(e^{\delta_{s,ki}}\bigr)\bigl(\kappa_{ki}^2 + 2\delta_{s,ki}\bigr)
-  + \lambda\bigl(\delta_{\mu,ki}^2 + \delta_{s,ki}^2\bigr)\Bigr],\qquad
-  \kappa = \frac{X_1-\mu}{\sigma},
-  \label{eq:fm-frame-loss}
+  \mathcal L_{\rm frame} = \rho\bigl(x;\,\delta_\mu,\,\bar h\bigr)
+  + \frac{1}{\bar h}\,\rho\bigl(x;\,\bar\delta_\mu,\,h\bigr),\qquad
+  \rho(x;c,h) = \ell_{0.1}(x-c+h) + \ell_{0.9}(x-c-h) .
+  \label{eq:fm-interval-loss}
 \end{equation}
-with $\operatorname{sg}$ the stop-gradient and $\lambda = \FlowMatchingFrameDecay{}$. The frame
-depends on $(y,\fw)$ alone, so the weight is the same for every $X_1$ the posterior holds and does
-not move the minimiser of each observation's term: up to the ridge, $\mu = \E[X_1\mid y,\fw]$ and
-$\sigma^2 = \Var(X_1\mid y,\fw)$, the posterior's marginal moments. What the weight changes is the
-balance across observations. The gradient of $\kappa^2$ in $\delta_\mu$ is $-2\kappa\,e^{-\delta_s}$,
-which grows as the frame narrows: a loud source, whose frame is many decades narrower than the
-prior, would dominate the batch. With the weight it is $-2\kappa$, the same for every source in
-standardised units. The curvature in $\delta_\mu$ is still $2e^{-\delta_s}$, so a loud source's
-term is far stiffer than a quiet one's, and the optimiser's steps, the same size for every source,
-can throw it many widths off. The ridge sits outside the weight and bounds that: as
-$e^{\delta_s}\to 0$ its pull on $\delta_s$ stays $2\lambda\delta_s$ while the likelihood's fades, so
-the frame's width settles no lower than $\sigma \approx \lambda\ln(1/\lambda)$ prior widths. A loud
-source's frame is then wider than its posterior and the flow narrows the rest in $Z_1$; a quiet
-source's is unchanged, the ridge being small against its likelihood.
+The gradients follow from $\ell_q'(e) = q - \mathbf 1[e<0]$. In $\delta_\mu$ the gradient is $0$ when the
+truth lies inside the interval, $-1$ above it and $+1$ below it; in $\delta_s$ it is $0.2$ inside and
+$-0.8$ outside. In expectation over the posterior they vanish when the truth lies above the interval
+as often as below, and outside it \qty{20}{\percent} of the time,
+\begin{equation}
+  P(X_1 < \mu-\sigma\mid y,\fw) = P(X_1 > \mu+\sigma\mid y,\fw) = 0.1 ,
+  \label{eq:fm-interval-optimum}
+\end{equation}
+which are the two quantiles, for any shape of the marginal. The stop-gradients and the factor
+$1/\bar h$ do not move this optimum; they make both gradients independent of how narrow the
+interval is, so a loud and a faint source pull on the network with the same strength.
 
-\paragraph{Student-t variant.}
-The continuation of the full band with $S=4$ (\cref{app:results-runs}) replaces $\kappa^2$ in
-\cref{eq:fm-frame-loss} by the Student-t term $(\nu+1)\ln(1+\kappa^2/\nu)$ with $\nu=4$, weight and
-ridge unchanged. Under the weight, the Gaussian term's gradients are $-2\kappa$ in $\delta_\mu$ and
-$2e^{\delta_s}(1-\kappa^2)$ in $\delta_s$, unbounded in $\kappa$: one entry whose frame has
-collapsed far below its error fills a clipped step on its own. The Student-t's are
-$-2(\nu+1)\kappa/(\nu+\kappa^2)$, at most $(\nu+1)/\sqrt\nu$ in size, and
-$2e^{\delta_s}\bigl[1-(\nu+1)\kappa^2/(\nu+\kappa^2)\bigr]$, at most $2\nu e^{\delta_s}$. The
-Student-t is a scale mixture of Gaussians, and its expected precision weight given the residual,
-$(\nu+1)/(\nu+\kappa^2)$, discounts an outlier instead of following it. The frame is then no longer
-the moment match: its scale lies below the posterior's standard deviation, and the flow, which
-reads it through the stop-gradient, takes up the difference in $Z_1$. The logged frame loss stays
-the Gaussian one, so it does not compare across the switch.
+\paragraph{Why not a Gaussian likelihood.}
+The Gaussian negative log-likelihood of $X_1$ is the obvious alternative, and the earlier configuration
+used it (\cref{app:earlier-frame}). Its gradient is unbounded in the error relative to the width, so one
+frame that has collapsed below its error can fill a clipped step on its own; the remedies, a weight, a
+ridge and heavier tails, each move the optimum or set a floor on the width, which then limits
+exactly the loudest sources. The quantile loss has bounded gradients by construction and needs
+neither. It is also the weaker request: the variance of a posterior with two modes or a long
+tail is dominated by what lies far away, while the interval follows the bulk and leaves the rest to
+the flow.
 
-\subsection{The Endpoint Distribution and the Loss}
+\paragraph{The flow's coordinate.}
+The frame places and scales what the flow predicts, not the path. With $\kappa=(X_1-\mu)/\sigma$, the
+point on the path is $X_s = s\mu + (1-s)Z_0 + s\sigma\kappa$. Removing $s\mu$ and dividing by
+$\sqrt{(1-s)^2+s^2\sigma^2}$ gives $W_s = Z_0\cos\theta+\kappa\sin\theta$, a rotation by the angle
+$\theta$ of \cref{eq:frame-angle}. If the posterior is the frame's normal, $\kappa\sim\Normal(0,1)$,
+then $W_s\sim\Normal(0,1)$ at every time. The angle is a clock per slot and coordinate: it stays near
+$0$ while $1-s\gg\sigma$ and near $\pi/2$ once $1-s\ll\sigma$. A slot can hold a source other than
+the one its frame points to, and then $|\kappa|$ is large. Its squared error is
+then large too, and the clipping of the gradient (\cref{app:training}) bounds what such a batch does
+to a step. The $\kappa$ and $\theta$ of the
+target are computed behind a stop-gradient: the frame is trained by its quantiles alone, and could
+otherwise lower the flow's loss by widening. For a Gaussian posterior the standard deviation of
+$\kappa$ is $1/1.28 = 0.78$.
+
+\subsection{The Flow's Direction and the Loss}
 \label{app:fm-loss}
 
-For each source and coordinate the flow outputs the mean $\hat Z_1$ and the log standard deviation
-$\log\tau$ of a Gaussian over the endpoint, given the point on the path, and its velocity is
-\cref{eq:fm-velocity}. The output is a position in the frame, whose scale does not change along the
-path, while the velocity grows as $1/(1-s)$ near the end (\cref{app:fm-sensitivity}); endpoint
-prediction converted to a velocity is also used on structured data \citep{stark2024harmonic}. The
-width $\tau$ serves the loss only; the sampler follows the mean.
+For each source and coordinate the flow outputs the mean $m$ of the direction
+$U=\kappa\cos\theta-Z_0\sin\theta$, given the point on the path. The rotation inverts to
+\begin{equation}
+  \kappa = W_s\sin\theta + U\cos\theta,\qquad Z_0 = W_s\cos\theta - U\sin\theta ,
+  \label{eq:fm-rotation}
+\end{equation}
+so given $X_s$ and the frame, the sources and the velocity are both affine in $U$,
+\begin{equation}
+\begin{aligned}
+  X_1 &= \mu + \sigma\,(W_s\sin\theta + U\cos\theta),\\
+  u = X_1 - Z_0 &= \mu + W_s\,(\sigma\sin\theta-\cos\theta) + U\,(\sigma\cos\theta+\sin\theta),
+\end{aligned}
+  \label{eq:fm-affine}
+\end{equation}
+and $\vnet$ is the second line with $m$ for $U$. The direction is the velocity target of variance-preserving
+diffusion \citep{salimans2022progressive}, with one clock per coordinate. Its scale does not change along
+the path: at the base it is $\kappa$, at the sources $-Z_0$. For a Gaussian posterior centred in the
+frame, with $r$ its width over $\sigma$, the mean and variance of $U$ are
+\begin{equation}
+\begin{aligned}
+  \E[U\mid W_s] &= \frac{(r^2-1)\sin\theta\cos\theta}{r^2\sin^2\theta+\cos^2\theta}\,W_s,\\
+  \Var(U\mid W_s) &= \frac{r^2}{r^2\sin^2\theta+\cos^2\theta}.
+\end{aligned}
+  \label{eq:fm-gaussian-direction}
+\end{equation}
+At $r=1$ they are $0$ and $1$, and the untrained network's $m=0$ is exact (\cref{app:network-head}). For a
+Gaussian posterior a trained frame has $r=1/1.28$, and the smallest squared error rises from
+$r^2 = 0.61$ at the base to $1$ at the sources: of order one at every time, for every width.
 
-The second term of \cref{eq:loss} is minimised by the conditional mean and variance of each
-coordinate, $\hat Z_1 = \E[Z_1\mid Z_s,y,\fw]$ and $\tau^2 = \Var(Z_1\mid Z_s,y,\fw)$, so the
-velocity of \cref{eq:fm-velocity} is the marginal field $v^\star$. On the straight path
-$Z_1 - Z_s = (1-s)\,u$, so $\hat Z_1 - Z_1 = (1-s)(\vnet - u)$ and
-$\Var(Z_1\mid Z_s) = (1-s)^2\Var(u\mid Z_s)$. At the optimal $\tau$ each term is therefore, up to
-a constant, the ratio of \cref{eq:fm-relative}: the factors of $1-s$ cancel, so a source the data pin
-down weighs as much as one whose posterior is its prior, with no weights over time or coordinates.
-The learned $\tau$ acts as the learned task uncertainties of \citet{kendall2018multi}, one per point
-rather than one per task. The frame's loss, \cref{eq:fm-frame-loss}, is the same Gaussian likelihood
-at $s=0$.
+The second term of \cref{eq:loss} is minimised by the conditional mean
+$m = \E[U\mid X_s,y,\fw]$ of each coordinate, so $\vnet$ is the marginal field $v^\star$. By
+\cref{eq:fm-affine} $\vnet-u$ carries the factor
+$\sigma\cos\theta+\sin\theta = \sigma/\sqrt{(1-s)^2+s^2\sigma^2}$, the square root of the $V_\sigma$ of
+\cref{eq:fm-relative}. The frame thus sets the weight and not the minimiser. Near the base
+an error of one $\sigma$ in the mean of $X_1$ costs one, where the plain velocity loss charges it
+$\sigma^2$. The network predicts no variance: the sampler follows the mean alone, and the scale that a
+predicted variance would give the loss is already the frame's.
 
-\subsection{Stratified Time}
+\subsection{Log-Uniform Time}
 \label{app:fm-clock}
 
-Each point's time is $s\sim\Unif(0,1)$, stratified over the $B=\FlowMatchingBatch{}$ points of a
-batch: with $\pi$ a random permutation, point $i$ gets $s_i = (\pi_i + U_i)/B$,
-$U_i\sim\Unif(0,1)$. Every stratum of $s$ is then covered in every batch, which lowers the
+A posterior of width $w$ takes shape where the path has narrowed to it, at $1-s\approx w$. Uniform
+times put only a fraction of order $w$ of a batch there. Training therefore draws $1-s$ log-uniform
+over $[10^{\FlowMatchingTimeDecades},1]$, so each decade of width gets the same share of the points, and
+the times it covers are those the sampler visits (\cref{app:fm-sampling}). The draws are stratified
+over the $B=\FlowMatchingBatch{}$ points of a batch: with $\pi$ a random permutation of
+$0,\dots,B-1$, point $i$ gets
+\begin{equation}
+  \log_{10}(1-s_i) = \FlowMatchingTimeDecades{}\,\frac{\pi_i+\xi_i}{B},\qquad \xi_i\sim\Unif(0,1).
+  \label{eq:fm-times}
+\end{equation}
+Every stratum is then covered in every batch, which lowers the
 variance of the batch loss at no cost, as the low-discrepancy sampler of variational diffusion
 models does \citep{kingma2021variational}. The network sees $s$ and $\log_{10}(1-s)$, the latter
 clipped to $[\FlowMatchingTimeDecades{},0]$ (\cref{app:network}), so it can tell apart times that
@@ -152,19 +188,17 @@ differ only in how close they are to the end.
 
 Non-uniform time sampling is standard for diffusion models
 \citep{karras2022elucidating,kingma2023understanding,esser2024scaling}, and \ac{fmpe} up-weights late
-times with a power law in $t$ \citep[Sec.~3.3]{dax2023flow}. Here time stays uniform: under
-\cref{eq:loss} the reward for narrowing a posterior does not fade with its width and is collected
-along the whole path (\cref{app:fm-sensitivity}), so the end of the path needs no extra share of
-the batch.
+times with a power law in time \citep[Sec.~3.3]{dax2023flow}. The log-uniform law is the one that
+prefers no width (\cref{eq:fm-excess-log}).
 
 \subsection{What the Loss and the Sampler See of a Narrow Posterior}
 \label{app:fm-sensitivity}
 
 The posteriors of loud sources are orders of magnitude narrower than the prior in $x_f$ and
 $x_{\fdot}$. A Gaussian model of one coordinate shows how much a loss rewards getting such a width
-right and how well a sampler resolves it. The velocity loss of standard flow matching hardly
-rewards it, the endpoint likelihood of \cref{eq:loss} does at every width, and a uniform sampler
-grid resolves it only once the frame has divided it out.
+right and how well a sampler resolves it. Under uniform time the velocity loss of standard flow
+matching hardly rewards it, while the loss of \cref{eq:loss} under log-uniform time rewards it alike at
+every width, and a uniform sampler grid collapses it, while a geometric one does not.
 
 \paragraph{Model.}
 Take one coordinate with base $x_0\sim\Normal(0,s_0^2)$, posterior $x_1\sim\Normal(0,w^2)$, the
@@ -176,20 +210,20 @@ the optimal field is linear,
   g(s) = \frac{s\,w^2 - \epsilon\,s_0^2}{m^2},\qquad
   V \equiv \Var(u\mid x_s) = \frac{s_0^2w^2}{m^2}.
 \end{equation}
-Without a frame, $s_0$ is the prior's width; in the frame, $s_0=1$ and $w$ is the posterior's width
-over the frame's. A model that takes the posterior to be the wider $\Normal(0,w_m^2)$ has the field
-$g_m(s)\,x$ and the conditional variance $V_m$, with $w\to w_m$ in $g$, $m$ and $V$. Under uniform
-time the velocity loss pays, by the orthogonality of the regression residual, an excess over its
-irreducible part $V$ of
+In the flow coordinates $s_0=1$ and $w$ is the posterior's width in the chart. A model that takes the posterior to be the wider $\Normal(0,w_m^2)$ has the field
+$g_m(s)\,x$, with $w\to w_m$ in $g$ and $m$. Under uniform time the velocity loss pays, by the
+orthogonality of the regression residual, an excess over its irreducible part $V$ of
 \begin{equation}
-  \Delta L_{\rm vel}(w_m;w) = \int_0^1 m^2\,\bigl[g_m - g\bigr]^2\,\dd\epsilon ,
+  \Delta L_{\rm vel}(w_m;w) = \int_0^1 m^2\,\bigl[g_m - g\bigr]^2\,\dd\epsilon .
   \label{eq:fm-excess}
 \end{equation}
-and the flow's term of \cref{eq:loss}, whose minimiser is $(g, V)$ by \cref{eq:fm-relative}, pays
+The flow's term of \cref{eq:loss} divides this by the $V_\sigma$ of a frame of half-width $\sigma$
+(\cref{eq:fm-relative}) and draws $\epsilon$ log-uniform. With $\Lambda = \ln 10^{\FlowMatchingDecades}$ it pays
 \begin{equation}
-  \Delta L_{\rm nll}(w_m;w) = \int_0^1 \Bigl[\frac{m^2(g_m-g)^2}{V_m}
-  + \frac{V}{V_m} - 1 - \ln\frac{V}{V_m}\Bigr]\dd\epsilon .
-  \label{eq:fm-excess-nll}
+  \Delta L_{\rm flow}(w_m;w,\sigma) = \frac1\Lambda\int_{10^{\FlowMatchingTimeDecades}}^1
+  \frac{m^2\,\bigl[g_m-g\bigr]^2}{V_\sigma}\,\frac{\dd\epsilon}{\epsilon},\qquad
+  V_\sigma = \frac{s_0^2\sigma^2}{\epsilon^2s_0^2+s^2\sigma^2} .
+  \label{eq:fm-excess-flow}
 \end{equation}
 
 \begin{proposition}
@@ -199,132 +233,139 @@ For $w\ll w_m\ll s_0$,
   \Delta L_{\rm vel} \simeq \frac{\pi}{4}\,s_0\,w_m ,
   \label{eq:fm-sensitivity-uniform}
 \end{equation}
-to leading order independent of the true width $w$, and for $w,w_m\ll s_0$
+to leading order independent of the true width $w$. For $w<w_m$ and $\sigma$ all well below $s_0$ and well above
+$10^{\FlowMatchingTimeDecades}s_0$,
 \begin{equation}
-  \Delta L_{\rm nll} \simeq \ln\frac{w_m^2}{w^2} + \frac{w^2}{w_m^2} - 1
-  = 2\,\mathrm{KL}\bigl(\Normal(0,w^2)\,\big\|\,\Normal(0,w_m^2)\bigr),
-  \label{eq:fm-sensitivity-nll}
+\begin{aligned}
+  \Delta L_{\rm flow} &\simeq \frac1\Lambda\Bigl[\Bigl(1-\frac{w^2}{\sigma^2}\Bigr)K
+  + \frac{(w_m^2-w^2)^2}{2\,w_m^2\,\sigma^2}\Bigr],\\
+  K &= \ln\frac{w_m}{w}-\frac12+\frac{w^2}{2w_m^2}
+  = \mathrm{KL}\bigl(\Normal(0,w^2)\,\big\|\,\Normal(0,w_m^2)\bigr),
+\end{aligned}
+  \label{eq:fm-sensitivity-flow}
 \end{equation}
-which depends on the widths only through $w_m/w$.
+which depends on the widths only through their ratios. In a frame of the posterior's width, $\sigma=w$, it is
+$\frac{1}{2\Lambda}\bigl(\frac{w_m}{w}-\frac{w}{w_m}\bigr)^2$.
 \end{proposition}
 
 \begin{proof}
-Set $s_0=1$. Where $\epsilon\gg w$, $m^2\simeq\epsilon^2$ and $g\simeq-1/\epsilon$, so up to a
-relative $O(\epsilon)$
+Set $s_0=1$. The two fields differ by $g_m-g = s\epsilon\,(w_m^2-w^2)/(m^2m_m^2)$, with $m_m$ the $m$ of
+the model, so
 \begin{equation*}
-  m^2(g_m-g)^2 \simeq \frac{w_m^4}{(\epsilon^2+w_m^2)^2},
+  m^2(g_m-g)^2 = \frac{s^2\epsilon^2\,(w_m^2-w^2)^2}{m^2\,m_m^4}
+  \simeq \frac{\epsilon^2\,(w_m^2-w^2)^2}{(\epsilon^2+w^2)(\epsilon^2+w_m^2)^2}
 \end{equation*}
-and the region $\epsilon\lesssim w$ contributes a relative $O(w/w_m)$. With $\epsilon=w_m z$,
-\cref{eq:fm-excess} is $w_m\int_0^\infty(1+z^2)^{-2}\dd z = \frac{\pi}{4}w_m$. In
-\cref{eq:fm-excess-nll}, $V_m\simeq w_m^2/(\epsilon^2+w_m^2)$, so the first term is $\simeq
-w_m^2/(\epsilon^2+w_m^2)$ and integrates to $\frac{\pi}{2}w_m$. Where $\epsilon\gg w_m$,
-$V/V_m\simeq w^2/w_m^2$ up to a relative $O(w_m^2/\epsilon^2)$, and the rest of the integrand is the
-constant \cref{eq:fm-sensitivity-nll}; the region $\epsilon\lesssim w_m$ changes the integral by
-$O(w_m\ln(w_m/w))$. The factors of $s_0$ follow from dimensions: $\Delta L_{\rm vel}$ scales as
-$s_0^2$ and depends on $w_m/s_0$ alone, $\Delta L_{\rm nll}$ is dimensionless.
+up to a relative $O(\epsilon)$. For $w\ll w_m$ this is $w_m^4/(\epsilon^2+w_m^2)^2$ wherever
+$\epsilon\gg w$, and the region $\epsilon\lesssim w$ contributes a relative $O(w/w_m)$. With
+$\epsilon=w_m z$, \cref{eq:fm-excess} is $w_m\int_0^\infty(1+z^2)^{-2}\dd z = \frac{\pi}{4}w_m$; the
+factor $s_0$ follows from dimensions. In \cref{eq:fm-excess-flow}, $1/V_\sigma\simeq(\epsilon^2+\sigma^2)/\sigma^2$.
+With $q=\epsilon^2$ and $\epsilon^2+\sigma^2 = (q+w^2)+(\sigma^2-w^2)$ the integral is
+\begin{equation*}
+  \frac{(w_m^2-w^2)^2}{2\sigma^2}\int_0^\infty\Bigl[\frac{1}{(q+w_m^2)^2}
+  + \frac{\sigma^2-w^2}{(q+w^2)(q+w_m^2)^2}\Bigr]\dd q .
+\end{equation*}
+The first term integrates to $1/w_m^2$ and the second to $2K(\sigma^2-w^2)/(w_m^2-w^2)^2$, which gives
+\cref{eq:fm-sensitivity-flow}.
 \end{proof}
 
-Quadrature of \cref{eq:fm-excess,eq:fm-excess-nll} confirms both: at $w_m = 10^{-3}s_0$ and a true
-posterior $10^4$ times narrower, the velocity loss's excess is \FlowMatchingCheckUniform{} of
-\cref{eq:fm-sensitivity-uniform} and the likelihood's \FlowMatchingCheckNll{} of
-\cref{eq:fm-sensitivity-nll} (\cref{fig:fm-sensitivity}a).
+Quadrature of \cref{eq:fm-excess,eq:fm-excess-flow} confirms both: at $w_m = 10^{-3}s_0$, the velocity
+loss's excess is \FlowMatchingCheckUniform{} of \cref{eq:fm-sensitivity-uniform} for a true posterior $10^4$
+times narrower, and the flow's \FlowMatchingCheckFlow{} of \cref{eq:fm-sensitivity-flow} for $w=\sigma=10^{-5}s_0$
+(\cref{fig:fm-sensitivity}a).
 
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/warp.pdf}
   \caption{The Gaussian model of one coordinate. The bars mark the ideal $f_0$ widths $w/s_0$ of
-  each band over its \ac{snr} range, with $s_0$ the prior's width. (a)~Excess loss of a model $w_m$
-  wide when the true posterior is $10^4$ times narrower, under the velocity loss (grey) and the
-  endpoint likelihood of \cref{eq:loss} (blue): quadrature of \cref{eq:fm-excess,eq:fm-excess-nll}
-  (rings) against \cref{eq:fm-sensitivity-uniform,eq:fm-sensitivity-nll} (lines). The velocity
-  loss's reward for narrowing vanishes linearly with the width; the likelihood's stays the same at
-  every width. (b)~Width the sampler of \cref{app:fm-sampling} returns, run on the exact mean
-  $\E[x_1\mid x_s]$, over the true width. With \FlowMatchingOdeSteps{} steps from the prior's scale
-  it collapses well inside the narrow band's range and over all of the full band's, and more steps
-  only move the collapse to narrower widths (darker with more steps); in a calibrated frame the width is $s_0$ (dashed line), where
-  the sampler is exact.}
+  subbands 1 to 5 over the \acp{snr} of their visible sources, with $s_0=1$ the width of the base. (a)~Excess loss of a model $w_m$
+  wide when the true posterior is \FlowMatchingModelRatio{} times narrower: the velocity loss under uniform time (dark grey)
+  and under log-uniform time (light grey), and the flow's loss in a frame of the posterior's width (blue).
+  Quadrature of \cref{eq:fm-excess,eq:fm-excess-flow} (rings) against
+  \cref{eq:fm-sensitivity-uniform,eq:fm-excess-log,eq:fm-sensitivity-flow} (lines). Under uniform time the
+  reward for narrowing vanishes linearly with the width; log-uniform times make it the same at every
+  width, and the frame raises it. (b)~Width a sampler returns when run on the exact conditional mean, over the true width.
+  \FlowMatchingOdeSteps{} uniform midpoint steps (grey) collapse the widths of every subband. The
+  sampler of \cref{app:fm-sampling} returns them to within \WarpFrameError{} from the prior's frame (blue; darker with
+  \FlowMatchingOdeStepsMore{} steps) and from a frame of the posterior's width (aqua).}
   \label{fig:fm-sensitivity}
 \end{figure*}
 
-\paragraph{Consequence for the loss.}
-Under the velocity loss the excess is linear in the model's width: halving a width of
+\paragraph{Consequence for the times.}
+Under the velocity loss with uniform time the excess is linear in the model's width: halving a width of
 $10^{-3}s_0$ is worth a hundredth of halving one of $10^{-1}s_0$. Nothing in the objective grows as
 a narrow posterior approaches its true width, and the reward for the last decades of narrowing is
-far below the scatter of a logged loss. Reweighting time towards the end of the path raises it, but
-only down to the latest time the weighting reaches. The likelihood instead pays $2$ for every e-fold
-by which the model is too wide, whatever the true width, until $w_m$ nears $w$; a model too narrow
-pays more still, through $w^2/w_m^2$. The reward is collected along the whole path rather than at
-its end: wherever $\epsilon\gg w_m/s_0$, $V$ is the posterior variance itself, and the loss compares
-the model's width with it directly. Because $\tau$ is predicted per point, the comparison is made
-for each source separately, not against a mean pooled over the batch.
+far below the scatter of a logged loss. Weighting time towards the end of the path raises it, but
+only down to the latest time the weighting reaches. The log-uniform times of \cref{app:fm-clock} give
+every decade the same weight down to $10^{\FlowMatchingTimeDecades}$. Under them the velocity loss,
+the limit $\sigma\to\infty$ of \cref{eq:fm-sensitivity-flow}, pays
+\begin{equation}
+  \Delta L_{\rm vel}^{\log} \simeq \frac{K}{\Lambda} ,
+  \label{eq:fm-excess-log}
+\end{equation}
+which quadrature confirms (\FlowMatchingCheckLog{} of it at $w_m=10^{-3}s_0$, $w=10^{-5}s_0$). The times
+alone thus make the reward independent of the scale.
+
+\paragraph{Consequence for the loss.}
+The reward of \cref{eq:fm-excess-log} grows only with the logarithm of $w_m/w$. In a frame of the posterior's width
+the flow's loss grows with its square, because an error is measured against the width it should have, and
+is as scale-free. The frame provides this, not the flow: in one much wider than
+the model, $\sigma\gg w_m$, \cref{eq:fm-sensitivity-flow} falls back to \cref{eq:fm-excess-log}. The two
+choices are complementary: the times put points where the posterior takes shape, and the frame sets
+what an error there costs.
 
 \paragraph{Where the bands sit.}
-The $x_f$ coordinate is uniform on $[-1,1]$ under the prior, so without a frame $s_0 = 1/\sqrt3$,
-and one unit of $x_f$ spans \FlowMatchingNarrowBinsPerUnit{} frequency bins in the narrow band and
-\FlowMatchingFullBinsPerUnit{} in the full band (\cref{app:chart}). For a sinusoid of unknown
-amplitude and phase the Fisher bound on the frequency is $\sqrt3/(\pi\snr)$ bins. Over the visible
-sources, from \ac{snr} \FlowMatchingSnrLow{} to the prior's \FlowMatchingSnrQuantile{}\% quantile
-(\FlowMatchingNarrowSnrHigh{} in the narrow band, \FlowMatchingFullSnrHigh{} in the full band),
-this gives an ideal $w/s_0$ from \num{\FlowMatchingNarrowLoud} to \num{\FlowMatchingNarrowWeak} in
-the narrow band and from \num{\FlowMatchingFullLoud} to \num{\FlowMatchingFullWeak} in the full band
-(bars in \cref{fig:fm-sensitivity}). A frame that matches the posterior's width brings every one of
-these to $w/s_0\approx1$, and the flow's term then sees order-one widths whatever the source's
-\ac{snr}; the decades the frame does not remove are left to the likelihood's relative reward.
+One unit of $x_f$ spans $R/2$ frequency bins, from \WarpOneBinsPerUnit{} in subband 1 to
+\WarpFiveBinsPerUnit{} in subband 5 (\cref{app:chart}). For a sinusoid of unknown
+amplitude and phase the Fisher bound on the frequency is $\sqrt3/(\pi\snr)$ bins. At the visibility threshold, \ac{snr}~\FlowMatchingSnrLow{}, this gives an ideal $w$ of
+\num{\WarpTwoWeak}, \num{\WarpThreeWeak} and \num{\WarpFourWeak} in subbands 2, 3 and 4, and
+proportionally less for louder sources (bars in \cref{fig:fm-sensitivity}).
 
 \paragraph{Consequence for the sampler.}
-The time grid is uniform, so the last step starts at $1-s = 1/K_t$ and evaluates its midpoint at
-$1-s = \FlowMatchingLastMid{}$, where the velocity carries the draw to $2\hat Z_1' - \hat Z_1$, with
-$\hat Z_1$ and $\hat Z_1'$ the means at the start and the midpoint. Where a posterior is much
-narrower than $s_0/2K_t$, the exact means at both points hardly vary across draws: they are close to
-the posterior mean, and the last step puts every draw near it. Run from the prior's scale on the
-exact Gaussian mean, the sampler returns \FlowMatchingWidthWide{} of the true width at $w = 0.1\,s_0$,
-but \FlowMatchingWidthNarrowWeak{} of it at the narrow band's ideal width for \ac{snr}
-\FlowMatchingSnrLow{} (\FlowMatchingWidthNarrowWeakMore{} with \FlowMatchingOdeStepsMore{} steps,
-\FlowMatchingWidthNarrowWeakMost{} with \FlowMatchingOdeStepsMost{}) and
-\num{\FlowMatchingWidthFullWeak} at the full band's (\FlowMatchingWidthFullWeakMost{} with
-\FlowMatchingOdeStepsMost{} steps; \cref{fig:fm-sensitivity}b). In a frame of the posterior's width,
-$w = s_0$, it returns \FlowMatchingWidthFrame{} of it with \FlowMatchingOdeSteps{} steps: the frame
-removes the collapse, as long as it is not decades wider than the posterior. A trained frame and
-flow are not exact, so the widths of trained models are measured instead; they no longer change
-with the number of steps at \FlowMatchingOdeSteps{} (\cref{app:evaluation-sampler}).
+With $K$ uniform midpoint steps the last one starts at $1-s = 1/K$ and evaluates its midpoint at
+$1-s = 1/(2K)$, $\FlowMatchingLastMid$ for \FlowMatchingOdeSteps{} steps. Where a posterior is much
+narrower than that, the conditional means of $X_1$ at both points hardly vary across draws: they are
+close to the posterior mean, and the last step puts every draw near it. Run on the
+exact Gaussian mean, such a sampler returns \FlowMatchingWidthWide{} of the true width at $w = 0.1$,
+but \WarpTwoRatio{}, \WarpThreeRatio{} and \WarpFourRatio{} of it at the ideal widths of
+subbands 2, 3 and 4 for \ac{snr} \FlowMatchingSnrLow{} (\WarpTwoRatioMore{}, \WarpThreeRatioMore{} and
+\WarpFourRatioMore{} with \FlowMatchingOdeStepsMore{} steps; \cref{fig:fm-sensitivity}b).
+
+Steps in proportion to $1-s$ treat every width alike: wherever $w$ lies between the ends of the grid,
+the same number of steps falls around $1-s\approx w$. The sampler of \cref{app:fm-sampling} returns the
+ideal widths of all five subbands to within \WarpFrameError{} from the prior's frame
+(\WarpFrameErrorMore{} with \FlowMatchingOdeStepsMore{} steps), and to within \WarpDataFrameError{} from a
+frame as wide as the posterior. The frame is therefore not what keeps the sampler from collapsing, but
+it makes \FlowMatchingOdeSteps{} steps accurate. It keeps the target of order one, with little left to
+move. Two limits remain. A width well below $10^{\FlowMatchingTimeDecades}$ would come out too wide,
+since the grid ends there, but no ideal width comes near it. And a trained frame and flow are not exact, so
+the widths of trained models have to be measured as well (\cref{app:evaluation-sampler}).
 
 \subsection{Sampling}
 \label{app:fm-sampling}
 
-To sample a window, the data are encoded once and the frame $(\mu,\sigma)$ read off; $N$ base draws
-$Z\sim\Normal(0,I)$ are carried over $K_t = \FlowMatchingOdeSteps{}$ uniform midpoint steps of
-\cref{eq:fm-ode} with the velocity of \cref{eq:fm-velocity}, and mapped back with $X = \mu + \sigma
-Z$ and $\varphi^{-1}$ (\cref{alg:fm-sample}). A step from $s$ to $s+\Delta s$ evaluates the velocity
-at its start, takes a half step to the midpoint and takes the full step with the velocity there, so
-a draw costs $2K_t=\FlowMatchingEvaluations{}$ network evaluations. The data stream of the network
-depends only on $(y,\fw)$, so it serves every draw and every step (\cref{app:network}). The draws
-keep the order of the slots but are not forced into it: two close sources may swap, as they do in
-the posterior's tail across the boundary of the ordered region (\cref{app:chart-slots}).
-
-\begin{figure}[t]
-  \centering
-  \includegraphics{figures/sampling-cost.pdf}
-  \caption{Wall time to draw posterior samples of one window, against model size: the flow on
-  one A100 (orange; full band filled markers, narrow band hollow; best of three windows), and the joint
-  \ac{mcmc} reference over all sources of a window on \McmcJointCores{} CPU cores (blue; median
-  and range over the chains, one per injection). \rev{Measured on an earlier revision of the network, whose sizes had the parameter counts on the
-  axis; \cref{tab:network-sizes} gives those of the reported network.}}
-  \label{fig:fm-cost}
-\end{figure}
+To sample a window, the frame $(\mu,\sigma)$ is read off the data, and $N$ base draws $Z_0\sim\Normal(0,I)$
+are carried along
+\begin{equation}
+  \dd W = m\bigl(X_s, s; y, \fw\bigr)\,\dd\theta,\qquad X_s = s\mu + \sqrt{(1-s)^2+s^2\sigma^2}\;W ,
+  \label{eq:fm-sampler}
+\end{equation}
+from $W=Z_0$ at $\theta=0$ to $\theta=\pi/2$, where $X = \mu+\sigma W$ and $\varphi^{-1}$ give the sources
+(\cref{alg:fm-sample}). This is \cref{eq:fm-ode} in the coordinates of the frame. The times are the
+same for all coordinates, with $1-s$ falling geometrically from $1$ to $10^{\FlowMatchingTimeDecades}$ and
+then to $0$, and each coordinate turns by its own $\Delta\theta$. A Heun step evaluates the mean at
+its start, takes a full step with it, evaluates the mean there and repeats the step with the average
+of the two, so a draw costs $2K=\FlowMatchingEvaluations{}$ network evaluations in
+$K=\FlowMatchingOdeSteps{}$ steps. Where the posterior is the frame's own normal, $m=0$ and any step
+is exact. The data stream of the network depends only on $(y,\fw)$, so one pass serves all draws
+evaluated together (\cref{app:network}). The draws
+keep the slots they are drawn in and are never sorted: two sources of similar $\tilde\snr$ may appear in
+either order, as they do in the posterior itself (\cref{app:chart-slots}).
 
 \paragraph{Cost.}
-On one A100, \FlowMatchingCostDraws{} draws of one window take \qty{\FlowMatchingCostNarrow}{\second} with the
-narrow-band B model and \qty{\FlowMatchingCostFull}{\second} with the full-band one, and
-\FlowMatchingCostDrawsMore{} draws take \qty{\FlowMatchingCostFullMore}{\second}: the cost is linear in the
-draws and almost independent of the band, since the network evaluations dominate and the data are
-encoded once (\cref{fig:fm-cost}). Across sizes, \FlowMatchingCostDraws{} draws take
-\qty{\FlowMatchingCostSmallest}{\second} (XS) to \qty{\FlowMatchingCostLargest}{\second} (full-band XL). The \ac{mcmc}
-reference (\cref{app:mcmc}) runs one chain per injection over all the sources of its window, and a
-chain takes \rev{\qtyrange{\McmcCostJointLo}{\McmcCostJointHi}{\hour} on two CPU cores in the narrow band and about
-\qtyrange{\McmcCostFullSixteenLo}{\McmcCostFullSixteenHi}{\hour} in the full band with sixteen sources
-(\cref{app:mcmc-cost}). The flow is about $10^{4.8}$ to $10^{5.8}$ times faster per window.} The hardware
-differs, so the ratio is a wall-time comparison, not one of compute; and the flow's cost is paid
-once more in training (\cref{app:training}).
+The network evaluations dominate, so the cost is linear in the number of
+draws and depends on the subband only through the number of data tokens. \Cref{app:earlier-cost} gives the
+measured cost of the earlier configuration, which had an earlier network and sampler, against its
+\ac{mcmc} reference; that of the present one is \pending{to be measured}.
 
 \begin{algorithm}[t]
   \caption{One training step, written for one observation; the batch holds
@@ -332,15 +373,16 @@ once more in training (\cref{app:training}).
   \label{alg:fm-train}
   \begin{algorithmic}
     \STATE {\bfseries Input:} network weights $\eta$
-    \STATE draw $\fw$ and $\theta_{1:S}\sim\pi(\cdot\mid\fw)$ (\cref{app:priors})
-    \STATE simulate the data $d$ and form $y = y(d,\fw)$ (\cref{app:forward-model,app:noise})
-    \STATE $X_1\leftarrow\varphi(\theta_{1:S};\fw)$, sources in order of $f_0$
-    \STATE encode $(y,\fw)$ once: frame $(\mu,\sigma)$ \hfill (\cref{eq:fm-frame})
-    \STATE $Z_1\leftarrow\operatorname{sg}\bigl((X_1-\mu)/\sigma\bigr)$
+    \STATE draw $\fw$ and all the sources of its window; $\Theta_w\leftarrow$ the $S$ loudest \hfill (\cref{app:priors-training})
+    \STATE simulate the data $d$ of all the sources and form $y = y(d,\fw)$ (\cref{app:forward-model,app:noise})
+    \STATE $X_1\leftarrow\varphi(\Theta_w;\fw)$, by falling $\tilde\snr$
+    \STATE read the frame $(\mu,\sigma)$ off $(y,\fw)$ \hfill (\cref{eq:fm-frame})
+    \STATE $\kappa\leftarrow\operatorname{sg}\bigl((X_1-\mu)/\sigma\bigr)$
     \FOR{each of the \FlowMatchingDraws{} points}
-      \STATE $Z_0\sim\Normal(0,I)$;\ \ $s$ from its stratum
-      \STATE $Z_s\leftarrow Z_0 + s(Z_1 - Z_0)$ \hfill (\cref{eq:fm-path})
-      \STATE $(\hat Z_1,\log\tau)\leftarrow\mathrm{net}_\eta\bigl(Z_s, s; \operatorname{sg}(\mu,\sigma), y, \fw\bigr)$
+      \STATE $Z_0\sim\Normal(0,I)$;\ \ $s$ from its stratum \hfill (\cref{eq:fm-times})
+      \STATE $X_s\leftarrow (1-s)Z_0 + sX_1$ \hfill (\cref{eq:fm-path})
+      \STATE $\theta\leftarrow\operatorname{sg}\bigl(\arctan(s\sigma/(1-s))\bigr)$;\ \ $U\leftarrow\kappa\cos\theta-Z_0\sin\theta$ \hfill (\cref{eq:fm-velocity})
+      \STATE $m\leftarrow\mathrm{net}_\eta\bigl(X_s, s; y, \fw\bigr)$
     \ENDFOR
     \STATE take an optimiser step on \cref{eq:loss} in $\eta$ (\cref{app:training})
   \end{algorithmic}
@@ -350,16 +392,18 @@ once more in training (\cref{app:training}).
   \caption{Sampling the posterior of one window.}
   \label{alg:fm-sample}
   \begin{algorithmic}
-    \STATE {\bfseries Input:} the input $y$ of a window $\fw$, number of draws $N$, steps $K_t=\FlowMatchingOdeSteps{}$
-    \STATE encode $(y,\fw)$ once: frame $(\mu,\sigma)$;\ \ $\Delta s\leftarrow1/K_t$
-    \STATE $\vnet(Z,s) = \bigl(\hat Z_{1,\eta}(Z, s; y, \fw) - Z\bigr)/(1-s)$ \hfill (\cref{eq:fm-velocity})
+    \STATE {\bfseries Input:} the input $y$ of a window $\fw$, number of draws $N$, steps $K=\FlowMatchingOdeSteps{}$
+    \STATE read the frame $(\mu,\sigma)$ off $(y,\fw)$
+    \STATE $1-s_j\leftarrow10^{\FlowMatchingTimeDecades j/(K-1)}$ for $j=0,\dots,K-1$;\ \ $s_K\leftarrow1$;\ \ $\theta_j\leftarrow\arctan(s_j\sigma/(1-s_j))$
+    \STATE $m(W,s) = m_\eta\bigl(s\mu+\sqrt{(1-s)^2+s^2\sigma^2}\,W,\,s;\,y,\fw\bigr)$ \hfill (\cref{eq:fm-sampler})
     \FOR{$n=1$ {\bfseries to} $N$ (in parallel)}
-      \STATE $Z\sim\Normal(0,I)$
-      \FOR{$j=0$ {\bfseries to} $K_t-1$}
-        \STATE $s\leftarrow j\Delta s$;\ \ $Z'\leftarrow Z + \tfrac{\Delta s}{2}\,\vnet(Z, s)$
-        \STATE $Z\leftarrow Z + \Delta s\,\vnet\bigl(Z', s+\tfrac{\Delta s}{2}\bigr)$ \hfill (\cref{eq:fm-ode})
+      \STATE $W\sim\Normal(0,I)$
+      \FOR{$j=0$ {\bfseries to} $K-1$}
+        \STATE $\Delta\theta\leftarrow\theta_{j+1}-\theta_j$;\ \ $m_0\leftarrow m(W,s_j)$
+        \STATE $m_1\leftarrow m(W+\Delta\theta\,m_0,\,s_{j+1})$
+        \STATE $W\leftarrow W+\Delta\theta\,(m_0+m_1)/2$
       \ENDFOR
-      \STATE {\bfseries output} $\varphi^{-1}(\mu + \sigma Z;\fw)$
+      \STATE {\bfseries output} $\varphi^{-1}(\mu + \sigma W;\fw)$
     \ENDFOR
   \end{algorithmic}
 \end{algorithm}

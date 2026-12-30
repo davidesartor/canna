@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from canna.lisa.mcmc import COLUMNS, fold, load_reference
+from canna.lisa.mcmc import COLUMNS, fold
 from canna.lisa.problem import LisaGB
 from canna.lisa.samples import load
 

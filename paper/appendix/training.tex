@@ -5,12 +5,12 @@
 
 This appendix gives the recipe that trains the flow of \cref{app:fm,app:network}
 (\cref{sec:method-training}) and the compute it needs. \Cref{tab:training-recipe} collects the
-hyperparameters, which every band and size shares; only the step counts depend on the band. The
-subsections explain the batch, the optimiser, the schedule, the training loop and the cost.
+hyperparameters. Every size shares them, the learning rates through a scaling with the
+width and the depth. The subsections explain the batch, the optimiser, the schedule, the training loop and the cost.
 
 \begin{table}[htb]
-\caption{Training recipe, shared by every band and size. $\gamma_t$ is the Muon learning rate of
-\cref{app:training-schedules}.}
+\caption{Training recipe, shared by every size. The learning rates are those at the width of size XS,
+\TrainingBaseWidth{} (\cref{app:training-optimiser}); $\gamma_t$ is the Muon learning rate of \cref{app:training-schedules}.}
 \label{tab:training-recipe}
 \centering
 \small
@@ -29,12 +29,12 @@ AdamW (everything else) & peak learning rate & \num{\TrainingAdamRate} \\
 & weight decay & none \\
 \addlinespace
 Schedule & gradient clipping & global norm \TrainingClipNorm{} \\
-& warmup & linear from zero, \rev{\qty{\TrainingWarmupPercent}{\percent} of the run} \\
+& warmup & linear from zero, \num{\TrainingWarmup} steps \\
 & after warmup & constant, then $1-\sqrt{\cdot}$ to zero over the last \qty{\TrainingCooldownPercent}{\percent} \\
-& total steps & per run \rev{(\cref{tab:results-runs}), \numrange{1.4e6}{3.2e6}} \\
-& epoch & \rev{one 64th of the run,} one checkpoint each \\
+& total steps & \num{\TrainingSteps}, one subband each, drawn at random \\
+& epoch & \TrainingEpochSteps{} steps, one checkpoint each \\
 \addlinespace
-Batch & samples per step & \TrainingBatch{} $=$ \TrainingObservations{} observations $\times$ \TrainingDraws{} draws of $(Z_0, t)$ \\
+Batch & samples per step & \TrainingBatch{} $=$ \TrainingObservations{} observations $\times$ \TrainingDraws{} draws of $(Z_0, s)$ \\
 & data & simulated on the device each step, never repeated \\
 \addlinespace
 Precision & backbone & bfloat16 compute, float32 weights \\
@@ -46,18 +46,24 @@ Precision & backbone & bfloat16 compute, float32 weights \\
 \subsection{Batch}
 \label{app:training-batch}
 
-A batch holds \TrainingBatch{} $(Z_0, t)$ samples: \TrainingObservations{} simulated observations,
-each with its own centre frequency $\fw$ and sources (\cref{app:priors}), and \TrainingDraws{} draws
-of the base point and time per observation. The data stream of an observation is encoded once and
+The windows of different subbands have different sizes, so each batch holds one subband,
+drawn with the share of the windows it holds (\cref{app:priors}): with the three core subbands,
+\qty{\TrainingShareTwo}{\percent} of the steps go to subband 2, \qty{\TrainingShareThree}{\percent} to subband 3
+and \qty{\TrainingShareFour}{\percent} to subband 4. A batch holds \TrainingBatch{} $(Z_0, s)$ samples: \TrainingObservations{}
+simulated observations, each with its own centre frequency $\fw$ and scene of sources
+(\cref{app:priors}), and \TrainingDraws{} draws
+of the base point and time per observation. The data stream of an observation runs once and is
 shared by its draws (\cref{app:network}), so the draws share the cost of both the simulation and the
-encoding. The times are stratified over the whole batch, one per stratum of \TrainingBatch{} equal
-strata (\cref{app:fm-clock}).
+data side. The times are stratified over the whole batch, one per stratum of \TrainingBatch{} equal
+strata of $\log(1-s)$ (\cref{app:fm-clock}).
 
 Every batch is simulated on the device inside the step, so no observation is seen twice. The
-simulation takes \rev{\qty{\PriorsNarrowDrawShare}{\percent}} of a narrow-B step and
-\rev{\qty{\PriorsFullDrawShare}{\percent} of a full-B step on an A100 (\cref{tab:priors-bands})}, whereas on
-\TrainingDrawCpuCores{} CPU cores the full-band batch alone takes \qty{\TrainingDrawCpuFullSeconds}{\second},
-\rev{about 22} times the whole GPU step. Simulating on the host is therefore not an
+share of the step it takes for the scenes of \cref{app:priors} is \pending{to be measured}. In the
+earlier configuration (\cref{app:earlier}), with four sources a window and no galaxy, it took
+\qty{\TrainingComputeNarrowBDrawPercent}{\percent} of a narrow-B step and
+\qty{\TrainingComputeFullBDrawPercent}{\percent} of a full-B step on an A100, whereas on
+\TrainingDrawCpuCores{} CPU cores the full-band batch alone took \qty{\TrainingDrawCpuFullSeconds}{\second},
+\TrainingDrawCpuOverStep{} times the whole GPU step. Simulating on the host was therefore not an
 option. The gradient can be accumulated over equal micro-batches of whole observations, which
 leaves the mean gradient unchanged; by default the batch is not split.
 
@@ -79,7 +85,7 @@ quintic Newton--Schulz iterations \citep{jordan2024muon}. The step is
   \label{eq:training-muon}
 \end{equation}
 Its orthogonal part has an RMS of $\TrainingMuonRms{}\gamma_t$ for every shape, the scale at which
-\citet{liu2025muon} match AdamW's update size, so one learning rate serves every matrix. Weight
+\citet{liu2025muon} match AdamW's update size, so one learning rate serves every shape. Weight
 matrices stacked over the backbone's blocks are orthogonalised one block at a time. The decoupled
 decay $\varkappa$ applies only to the matrices Muon updates, and through $\gamma_t$ it ends with the
 cooldown; Muon's updates have a fixed size whatever the gradient's, so without decay the weights
@@ -93,25 +99,35 @@ smooth gradient.
 
 \paragraph{Assignment.}
 Muon takes the weight matrix of every linear layer in \TrainingMuonFieldCount{} modules of the
-network (\cref{app:network}): the backbone, the two conditioning \acp{mlp}, the two Fourier-feature
-\acp{mlp}, the output modulations of the flow and of the frame, and the hidden layer of the
-endpoint head. AdamW takes the rest: the linear embeddings of the sources and of the data tokens,
-the register and sink embeddings, the frame's output layer, the query gains, every bias and the
-endpoint head's output layer. Muon holds \qty{\TrainingMuonShareXS}{\percent} of the parameters of
-full-XS, \qty{\TrainingMuonShareB}{\percent} of full-B and \qty{\TrainingMuonShareXL}{\percent} of
-full-XL.
+network (\cref{app:network}): the backbone and the output modulations of the flow and of the frame.
+AdamW takes the rest: every embedding and its \ac{mlp}, the query gains, every bias, the frame's output layer and
+the flow head. Muon holds over \qty{\TrainingMuonShareFloor}{\percent} of the parameters at every size.
+
+\paragraph{Scaling with the width and the depth.}
+The rates are scaled so that values tuned on the smallest size carry over to the larger ones
+\citep{yang2021tuning}. With $D$ the network's width, AdamW's rate for the weights that read a hidden vector, the second
+layers of the \acp{mlp} and the output layers, is divided by $D/\TrainingBaseWidth$. The embeddings, the first layers of the \acp{mlp} and the
+biases keep the full rate. Muon's rate is divided by $\sqrt{D/\TrainingBaseWidth}$: the spectral norm of its
+update must not change with $D$ \citep{qiu2025hyperparameter}, and in \cref{eq:training-muon} it is
+$\TrainingMuonRms{}\gamma_t\sqrt{\max(m,n)}$, which grows as $\sqrt D$. Muon's decay per step does not change with $D$.
+The larger sizes also have more blocks, whose updates add up along the stream, so every residual branch is
+multiplied by $\NetworkXsBlocks/N$ with $N$ the number of blocks \citep{dey2025completep}
+(\cref{eq:network-block}). Neither rule changes size XS, and neither was tested here at a full training budget.
 
 \paragraph{Learning rates and stability.}
 The peak rates were not tuned by a sweep on this network, and neither was the batch. Muon's matches
-AdamW's because its update RMS does. At these rates five of the six runs of \cref{app:results}
-trained to their end with every loss finite. Full-band $S=4$ did not: from a few epochs before,
+AdamW's because its update RMS does. The evidence that they are stable comes from the earlier configuration
+(\cref{app:earlier}), whose frame was trained by a Gaussian likelihood and whose rates were \num{\TrainingBRate}, half
+the peak rates here: at these rates five of the six
+runs of \cref{app:results} trained to their end with every loss finite. Full-band $S=4$ did not: from a few epochs before,
 isolated single steps sent the frame's loss and the gradient norm up by many decades while the
 epoch medians stayed flat, and at epoch \ResultsFullFourDivergedEpoch, just before its cooldown, a
 loss turned non-finite (\cref{app:results-runs}). Its continuation from an earlier snapshot with the
-Student-t frame loss of \cref{app:fm-frame}, at the same rates and schedule, trained to its end with
+Student-t frame loss of \cref{app:earlier-frame}, at the same rates and schedule, trained to its end with
 every loss finite, and its largest single-step gradient norm was \num{\ResultsTFourMaxGrad},
-against up to \num{\ResultsTFourGaussMaxGrad} in the Gaussian run's last epochs. Whether lower
-rates avoid such spikes, or higher ones train faster, is open.
+against up to \num{\ResultsTFourGaussMaxGrad} in the Gaussian run's last epochs. The interval loss that
+replaces both has a gradient that is bounded in the error (\cref{app:fm-frame}). Whether higher rates
+train faster is open.
 
 Muon \citep{jordan2024muon}, its decay and update scale \citep{liu2025muon} and the
 warmup--stable--decay schedule \citep{hu2024minicpm,hagele2024scaling} are established on language
@@ -120,35 +136,36 @@ models; none was tested on flow matching, and none was ablated here.
 \subsection{Schedule}
 \label{app:training-schedules}
 
-Both learning rates rise linearly from zero over the first \qty{\TrainingWarmupPercent}{\percent} of
-the run, stay constant, and fall to zero over the last \qty{\TrainingCooldownPercent}{\percent} as
-$\gamma_t = \gamma\,\bigl(1 - \sqrt{(t - T_c)/(T - T_c)}\bigr)$, with $T$ the run's total steps and
+Both learning rates rise linearly from zero over the first \num{\TrainingWarmup} steps, stay constant, and fall to zero over the last \qty{\TrainingCooldownPercent}{\percent} as
+$\gamma_t = \gamma\,\bigl(1 - \sqrt{(t - T_c)/(T - T_c)}\bigr)$ at step $t$, with $T$ the run's total steps and
 $T_c$ the cooldown's start. This is the warmup--stable--decay schedule \citep{hu2024minicpm} with
 the $1-\sqrt{\cdot}$ cooldown that \citet{hagele2024scaling} find best; with a cooldown of a fifth
 of the run, they report it matching a cosine schedule. Only the cooldown depends on $T$, so raising
 $T$ before the cooldown starts extends the run as if it had been planned that long.
 
-The step counts are a wall-time budget, not a convergence criterion. Each run of \cref{app:results}
-was sized from the epoch time of a short smoke test of its band and source count to
+The step count is a wall-time budget, not a convergence criterion: \pending{its hours on one GPU, and
+whether the losses are still falling at the cooldown}. The runs of the earlier configuration
+(\cref{app:results}) were each sized from the epoch time of a short smoke test of its band and source count to
 \ResultsEpochs{} epochs, about \ResultsNarrowHours\,h on the narrow band and \ResultsFullHours\,h on
-the full band of A100 time. A later cooldown generally ends lower, and some configurations are not
+the full band of A100 time. There, a later cooldown generally ended lower, and some configurations were not
 converged at the planned epoch (\cref{tab:results-forks}).
 
 \subsection{Training Loop}
 \label{app:training-loop}
 
 \paragraph{Epochs.}
-An epoch is \rev{one 64th of a run, \numrange{22000}{50000} steps (\cref{tab:results-runs}),} compiled as one program: the simulator, the loss, the
+An epoch is \TrainingEpochSteps{} steps, each on a subband drawn at random, and a run is \TrainingEpochs{}
+epochs. The epoch is compiled as one program: the simulator, the loss, the
 gradient and the optimiser update of all its steps run in one loop on the device.
 
 \paragraph{Eval-catalogue loss.}
-After every epoch, the \EvaluationInjections{} eval injections with their noise
-(\cref{app:evaluation-injections}) give the frame's and the flow's negative log-likelihoods, each
-at the midpoints of \FlowMatchingLossBins{} equal steps in $s$. At the midpoints of
-\FlowMatchingLossBins{} bins of $\log_{10}(1-s)$ down to $10^{\FlowMatchingLossDecades}$ they also
-give, per bin and coordinate group, the predicted $\log_{10}\tau$ and the squared standardised
-error $((Z_1-\hat Z_1)/\tau)^2$ (\cref{app:fm-loss}), and per bin of the source's \ac{snr} the
-frame's $\log_{10}\sigma/\sigma_\pi$ and $\kappa^2$ (\cref{app:fm-frame}). The catalogue and its
+After every epoch, the \EvaluationInjections{} eval injections of each subband with their noise
+(\cref{app:evaluation-injections}) give the flow's mean squared error $(U-m)^2$, with one draw per injection at the midpoint of each of
+\FlowMatchingLossBins{} equal bins of $\log_{10}(1-s)$ down to $10^{\FlowMatchingLossDecades}$, and
+the mean over the same draws of the log volume $2\ln(\sigma\cos\theta/\sigma_\pi)$, which falls as the
+frame narrows. They also give the squared error per bin and coordinate group, and per bin of the source's \ac{snr} the
+frame's $\log_{10}\sigma/\sigma_\pi$ and how often the truth falls in it, which should be 80\%
+(\cref{app:fm-frame}). The catalogue and its
 draws of $Z_0$ come from a random stream that training never uses and are fixed for the run, so the
 curves move only with the weights. Training stops before the checkpoint if any loss of the epoch is
 not finite, so the last checkpoint is always finite.
@@ -156,17 +173,20 @@ not finite, so the last checkpoint is always finite.
 \paragraph{Checkpoints.}
 Every epoch saves, in the background while the next epoch trains, the weights, the optimisers'
 moments, the random key and the loss histories, keeping only the latest. A second checkpoint keeps
-the epoch with the lowest sum of the eval-catalogue frame and flow negative log-likelihoods, which
-is the checkpoint used for evaluation (\cref{app:evaluation-weights}). Because the key is
+the epoch with the lowest sum of the eval-catalogue log volume and squared error, which is
+$-2\ln p(X_1\mid X_s,y,\fw)$ up to a constant if the error of $U$ is a standard normal, whatever the
+frame. The evaluation uses the
+last checkpoint, which has seen the whole cooldown, unless told otherwise
+(\cref{app:evaluation-weights}). Because the key is
 checkpointed, a resumed run draws the same batches as an uninterrupted one.
 
 \paragraph{Snapshots and cooldown forks.}
-Every \ResultsSnapshotEvery{} epochs a run also keeps a snapshot of its whole state\rev{, kept apart from the
-rolling checkpoint, which each epoch overwrites}. A fork restarts from the snapshot at epoch $k$ with the total cut to
+A run can also keep, every few epochs, a snapshot of its whole state, kept apart from the
+rolling checkpoint, which each epoch overwrites (every \ResultsSnapshotEvery{} epochs in the earlier configuration). A fork restarts from the snapshot at epoch $k$ with the total cut to
 $k/(1-c)$ epochs, $c$ the cooldown fraction, so it cools down at once, over $ck/(1-c)$ epochs, as a
 run planned that long from the start would have; the schedule before the cooldown depends only on
-the warmup, which every fork shares with its parent. Forks from epochs \ResultsForkEpochs{} of each
-run give, at the cost of the cooldowns alone, the loss and the posteriors of four shorter runs
+the warmup, which every fork shares with its parent. In the earlier configuration, forks from epochs
+\ResultsForkEpochs{} of each run gave, at the cost of the cooldowns alone, the loss and the posteriors of four shorter runs
 (\cref{tab:results-forks}).
 
 \subsection{Precision}
@@ -175,9 +195,8 @@ run give, at the cost of the cooldowns alone, the loss and the posteriors of fou
 Parameters and AdamW's moments are float32. The backbone runs in bfloat16, forward and backward,
 from bfloat16 copies of its float32 weights, while the embeddings, the conditioning \acp{mlp} and
 the heads stay in float32 (\cref{app:network-sizes}); Muon's momentum and orthogonalisation run in
-bfloat16. The bfloat16 backbone makes a step \rev{\numrange{\TrainingBackboneSpeedupAMin}{\TrainingBackboneSpeedupAMax}}
-times faster than float32 on an A100, more for the larger sizes, whereas bfloat16 attention alone
-gains at most \qty{\TrainingAttentionGainPercent}{\percent}: the dense layers carry the cost.
+bfloat16. In the earlier configuration, the bfloat16 backbone made a step \numrange{\TrainingBackboneSpeedupAMin}{\TrainingBackboneSpeedupAMax}
+times faster than float32 on an A100, more for the larger sizes.
 
 A float32 backbone is available, but it needs the GPU's matrix-multiplication autotuning switched
 off and full float32 matrix products (no TF32). On an earlier version of the network, float32
@@ -188,23 +207,26 @@ network; the bfloat16 backbone was not affected.
 \subsection{Compute}
 \label{app:training-compute}
 
-\Cref{fig:training-compute} gives the measured cost of every band and size at the default batch on
-an A100. The narrow band's step is the network's. The full band also simulates its observations at
-many more frequency points (\cref{app:forward-model}), a fixed cost per batch that weighs most on
-the small sizes and sets a memory floor, since the whole batch is simulated before it is split into
-micro-batches. \rev{At the default length of \num{\TrainingStepsNarrow} and \num{\TrainingStepsFull} steps} a size-B run takes
-\qty{\TrainingComputeNarrowBHours}{\hour} of steps on one A100 on the narrow band and \rev{\qty{\TrainingComputeFullBHours}{\hour}} on the full band\rev{; the reported
-runs, set to 64 epochs, take \qty{32}{\hour} and \qtyrange{63}{64}{\hour} (\cref{tab:results-runs})}.
-\rev{Every size's step fits on the A100 without splitting the batch; full-XL no longer fits the \qty{80}{\giga\byte} card
-once the trainer's eval pass and checkpointing run beside it.}
+\pending{The step time and memory of each size with the three core subbands.} Until then,
+\cref{fig:training-compute} gives the measured cost of every band and size of the earlier
+configuration (\cref{app:earlier}) at \num{4096} samples a step on
+an A100. The narrow band's step was the network's. The full band also simulated its observations at
+many more frequency points (\cref{app:forward-model}), a fixed cost per batch that weighed most on
+the small sizes and set a memory floor, since the whole batch is simulated before it is split into
+micro-batches. At \num{1024} samples a step and the default length of \num{\TrainingStepsNarrow} (narrow) and \num{\TrainingStepsFull} (full) steps, the steps of a size-B run took
+\qty{\TrainingComputeNarrowBHours}{\hour} on the narrow band and \qty{\TrainingComputeFullBHours}{\hour} on the full band; the reported
+runs, set to 64 epochs, took \qty{32}{\hour} and \qtyrange{63}{64}{\hour} (\cref{tab:results-runs}).
+Every step fitted on the A100 without splitting the batch, but full-XL did not fit the \qty{80}{\giga\byte} card
+once the trainer's eval pass and checkpointing ran beside it.
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\linewidth]{figures/compute.pdf}
-\caption{Cost of every size on one A100 with the bfloat16 backbone, at the default batch of
-\TrainingBatch{} samples; full band blue, narrow band orange. (a)~Training step, simulation
+\caption{Cost of every size of the earlier configuration on one A100 with the bfloat16 backbone, at a batch of
+\num{4096} samples; the full band's 512-bin windows and
+the narrow band's 256-bin ones. (a)~Training step, simulation
 included. (b)~Planned device memory of the unsplit step, against the card's usable memory and the
-full band's simulated batch alone (dotted). \rev{Measured on an earlier revision of the network, whose sizes had the parameter counts on the
-  axis; \cref{tab:network-sizes} gives those of the reported network.}}
+full band's simulated batch alone (dotted).
+The network measured predates the frame stream, so its parameter counts are below those of \cref{tab:network-sizes}.}
 \label{fig:training-compute}
 \end{figure}

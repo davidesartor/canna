@@ -29,7 +29,7 @@ for col, (band, n) in enumerate(CONFIGS):
         ax.axhline(0, **style.GUIDE)
         zm = np.arange(1, int(DATA[f"{mock}/k"])) / int(DATA[f"{mock}/k"])
         ax.plot(zm, DATA[f"{mock}/ecdf"], color=style.MUTED, ls="--", lw=1)
-        ax.plot(z, DATA[f"{flow}/ecdf"], color=style.ORANGE, lw=1.3)
+        ax.plot(z, DATA[f"{flow}/ecdf"], color=style.SOURCE, lw=style.STRONG)
         if row == 0:
             ax.set_title(f"{band}, $S={n}$", fontsize=8)
         if col == 0:
@@ -37,7 +37,7 @@ for col, (band, n) in enumerate(CONFIGS):
         if row == 1:
             ax.set_xlabel("rank / draws")
             ax.set_xticks([0, 0.5, 1], ["0", "0.5", "1"])
-fig.legend([plt.Line2D([], [], color=style.ORANGE, lw=1.3), plt.Line2D([], [], color=style.MUTED, ls="--", lw=1),
+fig.legend([plt.Line2D([], [], color=style.SOURCE, lw=style.STRONG), plt.Line2D([], [], color=style.MUTED, ls="--", lw=1),
             plt.Rectangle((0, 0), 1, 1, color=style.FILL)],
            ["flow", "Gaussian mock", "95% simultaneous band (uniform ranks)"],
            loc="outside upper center", ncol=3)

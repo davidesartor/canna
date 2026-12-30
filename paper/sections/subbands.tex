@@ -2,92 +2,130 @@
 \section{Dividing the Band}
 \label{sec:narrow-band}
 % =======================================================================================
-% Numbers from scripts/numbers_narrow-band.py (reports/prior/response-span).
+% Numbers from scripts/numbers_subbands.py.
 
 % 2026-11-22 (user): this stays a section of its own.
-Three facts about the population shape the method.
+Two facts about the population shape the method: how wide a response is, and how many sources of a
+window stand out.
 
 \subsection{Response Width and Subbands}
-\label{sec:narrow-band-span}
+\label{sec:narrow-band-span}\label{sec:narrow-band-bands}
 
-\emph{Responses are narrow, and their width grows with frequency.} The median source needs only
-\ForwardModelSpanMedian{} bins for all its above-noise power, against a hard bound of
-$R=\ForwardModelSpanBound$ at the top of the band. We size $R$ as the smallest power of two that keeps
-every above-noise bin of \qty{\NarrowBandSharePercent}{\percent} of the sources at each $f_0$; it
-grows from $R=\NarrowBandLowTailR$ at the bottom of the band to \NarrowBandTopR{} at its top
-(\cref{fig:narrow-band}a, \cref{app:forward-model-heterodyne}). A single $R$ must suit the top and is
-far too wide below, so we cut the band where $R$ doubles into the five subbands of
-\cref{tab:narrow-band-bands}. In the intended scheme one device trains each subband at its own $R$,
-and the gradients of one network are summed across devices.
+\emph{Responses are narrow, and their width grows with frequency.} The orbit's Doppler shift is
+proportional to $f_0$, so a source at the top of the band spreads over many more bins than one at the
+bottom. We simulate the response of every source on $R$ bins and drop the rest. $R$ is the smallest
+power of two that keeps \qty{\BandKeepPercent}{\percent} of the $\snr^2$ of
+\qty{\BandSharePercent}{\percent} of the visible sources (\cref{fig:narrow-band}a,
+\cref{app:forward-model-heterodyne}). It grows from \BandOneR{} at the bottom of the band to
+\BandFiveR{} at its top, and we cut the band where it doubles, into the five subbands of
+\cref{tab:narrow-band-bands}. They start at \qty{\BandOneLow}{\milli\hertz}: for this population no source below is visible,
+so we neither simulate nor train on that range, and list it as subband 0. Only the first misses the rule, losing
+\qty{\BandOneLost}{\percent} instead of \qty{\BandLostPercent}{\percent}: there the loss is the
+leakage of a finite observation, which falls only as $1/R$, and the subband holds
+\qty{\BandOneVisible}{\percent} of the visible sources.
+
+\emph{One network serves all five.} Each training batch is drawn from a single subband, at that
+subband's own $R$ and window length, and drawn as often as the subband's share of the training windows. The window
+centres follow one broken power law in frequency, close to the resolved sources and a little wider
+(\cref{fig:narrow-band}c, \cref{sec:method-training}). Neighbouring subbands overlap: over \qty{\BandOverlapPercent}{\percent} in frequency on each side of
+an edge, one subband's share of windows falls linearly in $\log f$ while the other's rises, so the network learns both window
+lengths there and nothing switches abruptly. Nothing in the network depends on the
+length of the window (\cref{sec:architecture}). Every run trains on all five, but the
+power law rarely reaches the ends of the band: subband 1 gets \qty{\TrainingShareOne}{\percent} of the
+batches and subband 5 \qty{\TrainingShareFive}{\percent}.
 
 \begin{table*}[t]
-\caption{Response width grows with frequency, while visible sources concentrate in the core. For each
-subband: the $R$ that keeps every above-noise bin of \qty{\NarrowBandSharePercent}{\percent} of the
-sources at each $f_0$; its share of the catalogue's sources and of the visible ones
-($\snr\ge\NarrowBandVisibleSnr$); the mean number of sources, all and visible, in a window of
-$\ForwardModelWindowResponses{}R$ bins (\cref{eq:gw-rates}); and the number of windows that tile it.}
+\caption{The five subbands, and the range below them (0), which we do not simulate. For each subband: its response width $R$ and window length
+$K=\BandWindowResponses{}R$ in bins; its number of slots $S$; its share of the Galaxy's sources and of the visible ones
+($\snr\ge\BandVisibleSnr$); the mean number of sources, all and visible, in the interior of a window
+(\cref{eq:gw-rates}); the median \ac{snr} of the source in the first and in the $S$-th slot of a
+window; and the number of windows that tile it.}
 \label{tab:narrow-band-bands}
 \centering
 \small
 \setlength{\tabcolsep}{4pt}
-\begin{tabular}{@{}lcrrrccr@{}}
+\begin{tabular}{@{}ccrrrrrccrrr@{}}
 \toprule
-subband & $f_0$ [mHz] & $R$ & catal.\ [\%] & vis.\ [\%] & sources & visible & windows \\
+& & & & & \multicolumn{2}{c}{share [\%]} & \multicolumn{2}{c}{sources per window} & \multicolumn{2}{c}{median \acs{snr}} & \\
+\cmidrule(lr){6-7}\cmidrule(lr){8-9}\cmidrule(lr){10-11}
+subband & $f_0$ [mHz] & $R$ & $K$ & $S$ & all & visible & all & visible & 1st & $S$-th & windows \\
 \midrule
-low tail & \numrange{\NarrowBandLowTailLowMhz}{\NarrowBandLowTailHighMhz} & \NarrowBandLowTailR & \NarrowBandLowTailCatalogue & \NarrowBandLowTailVisible & \numrange{\NarrowBandLowTailAllLo}{\NarrowBandLowTailAllHi} & \numrange{\NarrowBandLowTailVisibleLo}{\NarrowBandLowTailVisibleHi} & \num{\NarrowBandLowTailWindows} \\
-low freq & \numrange{\NarrowBandLowFreqLowMhz}{\NarrowBandLowFreqHighMhz} & \NarrowBandLowFreqR & \NarrowBandLowFreqCatalogue & \NarrowBandLowFreqVisible & \numrange{\NarrowBandLowFreqAllLo}{\NarrowBandLowFreqAllHi} & \numrange{\NarrowBandLowFreqVisibleLo}{\NarrowBandLowFreqVisibleHi} & \num{\NarrowBandLowFreqWindows} \\
-core & \numrange{\NarrowBandCoreLowMhz}{\NarrowBandCoreHighMhz} & \NarrowBandCoreR & \NarrowBandCoreCatalogue & \NarrowBandCoreVisible & \numrange{\NarrowBandCoreAllLo}{\NarrowBandCoreAllHi} & \numrange{\NarrowBandCoreVisibleLo}{\NarrowBandCoreVisibleHi} & \num{\NarrowBandCoreWindows} \\
-high freq & \numrange{\NarrowBandHighFreqLowMhz}{\NarrowBandHighFreqHighMhz} & \NarrowBandHighFreqR & \NarrowBandHighFreqCatalogue & \NarrowBandHighFreqVisible & \numrange{\NarrowBandHighFreqAllLo}{\NarrowBandHighFreqAllHi} & \numrange{\NarrowBandHighFreqVisibleLo}{\NarrowBandHighFreqVisibleHi} & \num{\NarrowBandHighFreqWindows} \\
-high tail & \numrange{\NarrowBandHighTailLowMhz}{\NarrowBandHighTailHighMhz} & \numrange{\NarrowBandHighTailR}{\NarrowBandTopR} & \NarrowBandHighTailCatalogue & \NarrowBandHighTailVisible & \numrange{\NarrowBandHighTailAllLo}{\NarrowBandHighTailAllHi} & \numrange{\NarrowBandHighTailVisibleLo}{\NarrowBandHighTailVisibleHi} & \num{\NarrowBandHighTailWindows} \\
+0 & \numrange{\BandZeroLow}{\BandZeroHigh} & -- & -- & -- & \BandZeroCatalogue & \BandZeroVisible & -- & -- & -- & -- & -- \\
+1 & \numrange{\BandOneLow}{\BandOneHigh} & \BandOneR & \BandOneWindow & \BandOneSlots & \BandOneCatalogue & \BandOneVisible & \numrange{\BandOneAllLo}{\BandOneAllHi} & \numrange{\BandOneVisibleLo}{\BandOneVisibleHi} & \num{\BandOneFirst} & \num{\BandOneLast} & \num{\BandOneWindows} \\
+2 & \numrange{\BandTwoLow}{\BandTwoHigh} & \BandTwoR & \BandTwoWindow & \BandTwoSlots & \BandTwoCatalogue & \BandTwoVisible & \numrange{\BandTwoAllLo}{\BandTwoAllHi} & \numrange{\BandTwoVisibleLo}{\BandTwoVisibleHi} & \num{\BandTwoFirst} & \num{\BandTwoLast} & \num{\BandTwoWindows} \\
+3 & \numrange{\BandThreeLow}{\BandThreeHigh} & \BandThreeR & \BandThreeWindow & \BandThreeSlots & \BandThreeCatalogue & \BandThreeVisible & \numrange{\BandThreeAllLo}{\BandThreeAllHi} & \numrange{\BandThreeVisibleLo}{\BandThreeVisibleHi} & \num{\BandThreeFirst} & \num{\BandThreeLast} & \num{\BandThreeWindows} \\
+4 & \numrange{\BandFourLow}{\BandFourHigh} & \BandFourR & \BandFourWindow & \BandFourSlots & \BandFourCatalogue & \BandFourVisible & \numrange{\BandFourAllLo}{\BandFourAllHi} & \numrange{\BandFourVisibleLo}{\BandFourVisibleHi} & \num{\BandFourFirst} & \num{\BandFourLast} & \num{\BandFourWindows} \\
+5 & \numrange{\BandFiveLow}{\BandFiveHigh} & \BandFiveR & \BandFiveWindow & \BandFiveSlots & \BandFiveCatalogue & \BandFiveVisible & \numrange{\BandFiveAllLo}{\BandFiveAllHi} & \numrange{\BandFiveVisibleLo}{\BandFiveVisibleHi} & \num{\BandFiveFirst} & \num{\BandFiveLast} & \num{\BandFiveWindows} \\
 \bottomrule
 \end{tabular}
 \end{table*}
 
-\subsection{Visible Sources and Sources per Window}
+\subsection{Visible Sources per Window}
 \label{sec:gw-rates}\label{sec:narrow-band-prior}
 
-\emph{Visible sources are rare and concentrated.} The catalogue puts
-\qty{\NarrowBandLowTailCatalogue}{\percent} of its sources in the low tail, where they are faint;
-the visible ones are its loud tail, and \qty{\NarrowBandCoreVisible}{\percent} of them fall in the
-core (\cref{fig:narrow-band}b, \cref{fig:priors}a).
-
-\emph{A window holds a known, small number of sources that matter.} Each of the
-$N = \num{\RatesCatalogue}$ sources of the simulated Galaxy falls in a window with the probability
-$p$ that the catalogue's marginal $\pi(f_0)$ puts there, so the window holds $n$ sources,
-$n_{\rm vis}$ of them visible, with
+\emph{Visible sources are rare and concentrated.} The range below the subbands
+holds \qty{\BandZeroCatalogue}{\percent} of the Galaxy's sources and subband 1 another \qty{\BandOneCatalogue}{\percent},
+all but a handful too faint to see; the
+visible ones are the loud tail of the population, and \qty{\BandThreeVisible}{\percent} of them fall in
+subband 3 (\cref{fig:narrow-band}b, \cref{fig:priors}a). The numbers $n$ of sources in the interior $w$
+of a window, and $n_{\rm vis}$ of visible ones, are Poisson with means
 \begin{equation}
-\begin{gathered}
-  n \sim \operatorname{Bin}\bigl(N, p\bigr),\qquad n_{\rm vis} \sim \operatorname{Bin}\bigl(N, p_{\rm vis}\bigr),\\
-  p = \textstyle\int_{w} \pi(f_0)\,\dd f_0,\quad p_{\rm vis} = \textstyle\int_{w} \pi(f_0)\,P(\snr\ge\RatesVisibleSnr\mid f_0)\,\dd f_0.
-\end{gathered}
+\begin{aligned}
+  \E[n] &= N\textstyle\int_{w} \pi(f_0)\,\dd f_0,\\
+  \E[n_{\rm vis}] &= N\textstyle\int_{w} \pi(f_0)\,P(\snr\ge\RatesVisibleSnr\mid f_0)\,\dd f_0,
+\end{aligned}
   \label{eq:gw-rates}
 \end{equation}
-On average a window holds up to \num{\NarrowBandLowTailAllHi} sources at the bottom of the band,
-almost none of them visible, and up to \num{\NarrowBandCoreVisibleHi} visible ones in its core
-(\cref{tab:narrow-band-bands}, \cref{app:priors-counts}).
+so one mean gives the whole distribution of the count in a window, for any centre and any length
+(\cref{app:priors-counts}).
 
-\subsection{Slots and the Trained Configurations}
-\label{sec:narrow-band-bands}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/source-count.pdf}
+\caption{Visible sources per window ($\snr\ge\RatesVisibleSnr$). (a) Against the window's centre, with each
+subband at its own window length: median and 10--90\% range of the Poisson count; dashed, the slots $S$.
+(b) The mean count for any centre and window length $K$; bars, the length each subband uses.}
+\label{fig:source-count}
+\end{figure*}
 
-Most sources of a window are below the noise, and for those the posterior is close to the prior. We
-therefore fix the number of sources: every window holds exactly $S_w = S$ sources drawn from the
-prior truncated to its interior, with $S$ set per run from 2 to 16, where a real analysis infers the
-number with a trans-dimensional sampler \citep{littenberg2020global} and models the unresolved rest as
-confusion noise \citep{karnesis2021characterization}. A slot the data do not resolve returns the
-prior, and the flow works in a space of fixed dimension $8S$. A network of $S$ slots fits
+\emph{The centre frequency decides whether a window is empty or crowded.} \Cref{fig:source-count}a follows the count
+along the band. Subband 1 holds up to \num{\BandOneAllHi} sources in a window and almost never a visible one. The count
+then climbs steeply through subband 2, from \BandTwoVisibleLo{} to \BandTwoVisibleHi{} on average, and peaks in subband 3
+near \qty{\RatesPeakMhz}{\milli\hertz}, where a window holds \RatesPeakMean{} on average and
+\RatesPeakLo{} to \RatesPeakHi{} in eight windows of ten. Above, the Galaxy thins out: the mean falls
+from \BandFourVisibleHi{} to \BandFourVisibleLo{} across subband 4, and most windows of subband 5 hold none.
+
+\emph{The length scales the count, but cannot be chosen freely.} At a fixed centre the mean is nearly proportional to
+the window's length (\cref{fig:source-count}b), so a shorter window is less crowded. The width of a
+response sets the floor: with guard bands of $R/2$ bins at each edge, $K=\BandWindowResponses{}R$ leaves an interior as wide as one
+response. At the peak, \RatesPeakMean{} visible sources still share those $R=\RatesPeakResponse$ bins, and nearly all of their
+responses overlap. Crowding there is a property of the Galaxy, not of how we cut the band.
+
+\subsection{Slots}
+\label{sec:narrow-band-slots}
+
+A real analysis infers the number of sources with a trans-dimensional sampler
+\citep{littenberg2020global}. We fix the number of slots instead, and let the population decide what
+fills them: slot $s$ is the $s$-th loudest source of the window, whatever its \ac{snr}. Loudness is the
+\ac{snr} $\tilde\snr$ over all that hides a source: the noise of the instrument and the sources that are
+not resolved themselves, a set found by iteration (\cref{app:chart-slots}). The flow then
+works in a space of fixed dimension $8S$, and a slot whose source is too faint to see returns the
+population's prior for a source of that rank. The ranking also gives every source one slot,
+which removes the $S!$ equivalent labellings of a set of sources. It puts the sources the data say
+most about first, at the price that two sources of nearly equal $\tilde\snr$ can trade slots.
+
+\emph{The number of slots follows the count.} We give each subband its own $S$
+(\cref{tab:narrow-band-bands}): \BandOneSlots{} where windows are nearly empty, \BandThreeSlots{} in the crowded
+subband 3 and \BandTwoSlots{} on its two sides. These have room for every visible source of nearly every window: in no subband do
+more than \qty{\RatesOverMost}{\percent} of the windows have more visible sources than slots. Such a network has a slot for
 \begin{equation}
-  N_S = \int \frac{\dd f}{W(f)}\ \E\bigl[\min(n_{\rm vis},S)\mid f\bigr],\quad W = \ForwardModelWindowResponses{}R/\Tobs,
+  N_S = \sum_w \E\bigl[\min(n_{\rm vis},S)\bigr]
   \label{eq:narrow-band-fitted}
 \end{equation}
-visible sources over the divided band: \num{\NarrowBandFittedFour} at $S=4$,
-\num{\NarrowBandFittedEight} at $S=8$ and \num{\NarrowBandFittedSixteen} at $S=16$, of
-\num{\NarrowBandVisibleTotal} in the band, to be compared with the global fits of
-\cref{tab:gw-globalfit}.
-
-We train two configurations, each on one device. The \emph{narrow band},
-\qtyrange{\PriorsNarrowLowMhz}{\PriorsNarrowHighMhz}{\milli\hertz} at $R=\ForwardModelNarrowR{}$, is
-the core subproblem, holding \qty{\NarrowBandNarrowVisible}{\percent} of the visible sources where they
-overlap most. The \emph{full band} covers the whole distribution at $R=\ForwardModelFullR{}$, the width
-of the high-frequency subband: too narrow for the high tail, where
-\qty{\NarrowBandHighTailVisible}{\percent} of the visible sources lose their outer bins
-(\cref{sec:results-full}). Training all five subbands together is left to future work.
+visible sources over the windows that tile the band: all but about \BandUnslotted{} of the \num{\BandVisibleTotal}.
+A slot is not a resolved source. Our visible sources are those that would stand out alone against the instrument's noise, and
+where dozens share the bins of one response the posterior of many can stay close to the prior. If every source that is not resolved
+counts as noise for the others, as in the ranking, then on simulated Galaxies about \num{\RatesResolvedGrown} sources are
+resolved when the set grows from none and \num{\RatesResolvedShrunk} when it shrinks from all. The global fits
+of \cref{tab:gw-globalfit} count only the sources they separate, so the two totals do not compare directly. The slots a window
+does not need go to fainter sources, which is most of them in subbands 1 and 5 (\cref{fig:related-crowding}).

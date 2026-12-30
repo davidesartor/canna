@@ -2,7 +2,6 @@
 (import_sbc_heatmap.py)."""
 
 import json
-import math
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -13,7 +12,7 @@ import style
 DATA = json.loads((style.PAPER / "data/runs/sbc-heatmap.json").read_text())
 ORDER = ["narrow-2", "narrow-4", "narrow-8", "full-4", "full-8", "full-16"]
 FLOOR = -3  # gamma_test simulates 1000 nulls: p resolves down to 0.001
-CMAP = LinearSegmentedColormap.from_list("p", [style.RED, "#f6c9c8", "#ffffff"])
+CMAP = LinearSegmentedColormap.from_list("p", [style.THRESHOLD, style.wash(style.THRESHOLD, 0.35), "#ffffff"])
 
 
 def mhz(v: float) -> str:
@@ -43,16 +42,16 @@ for ax, key in zip(axes.flat, ORDER):
     for a in range(p.shape[0]):
         for b in range(p.shape[1]):
             if np.isnan(p[a, b]):
-                ax.text(b, a, f"–\n({count[a, b]})", ha="center", va="center", fontsize=5, color=style.MUTED)
+                ax.text(b, a, f"–\n({count[a, b]})", ha="center", va="center", fontsize=6, color=style.MUTED)
                 continue
             dark = logp[a, b] < -2.5
             ax.text(
-                b, a, f"{pfmt(p[a, b])}\n({count[a, b]})", ha="center", va="center", fontsize=5.2,
+                b, a, f"{pfmt(p[a, b])}\n({count[a, b]})", ha="center", va="center", fontsize=6,
                 color="white" if dark else style.INK,
             )
     f_edges, s_edges = d["f_edges_mhz"], d["snr_edges"]
-    ax.set_yticks(np.arange(5), [f"{mhz(f_edges[i])}–{mhz(f_edges[i + 1])}" for i in range(5)], fontsize=5.5)
-    ax.set_xticks(np.arange(5), snr_labels(s_edges), fontsize=5.5)
+    ax.set_yticks(np.arange(5), [f"{mhz(f_edges[i])}–{mhz(f_edges[i + 1])}" for i in range(5)], fontsize=6)
+    ax.set_xticks(np.arange(5), snr_labels(s_edges), fontsize=6)
     ax.set_title(rf"{band}, $S = {n}$", fontsize=7)
     ax.grid(False)
     ax.tick_params(length=0)
@@ -64,7 +63,7 @@ for ax in axes[1]:
     ax.set_xlabel(r"SNR, draws' median", fontsize=6)
 bar = fig.colorbar(image, ax=axes, shrink=0.6, pad=0.01)
 bar.set_ticks(list(range(FLOOR, 1)), labels=[rf"$10^{{{t}}}$" if t < 0 else "1" for t in range(FLOOR, 1)])
-bar.ax.tick_params(labelsize=5.5)
+bar.ax.tick_params(labelsize=6)
 bar.set_label(r"$p_{\min}$ over the eight coordinates", fontsize=6)
 bar.outline.set_visible(False)
 for ax, letter in zip(axes.flat, "abcdef"):

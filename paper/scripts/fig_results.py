@@ -15,7 +15,7 @@ import numbers_results as nr  # noqa: E402  (rebuilds numbers/results.tex as a s
 # hue is the band, lightness the source count: darker with more sources
 COUNTS = {"narrow": (2, 4, 8), "full": (4, 8, 16)}
 SHADES = {
-    "narrow": ("#f5b08f", style.ORANGE, "#9c3a12"),
+    "narrow": ("#8ddcbc", style.AQUA, "#0c6b49"),
     "full": (style.BLUE_RAMP[1], style.BLUE_RAMP[3], style.BLUE_RAMP[5]),
 }
 MODELS = [(band, n, color) for band in COUNTS for n, color in zip(COUNTS[band], SHADES[band])]

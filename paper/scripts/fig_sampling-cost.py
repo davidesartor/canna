@@ -10,7 +10,8 @@ from style import plt
 COST = style.REPO / "reports/benchmarks/sampling-cost/data"
 SIZES = ("XS", "S", "B", "L", "XL")
 DRAWS = (256, 1024)
-FLOW, MCMC = style.ORANGE, style.BLUE
+WINDOWS = {"full": "512-bin window", "narrow": "256-bin window"}  # the benchmark's names of the two configurations
+FLOW, MCMC = style.SOURCE, style.REFERENCE
 TIME_TICKS = {
     0.1: "0.1 s",
     1: "1 s",
@@ -38,17 +39,17 @@ x = np.array(list(params.values()))
 style.setup()
 fig, ax = plt.subplots(figsize=(style.COLUMN, 2.5), layout="constrained")
 
-# flow, best of three windows: the full band filled, the narrow band hollow
+# flow, best of three windows: the wide window filled, the narrow one hollow
 for draws in DRAWS:
     for band, face in (("full", FLOW), ("narrow", "white")):
         t = np.array([best[f"{band}-{s}", draws] for s in SIZES])
-        ax.plot(x, t, color=FLOW, marker="o", ms=3.2, mfc=face, mec=FLOW, mew=0.8, lw=1.0, zorder=3, label=f"flow, {band} band")
+        ax.plot(x, t, color=FLOW, marker="o", ms=3.2, mfc=face, mec=FLOW, mew=0.8, lw=1.0, zorder=3, label=f"flow, {WINDOWS[band]}")
     above = draws == max(DRAWS)
     style.direct_label(ax, x[1], t[1], f"{draws} draws", dx=0, dy=7 if above else -7, ha="center", va="bottom" if above else "top")
 
 # the reference: median and range over the joint chains, one per injection (window)
 seconds = np.array([chain["seconds"] for chain in mcmc["joint"]])
-ax.axhspan(seconds.min(), seconds.max(), color=MCMC, alpha=0.15, lw=0, zorder=0)
+ax.axhspan(seconds.min(), seconds.max(), color=style.FILL, lw=0, zorder=0)
 ax.axhline(np.median(seconds), color=MCMC, lw=1.0, zorder=1)
 style.direct_label(
     ax, x[0] / 1.2, seconds.max(), "joint MCMC", dx=0, dy=3, va="bottom", color=MCMC

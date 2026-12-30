@@ -1,4 +1,4 @@
-% The network as a standalone figure, in the type and palette of scripts/style.py.
+% The data processing and the network as a standalone figure, in the type and palette of scripts/style.py.
 % Build with XeLaTeX (Inter is vendored in ../../fonts): xelatex architecture.tex
 \documentclass[border=1pt]{standalone}
 \usepackage{amsmath}
@@ -9,7 +9,7 @@
 \usepackage{tikz}
 \usetikzlibrary{positioning,fit,arrows.meta,calc,backgrounds}
 
-% style.py: ink, chrome and the categorical slots
+% the ink, chrome, washes and line weights of scripts/style.py
 \definecolor{ink}{HTML}{16161A}
 \definecolor{ink2}{HTML}{55555C}
 \definecolor{muted}{HTML}{909098}
@@ -18,9 +18,9 @@
 \definecolor{blue}{HTML}{2A78D6}
 \definecolor{orange}{HTML}{EB6834}
 \definecolor{violet}{HTML}{6250D6}
-% four streams, each with its own weights: sources blue, sinks violet, data neutral, registers green,
-% conditioning orange
 \definecolor{green}{HTML}{1BAF7A}
+% four streams, each with its own weights: data neutral, registers green, sources blue, sinks violet;
+% conditioning orange
 \colorlet{xfill}{blue!12}
 \colorlet{xchip}{blue!6}
 \colorlet{yfill}{wash}
@@ -31,6 +31,11 @@
 \colorlet{cfill}{orange!9}
 
 \newcommand{\sm}{\fontsize{6.3}{7.2}\selectfont}
+% the keys a stream reads: one square per stream, hollow where masked
+\newcommand{\key}[2]{\tikz[baseline=-0.6mm]\draw[draw=#1, fill=#2, line width=0.45pt] (-0.95mm,-0.95mm) rectangle (0.95mm,0.95mm);}
+\newcommand{\readsdata}{\key{muted}{muted}\,\key{green}{green}\,\key{axis}{white}\,\key{axis}{white}}
+\newcommand{\readsall}{\key{muted}{muted}\,\key{green}{green}\,\key{blue}{blue}\,\key{violet}{violet}}
+
 \begin{document}
 \fontsize{7}{8.4}\selectfont
 \hyphenpenalty=10000
@@ -38,7 +43,7 @@
     x=1mm, y=1mm, text=ink,
     >={Stealth[length=2.4pt,width=2.2pt]},
     box/.style={draw=#1, rounded corners=2pt, line width=0.55pt, align=center,
-                inner sep=1.8pt, text width=38mm},
+                inner sep=1.8pt, text width=39mm},
     xbox/.style={box=blue, fill=xfill},
     ybox/.style={box=muted, fill=yfill},
     sbox/.style={box=violet, fill=sfill},
@@ -55,120 +60,158 @@
     small/.style={font=\fontsize{6.3}{7.4}\selectfont},
     note/.style={small, text=ink2, align=center},
     title/.style={font=\fontsize{7}{8.4}\selectfont\bfseries, text=ink},
+    panel/.style={draw=axis, line width=0.5pt, rounded corners=3pt},
     arr/.style={->, line width=0.55pt, draw=ink2},
     res/.style={->, line width=0.45pt, draw=#1, rounded corners=2pt},
-    cond/.style={->, line width=0.5pt, draw=orange, dash pattern=on 2pt off 1.2pt},
-    kv/.style={->, line width=1pt, draw=ink2},
-    joint/.style={<->, line width=0.55pt, draw=ink2},
+    trace/.style={line width=0.5pt, draw=ink2, line join=round},
   ]
-  % rows, top to bottom: data, registers (once per observation); sources, sinks (per draw and step)
-  \def\yy{52}
-  \def\yr{38.5}
-  \def\yx{8}
-  \def\ys{-6}
+
+  % ================================================================= data processing
+  % six steps; the sketches are 20 mm wide and 9 mm high, their captions below
+  \def\cols{28.4}
+  \def\base{67}
+  \draw[panel] (0.2,54.6) rectangle (171.8,83.6);
+  \node[title, anchor=north west] at (1.4,82.9)
+    {data processing \textcolor{ink2}{\normalfont one window, once per observation}};
+  \foreach \i/\head/\text in {
+      0/{window}/{all sources + noise\\ $K$ bins, channels $A,E,T$},
+      1/{whiten}/{divide by the noise\\ amplitude: unit noise},
+      2/{cut}/{patches of $Q$ bins,\\ one per token},
+      3/{inverse Fourier}/{per patch and channel:\\ $Q$ time samples $z$},
+      4/{compress}/{\rule{0pt}{6.4pt}$\operatorname{asinh}|z|$ and\\ $z/\sqrt{1+|z|^2}$},
+      5/{tokens}/{$K/Q$ of them,\\ $9Q$ numbers each}}
+    \node[note, anchor=north, text width=27mm] at (\i*\cols+15,\base-0.8)
+      {\textcolor{ink}{\textbf{\head}}\\ \text};
+  \foreach \i in {0,1,2,3,4} \draw[arr] (\i*\cols+26.4,\base+4.5) -- (\i*\cols+32,\base+4.5);
+
+  % a line spectrum of two sources on noise: sloped before whitening, flat after
+  \pgfmathsetseed{7}
+  \foreach \b in {0,...,31} {
+    \pgfmathsetmacro{\noise}{0.5+0.9*rnd}
+    \pgfmathsetmacro{\line}{6.2*exp(-((\b-9.4)/1.5)^2)+3.4*exp(-((\b-21.3)/1.9)^2)}
+    \pgfmathsetmacro{\slope}{1.75-1.1*\b/31}
+    \expandafter\xdef\csname spec\b\endcsname{\noise+\line}
+    \draw[ink2, line width=1.05pt] (5+0.62*\b+0.31,\base) -- ++(0,{(\noise+\line)*\slope*0.72});
+    \draw[ink2, line width=1.05pt] (\cols+5+0.62*\b+0.31,\base) -- ++(0,{\noise+\line});
+  }
+  \draw[orange, line width=0.6pt, dash pattern=on 2pt off 1.2pt]
+    (4.6,\base+1.62) -- (25.2,\base+0.62);
+  \draw[orange, line width=0.6pt, dash pattern=on 2pt off 1.2pt]
+    (\cols+4.6,\base+1) -- (\cols+25.2,\base+1);
+  % the same spectrum in four patches
+  \foreach \p in {0,...,3} {
+    \draw[draw=axis, fill=wash, line width=0.4pt, rounded corners=0.6pt]
+      (2*\cols+3.8+5.75*\p,\base-0.3) rectangle ++(5.1,8.6);
+    \foreach \b in {0,...,7} {
+      \pgfmathtruncatemacro{\n}{8*\p+\b}
+      \draw[ink2, line width=1.05pt] (2*\cols+4.2+5.75*\p+0.62*\b,\base) -- ++(0,{\csname spec\n\endcsname});
+    }
+  }
+  \draw[draw=ink, line width=0.7pt, rounded corners=0.6pt]
+    (2*\cols+3.8+5.75,\base-0.3) rectangle ++(5.1,8.6);
+  % one patch as complex time samples: a source is a slow phase rotation
+  \begin{scope}[shift={(3*\cols+5,\base+4.2)}]
+    \draw[axis, line width=0.4pt] (0,0) -- (20,0);
+    \draw[ink2, line width=0.5pt] plot[domain=0:15, samples=60, variable=\t]
+      ({0.6+1.25*\t},{3.4*cos(38*\t+20)});
+    \draw[muted, line width=0.5pt] plot[domain=0:15, samples=60, variable=\t]
+      ({0.6+1.25*\t},{3.4*sin(38*\t+20)});
+    \foreach \t in {0,...,15} {
+      \fill[ink2] ({0.6+1.25*\t},{3.4*cos(38*\t+20)}) circle (0.36);
+      \fill[muted] ({0.6+1.25*\t},{3.4*sin(38*\t+20)}) circle (0.36);
+    }
+  \end{scope}
+  % the two compressions against |z|, to scale
+  \begin{scope}[shift={(4*\cols+5,\base)}]
+    \draw[axis, line width=0.4pt] (0,8.4) -- (0,0) -- (20,0);
+    \draw[trace] plot[domain=0:20, samples=80, variable=\u] ({\u},{2.1*ln(\u+sqrt(\u*\u+1))});
+    \draw[trace, draw=muted] plot[domain=0:20, samples=120, variable=\u] ({\u},{2.1*\u/sqrt(1+\u*\u)});
+    \node[note, anchor=south east, inner sep=0.6pt] at (9.5,6.5) {amplitude};
+    \node[note, anchor=north, text=muted, inner sep=0.6pt] at (14,1.7) {phase};
+  \end{scope}
+  % the tokens
+  \foreach \p in {0,...,3} \foreach \h/\f in {0/12,1/30,2/20,3/45,4/16,5/34}
+    { \pgfmathtruncatemacro{\shade}{mod(\f*(\p+2)+13*\h,45)+8}
+      \draw[draw=white, line width=0.3pt, fill=ink2!\shade]
+        (5*\cols+6.2+4.7*\p,\base+1.4*\h) rectangle ++(3.4,1.4); }
+  \foreach \p in {0,...,3} \draw[draw=muted, line width=0.45pt, rounded corners=0.5pt]
+    (5*\cols+6.2+4.7*\p,\base) rectangle ++(3.4,8.4);
+
+  % ================================================================= the network
+  % rows, top to bottom: data, registers, sources, sinks
+  \def\yy{39}
+  \def\yr{25.5}
+  \def\yx{12}
+  \def\ys{-1.5}
+  \def\yc{-16.5}
 
   % ----------------------------------------------------------------- inputs and embeddings
-  \node[xbox, anchor=west] (xemb) at (12, \yx)
-    {\textbf{source tokens}\\ linear of $Z$, $X$, $\mu$, $\log\sigma$\\ + Fourier($f_0$)};
-  \node[sbox, anchor=west] (semb) at (12, \ys) {\textbf{sink tokens}: $\nu$ + learned};
-  \node[cbox, anchor=west] (cemb) at (12, 67)
-    {\textbf{conditioning}\\ $\nu$ from $s$, $\log_{10}(1-s)$, $+\nu_f$\\ $\nu_f$ from the window's $f_0$ range};
-  \node[ybox, anchor=west] (yemb) at (12, \yy)
-    {\textbf{data tokens}\\ spectra of $Q$ bins per token\\ linear of amplitude and phase\\
-     + Fourier(lowest, highest bin)};
-  \node[rbox, anchor=west] (remb) at (12, \yr) {\textbf{frame registers}: $\nu_f$ + learned};
-  \node[note, anchor=east, align=right] (xin) at (9, \yx) {$Z_t$\\ $S\times 8$};
-  \node[note, anchor=east, align=right] (cin) at (9, 67) {$s$, $f_w$};
-  \node[note, anchor=east, align=right] (yin) at (9, \yy) {$y$\\ $K\times 6$};
+  \node[ybox, anchor=west] (yemb) at (11, \yy)
+    {\textbf{data tokens}\\ linear, + Fourier features of\\ the lowest and highest bin};
+  \node[rbox, anchor=west] (remb) at (11, \yr)
+    {\textbf{frame registers}\\ $\nu_f$ + slot embedding};
+  \node[xbox, anchor=west] (xemb) at (11, \yx)
+    {\textbf{source tokens}, loudest first\\ linear of $X_s$ and its harmonics\\ + Fourier($f_0$) + slot embedding};
+  \node[sbox, anchor=west] (semb) at (11, \ys) {\textbf{sink tokens}\\ $\nu$ + learned vector};
+  \node[cbox, anchor=west] (cemb) at (11, \yc)
+    {\textbf{conditioning}\\ $\nu_f$: the window's $f_0$ range\\ $\nu$: $\nu_f$, + $s$ and $\log_{10}(1-s)$};
+  \node[note, anchor=east, align=right] (xin) at (8.4, \yx) {$X_s$\\ $S\times 8$};
+  \node[note, anchor=east, align=right] (cin) at (8.4, \yc) {$f_w$, $s$};
   \draw[arr] (xin) -- (xemb);
   \draw[arr] (cin) -- (cemb);
-  \draw[arr] (yin) -- (yemb);
-  \node[title, anchor=south] at (cemb.north) {embeddings};
+  \draw[arr, rounded corners=2pt] (5*\cols+15,54.6) -- (5*\cols+15,51.4) -| (yemb.north);
+  \draw[<->, line width=0.55pt, draw=ink2] (remb.south) -- node[note, right, inner sep=2pt] {same slot embedding} (xemb.north);
 
   % ----------------------------------------------------------------- one block, four streams
-  \foreach \s/\y/\c/\what in {x/\yx/blue/{sources, sinks, data, registers},
-                              s/\ys/violet/{sources, sinks, data, registers},
-                              y/\yy/muted/{data, registers},
-                              r/\yr/green/{data, registers}} {
-    \node[\s chip, minimum width=9mm] (\s a1) at (71, \y) {adaLN};
-    \node[\s chip, text width=22mm, right=2.4mm of \s a1] (\s att)
-      {attention\\[-0.6pt] {\sm\color{ink2}\what}};
-    \node[add=\c, right=2.2mm of \s att] (\s p1) {$+$};
-    \node[\s chip, minimum width=9mm, right=2.2mm of \s p1] (\s a2) {adaLN};
-    \node[\s chip, minimum width=11mm, right=2.4mm of \s a2] (\s ff) {SwiGLU};
+  \foreach \s/\y/\c/\cond/\what/\pos in {
+      y/\yy/muted/{\nu_f}/\readsdata/{at the token's centre},
+      r/\yr/green/{\nu_f}/\readsdata/{no position},
+      x/\yx/blue/{\nu}/\readsall/{at the source's $f_0$},
+      s/\ys/violet/{\nu}/\readsall/{no position}} {
+    \node[\s chip, minimum width=9mm] (\s a1) at (66.5, \y) {adaLN\\[-0.6pt] {\sm\color{orange}$\cond$}};
+    \node[\s chip, text width=23mm, right=3.4mm of \s a1] (\s att)
+      {{\sm reads}\, \what\\[0.6pt] {\sm\color{ink2}\pos}};
+    \node[add=\c, right=3.2mm of \s att] (\s p1) {$+$};
+    \node[\s chip, minimum width=9mm, right=2.6mm of \s p1] (\s a2) {adaLN\\[-0.6pt] {\sm\color{orange}$\cond$}};
+    \node[\s chip, minimum width=11mm, right=2.2mm of \s a2] (\s ff) {SwiGLU};
     \node[add=\c, right=2.2mm of \s ff] (\s p2) {$+$};
     \foreach \a/\b in {a1/att, att/p1, p1/a2, a2/ff, ff/p2} \draw[arr] (\s\a) -- (\s\b);
-    \coordinate (\s in1) at ($(\s a1.west)+(-3,0)$);
+    \coordinate (\s in1) at ($(\s a1.west)+(-2,0)$);
+    \draw[arr] (\s emb.east) -- (\s a1.west);
+    \draw[res=\c] (\s in1) |- ($(\s att.north)+(0,2)$) -| (\s p1.north);
+    \draw[res=\c] ($(\s p1.east)+(1,0)$) |- ($(\s ff.north)+(0,2)$) -| (\s p2.north);
   }
 
-  % residual paths: on the outer side of each pair of rows
-  \draw[res=blue] (xin1) |- ($(xatt.north)+(0,2.6)$) -| (xp1.north);
-  \draw[res=blue] ($(xp1.east)+(1,0)$) |- ($(xff.north)+(0,2.6)$) -| (xp2.north);
-  \draw[res=violet] (sin1) |- ($(satt.south)+(0,-2.6)$) -| (sp1.south);
-  \draw[res=violet] ($(sp1.east)+(1,0)$) |- ($(sff.south)+(0,-2.6)$) -| (sp2.south);
-  \draw[res=muted] (yin1) |- ($(yatt.north)+(0,2.6)$) -| (yp1.north);
-  \draw[res=muted] ($(yp1.east)+(1,0)$) |- ($(yff.north)+(0,2.6)$) -| (yp2.north);
-  \draw[res=green] (rin1) |- ($(ratt.south)+(0,-2.6)$) -| (rp1.south);
-  \draw[res=green] ($(rp1.east)+(1,0)$) |- ($(rff.south)+(0,-2.6)$) -| (rp2.south);
-
-  % joint attention within each pair; one-way from the data side: its keys and values reach the
-  % sources and sinks, never the reverse
-  \draw[joint] (yatt.south) -- (ratt.north);
-  \draw[joint] (xatt.south) -- (satt.north);
-  \draw[kv] (ratt.south) -- node[note, fill=white, inner sep=1pt, pos=0.5]
-    {keys, values of\\ data and registers} (xatt.north);
-
-  % conditioning: nu modulates sources, sinks and head; nu_f the data, registers and frame head
-  \def\by{45.25}
-  \def\bx{1}
-  \draw[cond, -] ($(cemb.east)+(0,-1.6)$) -| (60.5, \bx) -- (xp2.east |- 0,\bx);
-  \draw[cond, -] ($(cemb.east)+(0,1.6)$) -| (62.5, \by) -- (yp2.east |- 0,\by);
-  \foreach \n in {xa1, xa2, xp1, xp2} \draw[cond] (\n.center |- 0,\bx) -- (\n.south);
-  \foreach \n in {sa1, sa2, sp1, sp2} \draw[cond] (\n.center |- 0,\bx) -- (\n.north);
-  \foreach \n in {ya1, ya2, yp1, yp2} \draw[cond] (\n.center |- 0,\by) -- (\n.south);
-  \foreach \n in {ra1, ra2, rp1, rp2} \draw[cond] (\n.center |- 0,\by) -- (\n.north);
-  \node[small, text=orange, anchor=south west, inner sep=0.6pt] at (63.5, \bx) {$\nu$};
-  \node[small, text=orange, anchor=south west, inner sep=0.6pt] at (65.5, \by) {$\nu_f$};
-
-  % RoPE on one frequency axis, in both attentions
-  \node[note, anchor=west, align=left] at ($(xp1.west |- 0,23.5)+(1,0)$)
-    {rotary positions on one\\ frequency axis: a source at\\ its $f_0$, a data token at\\ its centre; registers and\\ sinks unrotated};
-
-  % embeddings into their streams
-  \draw[arr] (xemb.east) -- (xa1.west);
-  \draw[arr] (semb.east) -- (sa1.west);
-  \draw[arr] (yemb.east) -- (ya1.west);
-  \draw[arr] (remb.east) -- (ra1.west);
-
-  % block frame, behind everything
+  % the block, and inside it the one attention that all four streams share
   \begin{scope}[on background layer]
-    \node[draw=axis, line width=0.5pt, rounded corners=3pt, fill=white,
-          fit={(57,\ys-12.5) ($(xp2.east |- 0,\yy)+(0,11)$)}, inner sep=1mm] (frame) {};
+    \node[panel, fill=white, fit={(59.4,\ys-5.6) ($(xp2.east |- 0,\yy)+(0.6,9.6)$)}, inner sep=0.6mm] (frame) {};
+    \draw[draw=none, fill=wash, rounded corners=3pt]
+      ($(yatt.west |- 0,\ys)+(-1.7,-5)$) rectangle ($(yatt.east |- 0,\yy)+(1.7,9.5)$);
   \end{scope}
-  \node[title, anchor=north west] at ($(frame.north west)+(1.2,-0.8)$)
-    {data and registers \textcolor{ink2}{\normalfont once per observation}};
-  \node[title, anchor=south west] at ($(frame.south west)+(1.2,0.8)$)
-    {sources and sinks \textcolor{ink2}{\normalfont per draw and step}};
-  \node[title, anchor=north east] at ($(frame.north east)+(-1.2,-0.8)$) {block $\times N$};
+  \node[title, anchor=north] at ($(yatt.north)+(0,5.4)$) {one masked attention};
+  \node[title, anchor=north east] at ($(frame.north east)+(-1.2,-0.6)$) {block $\times N$};
 
-  % ----------------------------------------------------------------- heads and cache
-  \node[xchip, text width=18mm, anchor=west] (head) at ($(frame.east |- 0,\yx)+(3.5,0)$)
-    {head\\[-0.6pt] {\sm\color{ink2}adaLN, SwiGLU}};
-  \draw[arr] (xp2) -- (head);
-  \node[anchor=west, inner sep=1pt, align=center] (out) at ($(head.east)+(2.4,0)$)
-    {$\hat Z_1,\ \log\tau$\\ {\sm\color{ink2}$S\times 16$}};
-  \draw[arr] (head) -- (out);
-  \draw[cond] (xp2.east |- 0,\bx) -| (head.south);
-  \node[note, anchor=west] at ($(frame.east |- 0,\ys)+(3.5,0)$) {sinks: not read out};
-  \node[ychip, text width=18mm, anchor=west] (cache) at ($(frame.east |- 0,\yy)+(3.5,0)$)
-    {cache\\[-0.6pt] {\sm\color{ink2}keys and values\\[-1pt] of all blocks}};
-  \draw[arr] (yp2) -- (cache);
-  \node[rchip, text width=18mm, anchor=west] (fhead) at ($(frame.east |- 0,\yr)+(3.5,0)$)
-    {frame head\\[-0.6pt] {\sm\color{ink2}adaLN, linear}};
+  % ----------------------------------------------------------------- heads and the flow
+  \node[note, anchor=west] (yout) at ($(frame.east |- 0,\yy)+(3.4,0)$) {not read out};
+  \node[note, anchor=west] (sout) at ($(frame.east |- 0,\ys)+(3.4,0)$) {not read out};
+  \node[rchip, text width=17mm, anchor=west] (fhead) at ($(frame.east |- 0,\yr)+(3.4,0)$)
+    {frame head\\[-0.6pt] {\sm\color{ink2}adaLN {\color{orange}$\nu_f$}, linear}};
+  \node[xchip, text width=17mm, minimum height=9.8mm, anchor=west] (head) at ($(frame.east |- 0,\yx)+(3.4,0)$)
+    {source head\\[-0.6pt] {\sm\color{ink2}adaLN {\color{orange}$\nu$}, SwiGLU}};
+  \draw[arr] (yp2) -- (yout);
+  \draw[arr] (sp2) -- (sout);
   \draw[arr] (rp2) -- (fhead);
-  \node[anchor=west, inner sep=1pt, align=center] (fout) at ($(fhead.east)+(2.4,0)$)
+  \draw[arr] (xp2) -- (head);
+  \node[anchor=west, inner sep=1pt, align=center] (fout) at ($(fhead.east)+(2.2,0)$)
     {$\mu,\ \log\sigma$\\ {\sm\color{ink2}$S\times 16$}};
+  \node[anchor=west, inner sep=1pt, align=center] (out) at ($(head.east)+(2.2,0)$)
+    {$m$\\ {\sm\color{ink2}$S\times 8$}};
   \draw[arr] (fhead) -- (fout);
-  \draw[cond] (yp2.east |- 0,\by) -| (fhead.north);
+  \draw[arr] (head) -- (out);
+  \node[xbox, text width=44mm, anchor=east] (step) at (171.5,\yc)
+    {\textbf{flow step}\\ moves $X_s$ along $m$, in the frame\\ centred at $\mu$ with half-width $\sigma$};
+  \draw[arr] (out.south) -- (out.south |- step.north);
+  \draw[arr, rounded corners=2pt] (fout.east) -- (170.9,\yr) -- (170.9,0 |- step.north);
+  \draw[arr] (step.west) -- ++(-6,0) node[note, left, inner sep=2pt] {next $X_s$, until $s=1$};
 \end{tikzpicture}
 \end{document}

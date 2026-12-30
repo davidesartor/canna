@@ -3,35 +3,31 @@
 \label{sec:conclusions}
 % =======================================================================================
 
-Conditional flow matching returns joint posteriors of overlapping \acp{gb} under the full
-instrument response, with no likelihood evaluation and in a fraction of a second per window. The
-chart, the frequency order and the frame turn a posterior that is multimodal by symmetry and
-decades narrower than its prior into one that a flow on straight paths can learn, and the one-way
-network makes each draw cost only the source side. On the core subproblem with two sources per
-window the posteriors have the widths of a joint \ac{mcmc}; they widen as sources are added, and
-over the whole band the loudest sources are not yet resolved.
+Conditional flow matching returns joint posteriors of the loudest \acp{gb} of a window with every other
+source of the Galaxy marginalised, under the full instrument response and with no likelihood
+evaluation. The chart, the \ac{snr} order and the frame turn a posterior that is multimodal by symmetry
+and decades narrower than its prior into one that a flow on straight paths can learn; the one-way
+network makes each draw cost only the source side; and five subbands let one network follow responses
+whose width grows sixteenfold over the band. \pending{Headline result of the present configuration.} An
+earlier configuration matched a joint \ac{mcmc} with two sources per window and widened as sources were
+added (\cref{app:earlier}).
 
 \paragraph{Limitations.}
 \label{sec:limitations}
-The flow falls short of the chains where the posterior is narrowest. In the narrow band its $f_0$
-widths reach \ResultsNarrowEightFzeroLow{} times the chains' with eight sources per window, and the
-sky two to three times above $\snr=40$. In the full band the $f_0$ of sources above $\snr=40$ is
-\ResultsFullFourFzeroLoud{} to \ResultsFullSixteenFzeroLoud{} times too wide, and with $S=16$ only
-\qty{\ResultsFullSixteenFoundLoud}{\percent} of them are found. The misses lie above
-\qty{\ResultsFullSplitMhz}{\milli\hertz}, where training sees few loud sources and the flow refines
-its frame least (\cref{sec:results-full}). In every model the drawn signals fit the data slightly
-worse than the true one, which the marginal widths do not show (\cref{sec:results-calibration}).
+A slot for every visible source does not mean that every visible source is resolved. In the most crowded windows
+\RatesPeakMean{} of them share the bins of one response, and how many the posterior can tell apart is
+\pending{not measured yet}. The order by \ac{snr} is not a property of the data: two
+sources of similar \ac{snr} can trade slots between noise draws, and their marginal posteriors then hold
+both. This happens most where windows are crowded.
 
-The evidence has limits of its own. Our tests are necessary conditions; only the reference chains
-give widths, they exist for \EvaluationInjections{} windows per model, and for the faint sources of
-the largest problems they are themselves unreliable (\cref{sec:validation}). Every result comes from
-one training run per configuration, so the run-to-run spread is not measured; a second seed, the
-narrow band with $S=2$ first, would show which differences are real (\cref{app:results-forks}).
-Out of distribution, the flow tolerates sources past its prior but turns confident and wrong when
-the noise is louder than its assumed \ac{psd} (\cref{app:evaluation-sampler}). Finally, the
-simulator is simpler than real \ac{lisa} data, and it generates the training data, the test windows
-and the reference chains' likelihood alike. Its simplifications therefore limit realism, not the
-consistency of the comparison.
+The evidence has limits of its own. Our tests are necessary conditions; only reference chains give
+widths, and for the marginal posterior they exist only where windows are sparse
+(\cref{sec:validation}). \pending{One training run, so the run-to-run spread is not measured.} The
+earlier configuration tolerated sources past its prior but turned confident and wrong when the noise was
+louder than its assumed \ac{psd} (\cref{app:evaluation-sampler}). Finally, the simulator is simpler than
+real \ac{lisa} data, and it generates the training data and the test windows alike: responses are cut at
+$R$ bins, which costs up to a few per cent of a source's $\snr^2$ (\cref{app:forward-model-accuracy}), and
+the noise spectrum is known.
 
 \paragraph{Proposed follow-ups.}
 \label{sec:followups}
@@ -42,38 +38,14 @@ needs each effect written into its likelihood: gaps break the stationarity that 
 \cref{eq:loglik} diagonal, and whatever the likelihood leaves out biases the chains
 \citep{baghi2019gravitational,dey2021effect}.
 
-The second step is the window, which now has a fixed length and exactly $S$ binaries. A global fit
-needs a number of sources that follows the density of the Galaxy, a length that follows the width
-of the responses, and sources that straddle an edge or leak in from a neighbour; windows also
-overlap, a stride of \ForwardModelWindowStride{} responses apart, so each source is inferred in
-several and their posteriors must be combined \citep{littenberg2020global}. Beyond these come the
-confusion foreground of the unresolved binaries
-\citep{timpano2006characterizing,karnesis2021characterization} and the other source classes, noise
-that is estimated with the sources and is non-stationary with glitches (\cref{app:noise}), the cubic
-phase of $\ddot f = \tfrac{11}{3}\fdot^2/f_0$, which matters most at the top of the band, and
-responses longer than $R$ bins, which the widest sources of the full band now lose
-(\cref{app:forward-model-heterodyne}).
-% 2026-11-22: the second-seed sentence dropped here, the limitations paragraph already says it.
-
-% added 2026-11-22 (user): three follow-ups on the training recipe (slot order, frame, window prior);
-% the Student-t frame and the loud high-frequency misses from the open items are folded into them.
-Three changes to the training recipe come next. \emph{Slot order.} Slots in order of $f_0$
-(\cref{sec:method-chart}) give each slot a fixed share of the window, whether or not a source there
-is visible. In order of \ac{snr}, the first slots would hold the visible sources and the last ones
-the prior, which suits a varying number of sources, but two sources of similar \ac{snr} can swap
-slots between noise draws, and the posterior would again hold both labellings.
-
-\emph{Frame loss.} In the frame's weighted Gaussian likelihood (\cref{eq:fm-frame-loss}), one entry
-whose frame collapses far below its error can fill a clipped step on its own
-(\cref{app:fm-frame}). A Student-t loss bounds those steps and gave the best full-band model, but
-was tried only on the full band with $S=4$.
-
-\emph{Window prior.} Training centres most windows where visible sources are common
-(\cref{eq:priors-window}), so the edges of the band see few windows, and the loud sources the flow
-misses above about \qty{\ResultsFullSplitMhz}{\milli\hertz} are ones the prior rarely produces
-(\cref{sec:results-full}). Moving the weights of \cref{eq:priors-window} towards log-uniform, or a
-device per subband, which stratifies every batch over the spectrum, would test whether more
-examples close the gap.
+The second step is the join between windows. Each window marginalises over what its neighbours leak into
+it, although the neighbours' own posteriors say much about those sources. A global fit uses them by
+updating segments in turn \citep{littenberg2020global}; conditioning a window on its neighbours' draws
+would do the same here. The
+number of slots should then follow the density of the Galaxy, with a probability that each holds a real
+source. Beyond these come the other source classes, noise that is estimated with the sources and is
+non-stationary with glitches (\cref{app:noise}), and the cubic phase of
+$\ddot f = \tfrac{11}{3}\fdot^2/f_0$, which matters most at the top of the band.
 
 % added 2026-11-22 (user): two longer-term extensions, other source classes as streams and the population jointly.
 Two extensions reach beyond the \acp{gb}. \emph{Other source classes.} The architecture already
@@ -86,3 +58,14 @@ global fit does. \emph{Population.} The prior is now fixed, fitted once to a sim
 distribution of $f_0$, $\fdot$ and $\Amp$, random variables drawn per training window, and inferring
 them jointly with the sources, would turn the flow into a hierarchical model that learns the
 population from the resolved binaries rather than assuming it.
+
+% added 2026-12-29 (user): mixture of experts as a way to add capacity.
+\paragraph{Capacity.}
+Training windows are simulated as they are needed and never repeat, so compute limits the network's
+size, not the amount of data. A mixture of experts suits that regime: each token passes through one
+of several feed-forward maps, so the parameters grow at nearly the same number of operations
+\citep{fedus2022switch}. In language models its advantage over a dense network grows with the training
+budget \citep{tian2025leverage}, and it has been applied to diffusion transformers \citep{fei2024scaling}.
+We have not tested it. In our network it would leave the cost of the attention unchanged, and it adds
+a routing rule that has to keep the experts evenly used. It is worth trying once larger dense
+networks are shown to give better posteriors.

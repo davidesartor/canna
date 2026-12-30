@@ -1,70 +1,46 @@
-"""Figure: what the velocity MSE and the Gaussian NLL of x1 pay for a too-wide model, and what the sampler returns.
+"""Figure: what the velocity MSE and the MSE of the flow's target pay for a too-wide model, and what samplers return.
 
-1-D Gaussian model of one coordinate: base N(0, s0^2), posterior N(0, sigma^2), uniform time.
-(a) the excess loss of a N(0, sigma_m^2) model under each loss, quadrature against the asymptotes;
-(b) the width canna.lisa.sample.sample_posterior returns for the exact Gaussian z1 | z_t, base N(0, 1) in the prior's frame.
-Bars: the ideal f0 widths of each band over the prior's s0 = 1/sqrt(3), the widths without a frame, between the SNR range's ends.
+1-D Gaussian model of one coordinate: base N(0, 1), posterior N(0, sigma^2).
+(a) the excess loss of a N(0, sigma_m^2) model under each loss and law of times, quadrature against the asymptotes;
+(b) the width returned for an exactly known Gaussian, by uniform steps and by canna.lisa.sample.sample_posterior.
+Bars: each subband's ideal f0 widths.
 """
 
 import math
 
-import equinox as eqx
-import jax.numpy as jnp
-import jax.random as jr
 import numpy as np
 
 import style
+from canna.lisa.network import TIME_DECADES
 from style import plt
-from canna.lisa import config, sample
-from canna.lisa.network import COORDS, reference_frame
-from canna.lisa.problem import WINDOW_STRIDE, LisaGB, f0_window
 
 style.setup()
-steps = config.load("full-B").ode_steps
-S0 = 1 / math.sqrt(3)
-LOSSES = {"velocity MSE": style.MUTED, "NLL of $x_1$": style.BLUE}
-STEP_COUNTS = {
-    steps: style.BLUE_RAMP[2],
-    4 * steps: style.BLUE_RAMP[4],
-    16 * steps: style.BLUE_RAMP[6],
-}
+S0 = 1.0  # the base's width
+TIME_LOG_RANGE = TIME_DECADES * math.log(10)
+# the model's width over the posterior's in (a)
+MODEL_RATIO = 100
+RESPONSE_POINTS = (16, 32, 64, 128, 256)
+catalogue = np.load(style.PAPER / "data/figures/catalogue.npz")
+EDGES_MHZ = (0.4, 0.76, 1.6, 3.1, 7.5, 16)
 
 
-def centre_window(name: str) -> tuple[LisaGB, float]:
-    """The config's problem and the centre frequency of its middle window."""
-    problem = LisaGB(**config.load(name).problem)
-    lo, hi = problem.window_index_range
-    return problem, ((lo + hi) // 2 * WINDOW_STRIDE + problem.window_bins / 2) / problem.t_obs
+def ideal_range(band: int) -> tuple[float, float]:
+    """The subband's ideal f0 widths over s0, at the 99.9% quantile of its visible SNRs and at SNR 7."""
+    f0, snr = catalogue["p"][:, 0] * 1e3, catalogue["snr"]
+    snr = snr[(f0 >= EDGES_MHZ[band]) & (f0 < EDGES_MHZ[band + 1]) & (snr >= 7)]
+    # one unit of x_f is half the window's interior of R bins
+    ideal = lambda snr: math.sqrt(3) / (math.pi * snr) / (0.5 * RESPONSE_POINTS[band]) / S0
+    return ideal(np.quantile(snr, 0.999)), ideal(7.0)
 
 
-def ideal_range(name: str) -> tuple[float, float]:
-    """The band's ideal f0 widths over s0 at the loud and the weak end of its visible SNRs: 7 to the prior's 99.99% quantile."""
-    problem, f = centre_window(name)
-    low, high = (float(x) for x in f0_window(problem, jnp.asarray(f)))
-    bins_per_unit = problem.t_obs * math.sqrt(low * high) * math.log(high / low) / 2
-    prior = style.REPO / f"reports/prior/f0-fdot-amplitude/data/{name.removesuffix('-B')}.npz"
-    snr_lo, snr_hi = 7.0, float(np.quantile(np.load(prior)["snr"], 0.9999))
-    ideal = lambda snr: math.sqrt(3) / (math.pi * snr) / bins_per_unit / S0
-    return ideal(snr_hi), ideal(snr_lo)
-
-
-bands = {"narrow band": ideal_range("narrow-B"), "full band": ideal_range("full-B")}
-
-
-def band_bars(ax) -> None:
-    """Each band's ideal-width range as a bar along the bottom of the panel."""
-    for row, (name, (loud, weak)) in enumerate(bands.items()):
-        height = 0.07 + 0.09 * row
-        ax.plot(
-            [loud, weak],
-            [height, height],
-            color=style.INK2,
-            lw=1.6,
-            transform=ax.get_xaxis_transform(),
-            solid_capstyle="butt",
-            zorder=2,
-        )
-        style.direct_label(ax, weak, height, name, xycoords=ax.get_xaxis_transform())
+def subband_bars(ax) -> None:
+    """Each subband's ideal-width range as a bar along the bottom of the panel."""
+    for band, color in enumerate(style.SUBBANDS):
+        height = 0.05 + 0.055 * band
+        ax.plot(ideal_range(band), [height] * 2, color=color, lw=2.2, transform=ax.get_xaxis_transform(),
+                solid_capstyle="butt", zorder=2)
+        style.direct_label(ax, ideal_range(band)[1], height, str(band + 1), dx=2, fontsize=5.6,
+                           xycoords=ax.get_xaxis_transform())
 
 
 def marginal(eps, sigma, s0=S0):
@@ -73,67 +49,36 @@ def marginal(eps, sigma, s0=S0):
     return m2, (s * sigma**2 - eps * s0**2) / m2
 
 
-def excess(sigma_m, sigma, nll: bool, s0=S0):
-    """Quadrature in z = -ln(1 - s) of a N(0, sigma_m^2) model's excess loss under uniform s."""
-    z = np.linspace(0, 60, 600_001)
+def excess(sigma_m, sigma, log_uniform: bool, in_frame: bool, s0=S0):
+    """Quadrature in z = -ln(1 - s) of a N(0, sigma_m^2) model's excess loss, in a frame of half-width sigma or none."""
+    z = np.linspace(0, TIME_LOG_RANGE if log_uniform else 60, 600_001)
     eps = np.exp(-z)
     m2, g = marginal(eps, sigma, s0)
-    mm2, gm = marginal(eps, sigma_m, s0)
-    if nll:
-        var = eps**2 * s0**2 * sigma**2 / m2
-        var_m = eps**2 * s0**2 * sigma_m**2 / mm2
-        density = np.log(var_m / var) + (var + eps**2 * m2 * (gm - g) ** 2) / var_m - 1
-    else:
-        density = m2 * (gm - g) ** 2
-    return np.trapezoid(density * eps, z)
-
-
-class GaussianFlow(eqx.Module):
-    """The exact mean and log std of z1 | z_t of a N(0, 1) base and a N(0, sigma^2) z1, as a LisaFlow whose frame is the prior's."""
-
-    sigma: float
-    n_sources: int = eqx.field(static=True)
-
-    def encode(self, y, f):
-        return jnp.zeros((self.n_sources, 2 * COORDS)), None
-
-    def __call__(self, z, t, frame, f, cache):
-        m2 = (1 - t) ** 2 + t**2 * self.sigma**2
-        log_std = jnp.log((1 - t) * self.sigma) - 0.5 * jnp.log(m2)
-        return jnp.concat([t * self.sigma**2 / m2 * z, jnp.broadcast_to(log_std, z.shape)], axis=-1)
-
-
-problem, f = centre_window("narrow-B")
-
-
-def sampled_width(sigma: float, ode_steps: int, n: int = 1 << 10) -> float:
-    z = jr.normal(jr.key(0), (n, problem.n_sources, COORDS))
-    flow = GaussianFlow(sigma, problem.n_sources)
-    x = sample.sample_posterior(problem, flow, z, jnp.zeros(()), jnp.asarray(f), ode_steps)
-    # the coordinates past f0 have prior mean 0: x / sigma_frame is z1 without cancellation
-    _, log_sigma = reference_frame(problem, flow.encode(None, f)[0], jnp.asarray(f))
-    return float(jnp.std(x[..., 1:] / jnp.exp(log_sigma[..., 1:])) / sigma)
+    density = m2 * (marginal(eps, sigma_m, s0)[1] - g) ** 2
+    if in_frame:
+        density = density * m2 / (s0 * sigma) ** 2
+    return np.trapezoid(density / TIME_LOG_RANGE if log_uniform else density * eps, z)
 
 
 fig, axes = plt.subplots(1, 2, figsize=(style.FULL, 2.0), layout="constrained")
 
-# (a) the excess loss of a model sigma_m wide, the true posterior 1e4 times narrower
+# (a) the excess loss of a model sigma_m wide, the true posterior MODEL_RATIO times narrower
 ax = axes[0]
-widths = np.logspace(-4, -0.5, 9)
-fine = np.logspace(-4.2, -0.4, 100)
-asymptotes = {
-    "velocity MSE": math.pi / 4 * S0**2 * fine,
-    "NLL of $x_1$": np.full_like(fine, math.log(1e8) + 1e-8 - 1),
+widths = np.logspace(-3.5, -0.5, 7)
+fine = np.logspace(-3.7, -0.4, 100)
+kl = math.log(MODEL_RATIO) - 0.5 + 0.5 / MODEL_RATIO**2
+in_frame = (MODEL_RATIO - 1 / MODEL_RATIO) ** 2 / 2
+# name: color, log-uniform times, in the frame, asymptote
+LOSSES = {
+    "velocity, uniform times": (style.MUTED, False, False, math.pi / 4 * S0 * fine),
+    "velocity, log-uniform": (style.wash(style.MUTED, 0.55), True, False, np.full_like(fine, kl / TIME_LOG_RANGE)),
+    "ours": (style.SOURCE, True, True, np.full_like(fine, in_frame / TIME_LOG_RANGE)),
 }
-for name, color in LOSSES.items():
-    quadrature = [excess(w * S0, 1e-4 * w * S0, name != "velocity MSE") for w in widths]
-    ax.loglog(fine, asymptotes[name], color=color, lw=0.9)
-    ax.loglog(
-        widths, quadrature, ls="none", marker="o", ms=3.4, mfc="none", mec=color, mew=0.8
-    )
-    style.direct_label(
-        ax, 3e-3, asymptotes[name][np.searchsorted(fine, 3e-3)], name, dx=-2, dy=4, ha="right", va="bottom", color=color
-    )
+for name, (color, log_uniform, framed, asymptote) in LOSSES.items():
+    quadrature = [excess(w * S0, w * S0 / MODEL_RATIO, log_uniform, framed) for w in widths]
+    ax.loglog(fine, asymptote, color=color, lw=0.9)
+    ax.loglog(widths, quadrature, ls="none", marker="o", ms=3.4, mfc="none", mec=color, mew=0.8)
+    style.direct_label(ax, 3e-3, asymptote[np.searchsorted(fine, 3e-3)], name, dx=-2, dy=4, ha="right", va="bottom", color=color)
 style.direct_label(
     ax,
     0.98,
@@ -144,29 +89,31 @@ style.direct_label(
     va="bottom",
     xycoords="axes fraction",
 )
-band_bars(ax)
-ax.set(xlabel=r"model width $w_m/s_0$", ylabel=r"excess loss $\Delta L$", ylim=(1e-6, 300))
+subband_bars(ax)
+ax.set(xlabel=r"model width $w_m/s_0$", ylabel=r"excess loss $\Delta L$", ylim=(1e-6, 1e4))
 ax.set_title("What a too-wide model costs")
 style.panel_label(ax, "a")
 
-# (b) the width the sampler returns for the exact Gaussian z1 | z_t; the frame puts it near one
+# (b) the width each sampler returns for an exactly known Gaussian
 ax = axes[1]
-true = np.logspace(-7, 0.5, 31)
+sampler = np.load(style.PAPER / "data/figures/sampler.npz")
 ax.axhline(1, **style.GUIDE)
-ax.axvline(1, **style.GUIDE)
-style.direct_label(ax, 1, 0.5, "frame", dx=-3, ha="right", xycoords=ax.get_xaxis_transform())
-for n_steps, color in STEP_COUNTS.items():
-    ratio = [sampled_width(w, n_steps) for w in true]
-    ax.loglog(true, ratio, color=color)
-    style.direct_label(
-        ax, true[0], ratio[0], f"{n_steps} steps", dx=-3, ha="right", color=color
-    )
-band_bars(ax)
+few, more = sampler["steps"]
+for steps, ratio, alpha in zip((few, more), sampler["uniform"], (0.55, 1.0)):
+    ax.semilogx(sampler["true"], ratio, color=style.wash(style.MUTED, alpha), lw=style.LINE)
+    at = np.searchsorted(ratio, 0.5)
+    style.direct_label(ax, sampler["true"][at], ratio[at], f"{steps} uniform", dx=4, color=style.MUTED)
+for steps, ratio, color in zip((few, more), sampler["prior_frame"], (style.SOURCE, style.BLUE_RAMP[5])):
+    ax.semilogx(sampler["true"], ratio, color=color, lw=style.STRONG, label=f"ours, prior's frame, {steps} steps")
+ax.semilogx(sampler["true"], sampler["data_frame"], color=style.FRAME, lw=style.LINE,
+            label=f"ours, posterior's frame, {few} steps")
+ax.legend(loc="upper left", fontsize=5.6)
+subband_bars(ax)
 ax.set(
     xlabel=r"true width $w/s_0$",
     ylabel="sampled / true width",
-    xlim=(1e-10, 10),
-    ylim=(1e-6, 3),
+    xlim=(1e-6, 10),
+    ylim=(0, 1.55),
 )
 ax.set_title("What the sampler returns")
 style.panel_label(ax, "b")

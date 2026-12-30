@@ -5,8 +5,11 @@
 % 2026-11-19 (user): merged with the former app:fisher (Fisher Forecast); no figures. Full previous
 % text: git history (5a06420).
 
-The flow's posteriors are judged against Markov chains that sample the window likelihood of
-\cref{eq:loglik} directly; training never sees them. This appendix says what the reference is, how far it
+This appendix concerns the earlier configuration of \cref{app:earlier}, whose windows hold $S$ known
+sources in stationary noise and nothing else. There the posterior has a likelihood, \cref{eq:loglik}, that Markov chains
+can sample directly, and the flow is judged against them; training never sees them. For the subbands
+of the main text such chains exist only at the top of the band, where few sources reach a window and
+all can be sampled; below it the posterior is a marginal over thousands of unresolved sources. This appendix says what the reference is, how far it
 can be trusted and what it costs, in support of the width comparisons of \cref{app:results-mcmc}. Unlike a
 global fit \citep{littenberg2020global}, the number of sources and the noise are known, so no move changes
 the model.
@@ -18,7 +21,7 @@ Each eval window (\cref{app:evaluation-injections}) is sampled jointly, one ense
 parameters of its sources, with responses of \PriorsNarrowR{} bins in the narrow band and \PriorsFullR{} in
 the full band, in double precision. Each source moves in
 $(\ln f_0, \ln\fdot, \ln\Amp, \alpha, \delta, \psi, \cos\iota, \phi_0)$ under the training prior
-(\cref{app:priors}), with one extra cut, $\log_{10}\fdot$ at most \McmcFdotSigmas{} standard
+(\cref{app:priors,app:earlier-windows}), with one extra cut, $\log_{10}\fdot$ at most \McmcFdotSigmas{} standard
 deviations above its mean given $f_0$ (prior mass \num{\McmcFdotCutMass}). The sampler is a
 parallel-tempered ensemble sampler with differential-evolution \citep{terbraak2006markov} and
 stretch moves \citep{goodman2010ensemble,foreman2013emcee}, \McmcTemps{} temperatures up to

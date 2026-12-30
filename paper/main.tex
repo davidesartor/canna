@@ -47,13 +47,15 @@
 \input{numbers/flow-matching}
 \input{numbers/network}
 \input{numbers/training}
+\input{numbers/earlier-priors}
+\input{numbers/earlier-compute}
 \input{numbers/evaluation}
 \input{numbers/mcmc}
 \input{numbers/rates}
-\input{numbers/narrow-band}
+\input{numbers/subbands}
+\input{numbers/drawn}
 \input{numbers/results}
 \input{numbers/amortisation}
-\input{numbers/prior-corner}
 
 % figure-heavy appendices: let tall floats sit on text pages instead of piling up at the end
 \renewcommand{\topfraction}{0.9}
@@ -98,12 +100,11 @@
 
 % Main text: introduction (motivation, contributions, headline result); background and related work
 % (brief, app:related is the long version); problem (signal, noise, prior, likelihood and windows);
-% subbands (response width R and the five subbands, source counts and slots, the two trained
-% configurations); flow (coordinates relative to the window, the frame, the endpoint loss);
+% subbands (response width R and the five subbands, source counts and slots); flow (coordinates relative to the window, the frame, the direction loss);
 % architecture (the one-way MMDiT, embeddings, training);
-% experiments (validation protocol, narrow band, full band, calibration, cost); conclusions
-% (limitations, follow-ups). Subbands come before the flow because the flow and the network use R and the
-% two configurations.
+% experiments (validation protocol, per-subband results still \pending, earlier configuration); conclusions
+% (limitations, follow-ups). Subbands come before the flow because the flow and the network use R and the slots.
+% Results of the earlier configuration (two bands, f0-ordered slots, Gaussian frame) are all in app:earlier.
 % Main-text sections stay brief and point to an appendix. New material goes to the appendices first.
 \input{sections/introduction}
 \input{sections/background}
@@ -154,6 +155,7 @@ specifically highlighted here.
 \input{appendix/network}
 \input{appendix/training}
 \input{appendix/evaluation}
+\input{appendix/earlier}
 \input{appendix/mcmc}
 \input{appendix/results}
 \input{appendix/amortisation}

@@ -4,24 +4,24 @@ import json
 import math
 
 import numpy as np
-import yaml
 
 import style
 from style import plt
 
 DATA = style.PAPER / "data/runs/source-count.json"
 COST = style.REPO / "reports/benchmarks/sampling-cost/data/a100.jsonl"
-BANDS = style.REPO / "src/canna/lisa/configs/band"
+T_OBS = 63115200.0
+EARLIER_BANDS = {"narrow": (1.0e-3, 3.0e-3, 64), "full": (1.0e-4, 16.0e-3, 128)}  # f0 range [Hz] and response bins
 INTERIOR_RESPONSES = 3  # a window's interior holds 3R bins (ForwardModelInteriorResponses)
 CONFIG_STYLE = {
-    ("narrow", 2): (style.BLUE, "-", "narrow, 2"),
+    ("narrow", 2): ("#8ddcbc", "-", "narrow, 2"),
     ("narrow", 4): (style.AQUA, "-", "narrow, 4"),
-    ("narrow", 8): (style.VIOLET, "-", "narrow, 8"),
-    ("full", 4): (style.ORANGE, (0, (4, 2)), "full, 4"),
-    ("full", 8): (style.RED, (0, (4, 2)), "full, 8"),
-    ("full", 16): (style.YELLOW, (0, (4, 2)), "full, 16"),
+    ("narrow", 8): ("#0c6b49", "-", "narrow, 8"),
+    ("full", 4): (style.BLUE_RAMP[1], (0, (4, 2)), "full, 4"),
+    ("full", 8): (style.BLUE_RAMP[3], (0, (4, 2)), "full, 8"),
+    ("full", 16): (style.BLUE_RAMP[5], (0, (4, 2)), "full, 16"),
 }
-BAND_STYLE = {"narrow": style.BLUE, "full": style.ORANGE}
+BAND_STYLE = {"narrow": style.AQUA, "full": style.BLUE}
 FORKS = (4, 8, 16, 32)
 VISIBLE = ("7-15", "15-40", "40-100", ">=100", "100-inf")
 MCMC_SECONDS = np.logspace(0, np.log10(7 * 86400), 200)
@@ -127,9 +127,8 @@ def break_even(train_hours: float, mcmc_s: np.ndarray, band: str) -> np.ndarray:
 
 def windows_per_pass(band: str) -> int:
     """Windows that tile the band once, each contributing its interior."""
-    problem = yaml.safe_load((BANDS / f"{band}.yaml").read_text())["problem"]
-    bins = (problem["f0_range"][1] - problem["f0_range"][0]) * problem["t_obs"]
-    return math.ceil(bins / (INTERIOR_RESPONSES * problem["response_points"]))
+    lowest, highest, response_bins = EARLIER_BANDS[band]
+    return math.ceil((highest - lowest) * T_OBS / (INTERIOR_RESPONSES * response_bins))
 
 
 fig, ax = plt.subplots(figsize=(style.COLUMN, 2.6), layout="constrained")
@@ -138,7 +137,7 @@ for band, color in BAND_STYLE.items():
     budgets = [hours(r) for b, n in CONFIG_STYLE if b == band for r in family(b, n)]
     shortest, longest = min(budgets), max(budgets)
     ax.fill_between(MCMC_SECONDS, break_even(shortest, MCMC_SECONDS, band), break_even(longest, MCMC_SECONDS, band),
-                    color=color, alpha=0.15, lw=0)
+                    color=style.wash(color), lw=0)
     ax.plot(MCMC_SECONDS, break_even(longest, MCMC_SECONDS, band), color=color, lw=1.0)
     ax.plot(MCMC_SECONDS, break_even(shortest, MCMC_SECONDS, band), color=color, lw=0.7, ls=(0, (2, 1.5)))
     line_labels.append((band, color, longest))

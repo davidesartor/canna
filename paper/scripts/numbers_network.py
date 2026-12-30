@@ -1,4 +1,4 @@
-"""Numbers of appendix/network.tex: LisaFlow's constants, token counts, sizes and parameter counts, from canna.lisa."""
+"""Numbers of appendix/network.tex: LisaFlow's constants, sizes, parameter counts and matmul FLOPs, from canna.lisa."""
 
 import json
 import math
@@ -9,104 +9,120 @@ import style
 
 import equinox as eqx
 import jax
+import jax.extend.core
 import jax.numpy as jnp
 import jax.random as jr
 from canna.lisa import config, network
 from canna.lisa.network import LisaFlow
-from canna.lisa.problem import LisaGB
+from canna.lisa.problem import subband_problems
 
-WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
+WORDS = {4: "four", 8: "eight", 16: "sixteen"}
 SIZES = ("XS", "S", "B", "L", "XL")
-BANDS = ("narrow", "full")
-# the loudest sources: the full band's 99.99% quantile of the prior's source snr
+# subbands with few and with many data tokens
+COST_BANDS = {"Two": 2, "Four": 4}
+# the loudest sources: the 99.99% quantile of the prior's source snr over the whole band
 SNR_QUANTILE = 0.9999
 count = lambda tree: sum(
     math.prod(a.shape) for a in jax.tree.leaves(tree) if hasattr(a, "shape")
 )
 
-# every band and size, built abstractly (shapes only) from its config
-configs, problems, flows = {}, {}, {}
-for band in BANDS:
-    for size in SIZES:
-        cfg = config.load(f"{band}-{size}")
-        problem = LisaGB(**cfg.problem)
-        flows[band, size] = eqx.filter_eval_shape(
-            lambda: LisaFlow(
-                problem,
-                **cfg.network,
-                dtype=jnp.float32,
-                param_dtype=jnp.float32,
-                key=jr.key(cfg.seed),
-            )
+
+def matmul_flops(jaxpr) -> int:
+    """2mnk over every dot_general, a scan's body times its length."""
+    total = 0
+    for eqn in jaxpr.eqns:
+        assert eqn.primitive.name not in ("while", "cond"), eqn.primitive.name
+        if eqn.primitive.name == "dot_general":
+            (contract, _), _ = eqn.params["dimension_numbers"]
+            k = math.prod(eqn.invars[0].aval.shape[i] for i in contract)
+            total += 2 * k * math.prod(eqn.outvars[0].aval.shape)
+        inner = sum(matmul_flops(j) for j in jax.extend.core.jaxprs_in_params(eqn.params))
+        total += inner * eqn.params.get("length", 1)
+    return total
+
+
+def abstract_call(fn, *args):
+    """The jaxpr of fn on abstract arrays (modules included) and its output shapes."""
+    dynamic, static = eqx.partition(args, lambda a: isinstance(a, jax.ShapeDtypeStruct))
+    return jax.make_jaxpr(lambda d: fn(*eqx.combine(d, static)), return_shape=True)(
+        dynamic
+    )
+
+
+# every size, built abstractly (shapes only) from its config
+cfg = config.load("B")
+problems = subband_problems(cfg.n_sources, **cfg.problem)
+# the subband with the most sources sizes the slots
+problem = max(problems.values(), key=lambda p: p.n_sources)
+configs, flows = {}, {}
+for size in SIZES:
+    cfg = configs[size] = config.load(size)
+    build = lambda p: eqx.filter_eval_shape(
+        lambda: LisaFlow(
+            p,
+            **cfg.network,
+            dtype=jnp.bfloat16,
+            param_dtype=jnp.float32,
+            key=jr.key(cfg.seed),
         )
-        configs[band, size], problems[band] = cfg, problem
+    )
+    flows[size] = build(problem)
 
 numbers = {}
 for size in SIZES:
-    cfg = configs["full", size]
+    cfg = configs[size]
     d, h, n = (cfg.network[k] for k in ("hidden_dim", "num_heads", "num_blocks"))
-    backbone = count(flows["full", size].backbone)
-    # 16 D^2 per stream (data, sources, sinks, frame registers) per block, H query gains; the last block drops 10 D^2 of the data and of the sink stream
-    assert backbone == n * (64 * d**2 + h) - 20 * d**2, (size, backbone)
-    assert count(flows["narrow", size].backbone) == backbone, size
+    backbone = count(flows[size].backbone)
+    # 16 D^2 per stream (data, sources, sinks, frame registers) per block, H query gains
+    assert backbone == n * (64 * d**2 + h), (size, backbone)
     key = size.capitalize()
     numbers |= {
         f"Network{key}Width": f"{d}",
         f"Network{key}Heads": f"{h}",
         f"Network{key}Blocks": f"{n}",
         f"Network{key}Backbone": str(backbone),
-        f"Network{key}TotalNarrow": str(count(flows["narrow", size])),
-        f"Network{key}TotalFull": str(count(flows["full", size])),
+        f"Network{key}Total": str(count(flows[size])),
     }
-    print(
-        size,
-        d,
-        h,
-        n,
-        backbone,
-        count(flows["narrow", size]),
-        count(flows["full", size]),
-    )
 
-# what every size shares, read off full-B
-flow, cfg = flows["full", "B"], configs["full", "B"]
+# what every size shares, read off B
+flow, cfg = flows["B"], configs["B"]
 head_dims = {
     cfg.network["hidden_dim"] // cfg.network["num_heads"] for cfg in configs.values()
 }
 assert len(head_dims) == 1
 head_dim = head_dims.pop()
 assert len(flow.rope_periods) * 2 == head_dim
-rope_bins = [period * flow.t_obs for period in flow.rope_periods]
-assert math.isclose(rope_bins[0], 2.0) and math.isclose(rope_bins[-1], 2.0 * flow.window_bins)
-sinks, sources = flow.s_slot.shape[0], problems["full"].n_sources
+rope_bins = [period * problem.t_obs for period in flow.rope_periods]
+assert math.isclose(rope_bins[0], 2.0) and math.isclose(rope_bins[-1], 2.0 * network.WIDEST_WINDOW)
+sinks, sources = flow.sink_slot.shape[0], problem.n_sources
 assert flow.y_embed.in_features == 3 * flow.patch * 3
-assert flow.x_unembed.linear2.out_features == 2 * network.COORDS
+assert flow.x_unembed.linear2.out_features == network.COORDS
 assert flow.frame_unembed.out_features == 2 * network.COORDS
 assert flow.frame_slot.shape[0] == sources
 
 # the backbone's FF width, read off the built block
-expand = flow.backbone.last.mlp_x.linear2.weight.shape[1] // cfg.network["hidden_dim"]
+expand = flow.backbone.blocks.sources.mlp.linear2.weight.shape[-1] // cfg.network["hidden_dim"]
 
 # bf16 keeps nmant + 1 significant bits: rounding moves v by up to 2^-(nmant + 1) |v|, past one unit of whitened noise above 2^(nmant + 1)
 bf16_bits = jnp.finfo(jnp.bfloat16).nmant + 1
 
-# one encoding serves every draw of an observation in training, and every evaluation of a draw's path in sampling
-evals = 2 * cfg.ode_steps + 1
-prior = np.load(style.REPO / "reports/prior/f0-fdot-amplitude/data/full.npz")
-snr_top = float(np.quantile(prior["snr"], SNR_QUANTILE))
+catalogue = np.load(style.PAPER / "data/figures/catalogue.npz")
+snr_top = float(np.quantile(catalogue["snr"], SNR_QUANTILE))
 
 numbers |= {
     "NetworkHeadDim": f"{head_dim}",
+    "NetworkRopeWidest": f"{2 * network.WIDEST_WINDOW}",
+    "NetworkFreqPeriods": f"{len(flow.freq_periods)}",
     "NetworkRopePairs": f"{head_dim // 2}",
     "NetworkPatch": f"{flow.patch}",
     "NetworkTokenScalars": f"{3 * flow.patch * 3}",
     "NetworkAmplitudeScalars": f"{3 * flow.patch}",
     "NetworkPhaseScalars": f"{2 * 3 * flow.patch}",
     "NetworkSinksWord": WORDS[sinks],
-    "NetworkSourcesWord": WORDS[sources],
     "NetworkCoords": f"{network.COORDS}",
     "NetworkCoordsWord": WORDS[network.COORDS],
-    "NetworkHeadOutputs": f"{2 * network.COORDS}",
+    "NetworkHeadOutputs": f"{flow.x_unembed.linear2.out_features}",
+    "NetworkFrameOutputs": f"{flow.frame_unembed.out_features}",
     "NetworkExpand": f"{expand}",
     "NetworkHarmonics": f"{network.HARMONICS}",
     "NetworkHarmonicScalars": f"{4 * (network.HARMONICS - 1)}",
@@ -116,37 +132,56 @@ numbers |= {
     "NetworkSinusoidFreqs": f"{network.SINUSOID_FREQS}",
     "NetworkSinusoidDecades": f"{network.SINUSOID_DECADES:.0f}",
     "NetworkDraws": f"{cfg.draws}",
-    "NetworkSampleEvals": f"{evals}",
     "NetworkBfBits": f"{bf16_bits}",
     "NetworkBfUnity": f"{2**bf16_bits}",
     "NetworkSnrTop": f"{snr_top:.0f}",
     "NetworkSnrQuantile": f"{100 * SNR_QUANTILE:g}",
 }
-for band in BANDS:
-    key, problem, flow = band.capitalize(), problems[band], flows[band, "B"]
-    assert problem.window_bins % flow.patch == 0
-    numbers |= {
-        f"NetworkBins{key}": f"{problem.window_bins}",
-        f"NetworkTokens{key}": f"{problem.window_bins // flow.patch}",
-        f"NetworkFreqPeriods{key}": f"{len(flow.freq_periods)}",
-    }
-saved = [count(flows["full", s]) - count(flows["narrow", s]) for s in SIZES]
+
+# how a source meets the tokens and the rotation (reports/architecture)
+reports = style.REPO / "reports/architecture"
+rope = json.loads((reports / "frequency-rope/data/rope.json").read_text())["bands"]
+tokens = json.loads((reports / "data-tokens/data/tokens.json").read_text())["bands"]
+sigma_f = [band["fisher_stats"]["sigma"]["visible"]["q"][1] for band in rope.values()]
+half_widths = {band["kernel"]["hwhm"] for band in rope.values()}
+assert len(half_widths) == 1
 numbers |= {
-    "NetworkNarrowSavedMin": str(min(saved)),
-    "NetworkNarrowSavedMax": str(max(saved)),
+    "NetworkRopeHalfWidth": f"{half_widths.pop():.1f}",
+    "NetworkSigmaFMin": f"{min(sigma_f):.2f}",
+    "NetworkSigmaFMax": f"{max(sigma_f):.2f}",
 }
-# encode and decode matmul FLOPs and the cache of B, from the network-anatomy report
-rows = [json.loads(line) for line in (style.REPO / "reports/architecture/network-anatomy/data/anatomy.jsonl").read_text().splitlines()]
-for band in BANDS:
-    key, problem, flow = band.capitalize(), problems[band], flows[band, "B"]
-    row = next(r for r in rows if r["config"] == f"{band}-B")
-    assert (row["window_bins"], row["data_tokens"]) == (problem.window_bins, problem.window_bins // flow.patch), band
-    assert (row["hidden_dim"], row["num_blocks"]) == (configs[band, "B"].network["hidden_dim"], configs[band, "B"].network["num_blocks"]), band
-    encode, decode = (row["flops"]["matmul"][k] for k in ("encode", "decode"))
+for i, word in enumerate(("One", "Two", "Three", "Four", "Five"), 1):
+    summary = tokens[f"band{i}"]["summary"]
     numbers |= {
-        f"NetworkEncodeGflop{key}": f"{encode / 1e9:.2g}",
-        f"NetworkDecodeGflop{key}": f"{decode / 1e9:.2g}",
-        f"NetworkEncodeOverDecode{key}": f"{encode / decode:.0f}",
-        f"NetworkCacheMib{key}": f"{row['cache_bytes'] / 2**20:g}",
+        f"Network{word}Span": f"{summary['tokens99'][1]:.0f}",
+        f"Network{word}Own": f"{100 * summary['own_share'][1]:.0f}",
+    }
+
+# the data are processed once for all points of a window: a second point adds the source side alone
+sds = lambda *shape, dtype=jnp.float32: jax.ShapeDtypeStruct(shape, dtype)
+
+
+def window_flops(p, points: int) -> int:
+    over_points = lambda m, xt, t, y, f: jax.vmap(
+        lambda xt, t: m(p, xt, t, y, f), out_axes=(None, 0)
+    )(xt, t)
+    jaxpr, _ = abstract_call(
+        over_points,
+        flow,
+        sds(points, p.n_sources, network.COORDS),
+        sds(points, dtype=jnp.float64),
+        sds(p.window_bins, 6),
+        sds(dtype=jnp.float64),
+    )
+    return matmul_flops(jaxpr.jaxpr)
+
+
+for key, band in COST_BANDS.items():
+    one, two = (window_flops(problems[band], points) for points in (1, 2))
+    source_side, data_side = two - one, 2 * one - two
+    print(band, data_side, source_side)
+    numbers |= {
+        f"NetworkEncodeGflop{key}": f"{data_side / 1e9:.2g}",
+        f"NetworkDecodeGflop{key}": f"{source_side / 1e9:.2g}",
     }
 style.save_numbers("network", numbers)

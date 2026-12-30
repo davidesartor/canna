@@ -6,11 +6,12 @@
 This appendix specifies the network of \cref{sec:method-network} well enough to rebuild it: the
 forward pass in the order of the data flow, then the sizes. The network is a one-way multi-stream
 transformer, the \ac{mmdit} of \citet{esser2024scaling} with the adaptive-normalisation
-conditioning of \citet{peebles2023scalable}. An encoder runs the data tokens and one frame register
-per slot, conditioned on the window alone, and returns the frame of \cref{app:fm}, a mean and a log
-standard deviation per coordinate of each source slot. A decoder runs the source tokens and
+conditioning of \citet{peebles2023scalable}. Its data side runs the data tokens and one frame register
+per slot, conditioned on the window alone, and returns the frame of \cref{app:fm}, the centre and
+log half-width of the 10--90\% interval of each coordinate of each slot. Its source side runs the source tokens and
 \NetworkSinksWord{} sink tokens, conditioned on the flow time and the window, and returns the mean
-and log standard deviation of the endpoint $Z_1$ in that frame. \Cref{fig:network-architecture}
+of the flow's direction $U$ in that frame (\cref{eq:fm-velocity}). One network, with one set of
+weights, serves every subband. \Cref{fig:network-architecture}
 shows the layout, \cref{tab:network-embeddings} what each token is built from and
 \cref{tab:network-sizes} the sizes.
 
@@ -20,7 +21,8 @@ W_2\bigl(a\odot\mathrm{SiLU}(g)\bigr)$ with $[a;g] = W_1h$. A scalar $\xi$ enter
 $E(\xi) = \bigl[\cos(2\pi\xi/P_k);\ \sin(2\pi\xi/P_k)\bigr]_k$ over a set of periods $P_k$,
 followed by an $\mathrm{FF}$. The absolute frequencies of the data tokens, the sources and the
 window share one set of periods in hertz, octaves $P_k = 2^kP_0$ from $P_0 =
-\NetworkFreqFinest{}$ of a bin ($1/\Tobs$) up to past twice the top bin of the band. The fine
+\NetworkFreqFinest{}$ of a bin ($1/\Tobs$) up to past twice the top of the measured band,
+the same \NetworkFreqPeriods{} periods for every subband. The fine
 periods give the sub-bin resolution that posteriors this narrow require. The turns $\xi/P_k$ are
 reduced modulo one in float64 before the cast, so that even the finest period keeps its phase.
 Every embedding runs in float32, whatever the precision of the backbone
@@ -29,8 +31,8 @@ Every embedding runs in float32, whatever the precision of the backbone
 \begin{table*}[t]
   \centering
   \caption{What each token is built from. Frequencies use sinusoids with periods octave-spaced in
-  hertz from \NetworkFreqFinest{} of a bin up to past twice the top bin of the band (period counts
-  for the narrow and the full band).}
+  hertz from \NetworkFreqFinest{} of a bin up to past twice the top of the measured band, the same for
+  every subband.}
   \label{tab:network-embeddings}
   \small
   \begin{tabular}{@{}lll@{}}
@@ -39,21 +41,22 @@ Every embedding runs in float32, whatever the precision of the backbone
     \midrule
     \multicolumn{3}{@{}l}{\emph{data token}} \\
     amplitudes and phase parts & linear & \NetworkTokenScalars{} numbers \\
-    lowest and highest frequency & sinusoidal, $\mathrm{FF}_y$ & \NetworkFreqPeriodsNarrow{} / \NetworkFreqPeriodsFull{} periods each \\
+    lowest and highest frequency & sinusoidal, $\mathrm{FF}_y$ & \NetworkFreqPeriods{} periods each \\
     \midrule
     \multicolumn{3}{@{}l}{\emph{frame register}} \\
-    slot & learned & one vector per slot, plus $\nu_f$ \\
+    slot & learned & one vector per \ac{snr} rank, plus $\nu_f$ \\
     \midrule
     \multicolumn{3}{@{}l}{\emph{source token}} \\
-    $Z$, $X$, harmonics, $\mu$, $\log\sigma$ & linear & \NetworkSourceScalars{} numbers \\
-    $f_0$ & sinusoidal, $\mathrm{FF}_{f_0}$ & \NetworkFreqPeriodsNarrow{} / \NetworkFreqPeriodsFull{} periods \\
+    $X_s$, $\hat x$, harmonics of $\hat x$ & linear & \NetworkSourceScalars{} numbers \\
+    $f_0$ of $\hat x$ & sinusoidal, $\mathrm{FF}_{f_0}$ & \NetworkFreqPeriods{} periods \\
+    slot & learned & the vector of the slot's register \\
     \midrule
     \multicolumn{3}{@{}l}{\emph{sink token}} \\
     sink index & learned & one vector per sink, plus $\nu$ \\
     \midrule
     \multicolumn{3}{@{}l}{\emph{conditioning}} \\
-    $t$, $\log_{10}(1-t)$ & sinusoidal, $\mathrm{FF}_\nu$ & \NetworkSinusoidFreqs{} over \NetworkSinusoidDecades{} decades each \\
-    lowest and highest $f_0$ of the window & sinusoidal, $\mathrm{FF}_f$ & \NetworkFreqPeriodsNarrow{} / \NetworkFreqPeriodsFull{} periods each \\
+    $s$, $\log_{10}(1-s)$ & sinusoidal, $\mathrm{FF}_\nu$ & \NetworkSinusoidFreqs{} over \NetworkSinusoidDecades{} decades each \\
+    lowest and highest $f_0$ of the window & sinusoidal, $\mathrm{FF}_f$ & \NetworkFreqPeriods{} periods each \\
     \bottomrule
   \end{tabular}
 \end{table*}
@@ -70,9 +73,10 @@ T\}$. Under noise alone its real and imaginary parts have unit variance, and a s
 signal $\hat h$ has $\sum_{k,c}|\hat h_{k,c}|^2 = \snr^2$ (\cref{eq:inner}).
 
 \paragraph{Short-time spectra.}
-The window is cut into bands of $Q=\NetworkPatch{}$ consecutive bins, one token each:
-\NetworkTokensNarrow{} tokens on the narrow band ($K=\NetworkBinsNarrow{}$) and
-\NetworkTokensFull{} on the full band ($K=\NetworkBinsFull{}$). An orthonormal inverse discrete
+The window is cut into bands of $Q=\NetworkPatch{}$ consecutive bins, one token each,
+from \BandOneTokens{} tokens in subband 1 ($K=\BandOneWindow{}$) to \BandFiveTokens{} in subband 5
+($K=\BandFiveWindow{}$), and \BandTwoTokens{}, \BandThreeTokens{} and \BandFourTokens{} in the three
+core subbands. An orthonormal inverse discrete
 Fourier transform over each band turns its spectrum into $Q$ time samples of the band's signal, per
 channel,
 \begin{equation}
@@ -89,7 +93,7 @@ modulation that carry its sky position a slow evolution in time.
 \paragraph{Compression.}
 The transform is unitary, so a source's samples carry the same $\snr^2$ as its bins, and a single
 sample of its signal has $|\check h| \le \snr$, which reaches \NetworkSnrTop{} at the prior's
-\qty{\NetworkSnrQuantile}{\percent} quantile in the full band (\cref{app:priors}), against
+\qty{\NetworkSnrQuantile}{\percent} quantile over the whole band (\cref{app:priors}), against
 unit-variance noise. Each complex sample therefore enters as its compressed amplitude
 $\operatorname{asinh}|\check y|$, linear in the noise and logarithmic for loud signals, and its
 gated phase $\check y/\sqrt{1+|\check y|^2}$, which is $\check y$ in the noise and a unit phasor
@@ -110,15 +114,16 @@ highest bin, $(k_0 + nQ)/\Tobs$ and $(k_0 + nQ + Q - 1)/\Tobs$, through $\mathrm
 The $S$ frame registers are tokens that run beside the data tokens in every block, one per source
 slot, each a learned slot embedding plus $\nu_f$. They attend to the data and to each other, and
 the data attend to them; they are registers in the sense of \citet{darcet2024vision}, tokens that
-hold global state, here one per source. The slots are the sources in order of $f_0$
-(\cref{app:chart-slots}), so register $k$ learns to frame the $k$-th lowest source.
+hold global state, here one per source. The slots are the sources in order of
+\ac{snr} (\cref{app:chart-slots}), so register $k$ learns to frame the $k$-th loudest source.
 
 After the last block, a final layer normalisation with a shift, scale and gate from $\nu_f$ and a
-linear map $\R^D\to\R^{\NetworkHeadOutputs{}}$ without bias give each slot the shift and log scale
+linear map $\R^D\to\R^{\NetworkFrameOutputs{}}$ without bias give each slot the shift and log scale
 $(\delta_\mu,\delta_s)$ of its frame, per coordinate (\cref{eq:fm-frame}). The modulation and the
-gate are zero-initialised, so a fresh network's frame is the prior's moments. The frame costs almost
+gate are zero-initialised, so a fresh network's frame is the 10--90\% interval of a Gaussian with the prior's
+moments. The frame costs almost
 nothing: the registers add $S$ tokens to the data tokens, and the head is a small part of the
-encoder.
+network.
 
 % ---------------------------------------------------------------------------------------
 \subsection{Source Tokens and Sinks}
@@ -126,25 +131,31 @@ encoder.
 
 Each source token carries \NetworkSourceScalars{} scalars, mapped linearly to $\R^D$:
 \begin{itemize}
-  \item its \NetworkCoordsWord{} coordinates in the frame, $Z$, and in the chart, $X = \mu +
-  \sigma Z$ (\cref{app:chart});
-  \item the higher harmonics of its two helicity amplitudes in $X$, $r\cos k\phi$ and $r\sin
+  \item its \NetworkCoordsWord{} coordinates on the path, $X_s$ (\cref{eq:fm-path});
+  \item a denoised guess of the source,
+  \begin{equation}
+    \hat x = \frac{s\,X_s}{s^2+(1-s)^2},
+    \label{eq:network-guess}
+  \end{equation}
+  the mean of $X_1$ given $X_s$ if $X_1$ were a standard normal: it is zero at the base and becomes the
+  source at the end of the path;
+  \item the higher harmonics of the guess's two helicity amplitudes, $r\cos k\phi$ and $r\sin
   k\phi$ for $k=2,\dots,\NetworkHarmonics{}$, with $(r,\phi)$ the polar form of each helicity pair
   (\NetworkHarmonicScalars{} scalars), which give the network functions of the phases that vanish
-  with the amplitude;
-  \item its slot's frame, $\mu$ and $\log\sigma$, through a stop-gradient, so that the flow cannot
-  train the frame (\cref{app:fm-frame}).
+  with the amplitude.
 \end{itemize}
-To these the token adds a sinusoidal embedding of its absolute frequency $f_0$, obtained from $x_f$
-through the inverse chart in float64 before any cast. A source token carries no label of its slot:
-it reads its frame through $\mu$ and $\log\sigma$ and its slot's keys and values in the cache, and
+To these the token adds a sinusoidal embedding of the guess's absolute frequency $f_0$, obtained from
+$\hat x_f$ through the inverse chart in float64 before any cast, and the learned vector of its slot,
+which it shares with the slot's register. That vector is the only thing that tells the slots apart:
 every map applied to a source token is shared across sources, as in set transformers
-\citep{zaheer2017deep,lee2019set}.
+\citep{zaheer2017deep,lee2019set}, and a subband with fewer slots uses the first $S$ vectors. The frame
+$(\mu,\sigma)$ is not an input. It scales the target only (\cref{app:fm-frame}), and a source learns
+where its slot's posterior lies from the keys and values of the data and the registers.
 
 The \NetworkSinksWord{} sink tokens, each a learned embedding plus $\nu$, join the source stream
 with their own maps. They give the sources' attention somewhere to go other than the data, and since
 they start from $\nu$ they can carry per-draw state \citep{xiao2024efficient,darcet2024vision}.
-They are neither cached nor read out.
+They are not read out.
 
 % ---------------------------------------------------------------------------------------
 \subsection{One-Way Blocks}
@@ -161,36 +172,34 @@ $(\beta^\ell,\gamma^\ell,\varpi^\ell)$, so that every residual branch starts as 
   [q^\ell; k^\ell; v^\ell] = \bigl[W^\ell_{q}u^\ell; W^\ell_{k}u^\ell; W^\ell_{v}u^\ell\bigr], \nonumber\\
   [o^y; o^r] &= \mathrm{Attn}\bigl([q^y; q^r];\ [k^y; k^r], [v^y; v^r]\bigr),\nonumber\\
   [o^x; o^s] &= \mathrm{Attn}\bigl([q^x; q^s];\ [k^x; k^s; k^y; k^r], [v^x; v^s; v^y; v^r]\bigr), \nonumber\\
-  h^\ell &\leftarrow h^\ell + \varpi^\ell\odot W^\ell_{o}\,o^\ell, \nonumber\\
-  h^\ell &\leftarrow h^\ell + \varpi'^\ell\odot\mathrm{FF}^\ell\bigl(\mathrm{LN}(h^\ell)\odot(1+\gamma'^\ell) + \beta'^\ell\bigr),
+  h^\ell &\leftarrow h^\ell + \tfrac{N_0}{N}\,\varpi^\ell\odot W^\ell_{o}\,o^\ell, \nonumber\\
+  h^\ell &\leftarrow h^\ell + \tfrac{N_0}{N}\,\varpi'^\ell\odot\mathrm{FF}^\ell\bigl(\mathrm{LN}(h^\ell)\odot(1+\gamma'^\ell) + \beta'^\ell\bigr),
   \label{eq:network-block}
 \end{align}
 with a second shift, scale and gate for the feed-forward branch, $\mathrm{LN}$ a layer
 normalisation without learned affine parameters, and feed-forward hidden width $\NetworkExpand{}D$.
+The factor $N_0/N$, with $N_0=\NetworkXsBlocks{}$ the blocks of size XS, keeps the sum of the blocks'
+learned updates from growing with the depth (\cref{app:training-optimiser}).
 Each stream has its own maps and there are no biases inside the blocks. The query, key and value
 maps are separate matrices, so that the optimiser orthogonalises each on its own
-(\cref{app:training-optimiser}). Activations are rematerialised in the backward pass
-\citep{chen2016training}.
+(\cref{app:training-optimiser}). The backward pass recomputes each block from its input
+tokens, the only activations kept \citep{chen2016training}.
 
-\paragraph{Cache.}
-The data and the registers never read the sources, the sinks or $t$, so their keys and values in
-every block and the registers' outputs depend on $(y,\fw)$ alone. One encoding of an observation
-therefore gives its frame and serves all \NetworkDraws{} base draws that share it in training, and
-in sampling all \rev{$2K_t=\FlowMatchingEvaluations{}$} evaluations along every draw's path (\cref{app:fm-sampling}).
-In size B, encoding a full-band window takes \NetworkEncodeGflopFull{} GFLOP of matrix products,
-\NetworkEncodeOverDecodeFull{} times one evaluation on the cache (\NetworkDecodeGflopFull{} GFLOP),
-and the cache holds \qty{\NetworkCacheMibFull}{\mebi\byte} in bfloat16; a narrow window takes
-\NetworkEncodeGflopNarrow{} and \NetworkDecodeGflopNarrow{} GFLOP, with
-\qty{\NetworkCacheMibNarrow}{\mebi\byte} of cache. The last block's data and sink outputs reach
-nothing, so it omits their output projections, feed-forward modulations and feed-forward maps; its
-register outputs feed the frame head.
+\paragraph{One data side for all draws.}
+The data and the registers never read the sources, the sinks or $s$, so their keys and values in
+every block and the registers' outputs depend on $(y,\fw)$ alone. One pass of the data side
+therefore gives an observation's frame and serves all \NetworkDraws{} base draws that share it in
+training, and in sampling every draw evaluated together (\cref{app:fm-sampling}).
+In size B, the data side of a window takes \NetworkEncodeGflopTwo{} GFLOP of matrix products in subband 2
+and \NetworkEncodeGflopFour{} in subband 4, and the source side \NetworkDecodeGflopTwo{} and
+\NetworkDecodeGflopFour{} per draw and evaluation. Nothing reads the last block's data and sink outputs, so its
+updates of those two streams receive no gradient; its register outputs feed the frame head.
 
 \paragraph{Attention.}
 Attention has $H$ heads of dimension \NetworkHeadDim{}. Queries and keys are normalised by their
 \ac{rms} per head, and the queries carry a learned per-head gain initialised to one
 \citep{henry2020query,dehghani2023scaling}. The source and sink queries take one softmax over their
-own keys and the cached keys, computed in parts that are never concatenated in memory, since
-concatenation would copy the shared cache once per draw.
+own keys and those of the data side.
 
 % ---------------------------------------------------------------------------------------
 \subsection{Conditioning}
@@ -201,14 +210,14 @@ The data stream, the registers and the frame head are conditioned on the window 
   \nu_f = \mathrm{FF}_f\bigl(\bigl[E(f_{\rm lo});\ E(f_{\rm hi})\bigr]\bigr),
 \end{equation}
 with $f_{\rm lo}$ and $f_{\rm hi}$ in hertz the lowest and highest $f_0$ a source of the window can
-have, the prior's range cut to the window less its guard bands (\cref{app:forward-model}). The
-source stream, the sinks and the endpoint head are conditioned on
+have, the window's interior (\cref{app:forward-model}). The
+source stream, the sinks and the flow head are conditioned on
 \begin{equation}
-  \nu = \mathrm{FF}_\nu\Bigl(\bigl[E(t);\ E\bigl(\max(\log_{10}(1-t), -\NetworkTimeDecades{}) +
+  \nu = \mathrm{FF}_\nu\Bigl(\bigl[E(s);\ E\bigl(\max(\log_{10}(1-s), -\NetworkTimeDecades{}) +
   \NetworkTimeDecades{}\bigr)\bigr]\Bigr) + \nu_f,
   \label{eq:network-c}
 \end{equation}
-where $t$ is the path position $s$ of \cref{app:fm} and each time scalar's periods are geometric
+where $s$ is the path time of \cref{app:fm} and each time scalar's periods are geometric
 down from twice its span. The second input resolves the last decades of the path, where the fine
 structure of a posterior forms (\cref{app:fm-sensitivity}).
 
@@ -218,58 +227,62 @@ structure of a posterior forms (\cref{app:fm-sensitivity}).
 
 The keys, queries and values of the data and source tokens are rotated by frequency
 \citep{su2024roformer,miyato2024gta}: each of the \NetworkRopePairs{} pairs of a head's dimensions
-turns by $2\pi f/P_j$, with periods $P_j = 2K^{j/(\NetworkRopePairs{}-1)}/T$ geometric from 2 bins
-to twice the window. A score then depends on how far apart its two tokens are in frequency, and the
+turns by $2\pi f/P_j$, with periods geometric from 2 bins to \NetworkRopeWidest{}, twice the widest
+window, in every subband. A score then depends on how far apart its two tokens are in frequency, and the
 weighted sum of rotated values is turned back by the query's own angle, so that a value also
 arrives relative to its query. A data token's position $f$ is its centre frequency and a source's
-its $f_0$, absolute in hertz, with the turns $f/P_j$ reduced modulo one in float64 before the cast.
+the $f_0$ of its guess $\hat x$, absolute in hertz, with the turns $f/P_j$ reduced modulo one in float64 before the cast.
 A source thus finds the data tokens near its own $f_0$ by relative distance, instead of learning
 where each absolute position sits, and attends to the other sources by their distance in bins.
 Many of the periods are shorter than a token, so the rotation also resolves frequency inside a
-patch. The registers and the sinks carry no position: their keys and values are not rotated, and
+patch. The rotation's kernel, the mean of $\cos(2\pi\,\Delta f/P_j)$ over the pairs, falls to half at
+\NetworkRopeHalfWidth{} bins, while the $f_0$ of a visible source is known to a median of
+\NetworkSigmaFMin{} to \NetworkSigmaFMax{} bins, the Fisher estimate in the five subbands. Detail this fine
+reaches the source token through the sinusoids of $\hat x$'s own $f_0$ (\cref{tab:network-embeddings}), whose shortest period is
+\NetworkFreqFinest{} of a bin. One source is also
+spread over several tokens: in the median, \qty{99}{\percent} of its $\snr^2$ takes \NetworkOneSpan, \NetworkTwoSpan,
+\NetworkThreeSpan, \NetworkFourSpan{} and \NetworkFiveSpan{} tokens in subbands 1 to 5, and the token that holds
+$f_0$ has \NetworkOneOwn, \NetworkTwoOwn, \NetworkThreeOwn, \NetworkFourOwn{} and
+\qty{\NetworkFiveOwn}{\percent} of it. The registers and the sinks carry no position: their keys and values are not rotated, and
 their outputs are not turned back.
 
 % ---------------------------------------------------------------------------------------
-\subsection{Endpoint Head}
+\subsection{Flow Head}
 \label{app:network-head}
 
 The source tokens pass through a final layer normalisation with a shift and scale from $\nu$ and an
 $\mathrm{FF}:\R^D\to\R^{\NetworkHeadOutputs{}}$ with hidden width $D$, shared over sources. It gives
-each of the \NetworkCoords{} coordinates the mean $\hat Z_1$ and the log standard deviation
-$\log\tau$ of the endpoint in the frame (\cref{app:fm-loss}). With the frame head, these are the
-network's only outputs.
+the mean $m$ of the direction $U$ in each of the \NetworkCoords{} coordinates (\cref{app:fm-loss}).
+Its last layer starts at zero, so an untrained network returns $m=0$, the exact mean when the
+posterior is the frame's own normal. With the frame head, these are the network's only outputs.
 
 % ---------------------------------------------------------------------------------------
 \subsection{Sizes and Precision}
 \label{app:network-sizes}
 
 \Cref{tab:network-sizes} gives the five sizes, all with heads of dimension \NetworkHeadDim{}. The
-two bands differ only in the number of data tokens, which adds no parameters, and in the number of
-periods of the two absolute-frequency embeddings, which makes the narrow-band totals
-\numrange{\NetworkNarrowSavedMin}{\NetworkNarrowSavedMax} parameters lower. Each block has $64D^2 +
+subbands differ only in the number of data tokens, which adds no parameters. Each block has $64D^2 +
 H$ parameters: each of the four streams has $6D^2$ in its modulations, $4D^2$ in its attention maps
-and $6D^2$ in its feed-forward maps, and the queries carry $H$ gains. The last block lacks the
-$20D^2$ of the data and sink streams' unused output projections, modulations and feed-forward maps,
-so the backbone has $N(64D^2 + H) - 20D^2$ parameters.
+and $6D^2$ in its feed-forward maps, and the queries carry $H$ gains. The backbone
+therefore has $N(64D^2 + H)$ parameters.
 
 \begin{table}[t]
-\caption{Network sizes. Backbone parameters are $N(64D^2 + H) - 20D^2$; the embeddings, the
-conditioning maps and the two heads add the rest. The source stream has \NetworkSourcesWord{}
-source and \NetworkSinksWord{} sink tokens and the encoder \NetworkSourcesWord{} frame registers on
-both bands; the data stream has \NetworkTokensNarrow{} tokens on the narrow band and
-\NetworkTokensFull{} on the full band.}
+\caption{Network sizes. Backbone parameters are $N(64D^2 + H)$; the embeddings, the
+conditioning maps and the two heads add the rest. The source stream has $S$
+source and \NetworkSinksWord{} sink tokens and the data side $S$ frame registers;
+the data stream has \BandOneTokens{} to \BandFiveTokens{} tokens, by subband.}
 \label{tab:network-sizes}
 \centering
 \small
-\begin{tabular}{@{}lrrrrrr@{}}
+\begin{tabular}{@{}lrrrrr@{}}
 \toprule
-size & width $D$ & heads $H$ & blocks $N$ & backbone & total (narrow) & total (full) \\
+size & width $D$ & heads $H$ & blocks $N$ & backbone & total \\
 \midrule
-XS & \NetworkXsWidth{} & \NetworkXsHeads{} & \NetworkXsBlocks{} & \num{\NetworkXsBackbone} & \num{\NetworkXsTotalNarrow} & \num{\NetworkXsTotalFull} \\
-S  & \NetworkSWidth{}  & \NetworkSHeads{}  & \NetworkSBlocks{}  & \num{\NetworkSBackbone}  & \num{\NetworkSTotalNarrow}  & \num{\NetworkSTotalFull} \\
-B  & \NetworkBWidth{}  & \NetworkBHeads{}  & \NetworkBBlocks{}  & \num{\NetworkBBackbone}  & \num{\NetworkBTotalNarrow}  & \num{\NetworkBTotalFull} \\
-L  & \NetworkLWidth{}  & \NetworkLHeads{}  & \NetworkLBlocks{}  & \num{\NetworkLBackbone}  & \num{\NetworkLTotalNarrow}  & \num{\NetworkLTotalFull} \\
-XL & \NetworkXlWidth{} & \NetworkXlHeads{} & \NetworkXlBlocks{} & \num{\NetworkXlBackbone} & \num{\NetworkXlTotalNarrow} & \num{\NetworkXlTotalFull} \\
+XS & \NetworkXsWidth{} & \NetworkXsHeads{} & \NetworkXsBlocks{} & \num{\NetworkXsBackbone} & \num{\NetworkXsTotal} \\
+S  & \NetworkSWidth{}  & \NetworkSHeads{}  & \NetworkSBlocks{}  & \num{\NetworkSBackbone}  & \num{\NetworkSTotal} \\
+B  & \NetworkBWidth{}  & \NetworkBHeads{}  & \NetworkBBlocks{}  & \num{\NetworkBBackbone}  & \num{\NetworkBTotal} \\
+L  & \NetworkLWidth{}  & \NetworkLHeads{}  & \NetworkLBlocks{}  & \num{\NetworkLBackbone}  & \num{\NetworkLTotal} \\
+XL & \NetworkXlWidth{} & \NetworkXlHeads{} & \NetworkXlBlocks{} & \num{\NetworkXlBackbone} & \num{\NetworkXlTotal} \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -277,19 +290,20 @@ XL & \NetworkXlWidth{} & \NetworkXlHeads{} & \NetworkXlBlocks{} & \num{\NetworkX
 \paragraph{Precision.}
 Parameters are kept in float32. One setting chooses what runs in bfloat16
 \citep{micikevicius2018mixed,kalamkar2019study}: the whole backbone, forward and backward (the
-default), only the attention scores and weighted sums, or nothing. In every mode the embeddings, the
+default), or nothing. In both modes the embeddings, the
 conditioning maps and the two heads run in float32, and every softmax is taken in float32. The
 embeddings stay in float32 because bfloat16 keeps \NetworkBfBits{} significant bits: rounding a
 whitened value above \NetworkBfUnity{} can move it by a unit of noise, and the loudest samples reach
 \NetworkSnrTop{}. In bfloat16 on Ampere or newer GPUs the data stream's self-attention runs as a
 fused flash-attention kernel \citep{dao2022flashattention}.
 
-Evaluating the trained models with a float32 backbone \rev{changes them little against their gap to the
+Evaluating the trained models of the earlier configuration (\cref{app:earlier}) with a float32
+backbone changes them little against their gap to the
 chains. In the separate re-evaluation of \cref{app:results-mcmc}, whose bfloat16 values differ from those of
-\cref{tab:results-widths},} the median $f_0$ width
+\cref{tab:results-widths}, the median $f_0$ width
 relative to the joint chains' at $\snr=15$--40 goes from \ResultsNarrowFourFpBfMid{} to
 \ResultsNarrowFourFpThirtyTwoMid{} (narrow band, $S=4$) and from \ResultsFullEightFpBfMid{} to
 \ResultsFullEightFpThirtyTwoMid{} (full band, $S=8$), and on loud full-band sources below
 \qty{10}{\milli\hertz} from \ResultsFullEightFpBfLoud{} to \ResultsFullEightFpThirtyTwoLoud. The
-bfloat16 backbone is therefore not what keeps the loud sources wide\rev{, though at $\snr=15$--40 on the full band it
-accounts for about a sixth of the width}.
+bfloat16 backbone is therefore not what kept those loud sources wide, though at $\snr=15$--40 on the full band it
+accounted for about a sixth of the width.

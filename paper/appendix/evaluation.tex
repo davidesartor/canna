@@ -2,13 +2,15 @@
 \section{Evaluation Protocol and Metrics}
 \label{app:evaluation}
 
-This appendix defines how the flows of \cref{app:results} are judged, in support of \cref{sec:validation}. The
-\emph{reference pass} compares the flow with joint \ac{mcmc} chains (\cref{app:mcmc}) on fixed windows and uses the
-truth to pair draws with sources, so it is descriptive. The \emph{validation pass} never sees the truth or a chain: it
+This appendix defines how a trained flow is judged, in support of \cref{sec:validation}, one subband at a time. The
+\emph{reference pass} reads widths and coverage on fixed windows whose truth is known, against \ac{mcmc} chains where
+those exist (\cref{app:mcmc}), so it is descriptive. The \emph{validation pass} never sees the truth or a chain: it
 ranks the truth among the draws on windows simulated from the prior, and is the only test of calibration
 (\cref{tab:evaluation-passes}). We show on
 posteriors with known errors that its tests detect what they should (\cref{app:evaluation-sensitivity}), then give the
-sampler settings and out-of-distribution checks.
+sampler settings and out-of-distribution checks. The checks of
+\cref{app:evaluation-sensitivity,app:evaluation-sampler} were run on the earlier configuration of \cref{app:earlier},
+and \cref{app:evaluation-earlier} says where its protocol differed.
 
 \begin{table}[h]
   \centering
@@ -19,11 +21,10 @@ sampler settings and out-of-distribution checks.
     \toprule
     Pass & Windows & Draws & Shows \\
     \midrule
-    Reference, eval windows & \EvaluationInjections{} fixed windows, log-uniform over the band
-         & \EvaluationPosterior & corner plots; width ratios and shapes against the chains \\
-    Reference, scorecard & the eval windows plus \EvaluationRandom{} prior windows (\EvaluationWindows{} in all)
-         & \EvaluationDraws & widths, detection and coverage per \acs{snr} band, with the truth \\
-    Validation & \EvaluationValidation{} prior windows from a separate key
+    Reference & \EvaluationInjections{} fixed windows per subband, spread as in training
+         & \EvaluationPosterior & widths, detection and coverage per \acs{snr} band, with the truth; corner plots; widths and
+         shapes against chains \\
+    Validation & \EvaluationValidation{} prior windows per subband, from a separate key
          & \EvaluationValidationDraws & rank tests; never sees the truth \\
     \bottomrule
   \end{tabular}
@@ -34,41 +35,37 @@ sampler settings and out-of-distribution checks.
 
 \paragraph{Eval windows.}
 \label{app:evaluation-injections}
-The eval windows sit at \EvaluationInjections{} centre frequencies $\fw$, one log-uniform draw in each of
-\EvaluationInjections{} equal bins of $\log f_0$, empty windows included. Each holds one prior draw of the run's $S$
-sources (\cref{app:priors}), ordered by $f_0$, with window \acp{snr}
-\rev{from 1.2 to 98 in the narrow band and from 0 to 380 in the full band, rising with $S$ (median 8.6 to 20 and
-6.8 to 12)}. Windows and noise are fixed by the seed and band, so every checkpoint, run and chain sees the same data; as a
+The eval windows sit at \EvaluationInjections{} centre frequencies $\fw$, in each
+subband, one draw in each of \EvaluationInjections{} equal shares of the training distribution of centres
+(\cref{app:priors-window}), empty windows included. Each
+holds a full scene drawn as in training (\cref{app:priors-training}): the catalogue's sources that reach the window and
+the faint galaxy, of which the $S$ loudest are to be inferred. Windows and noise are fixed by the seed and the subband, so every checkpoint, run and chain sees the same data; as a
 conditional sample they are never used for calibration.
 
-\paragraph{Relabelling draws to the truth.}
-\label{app:evaluation-matching}
-The flow's draws list their sources in order of $f_0$ (\cref{app:chart-slots}), which breaks label switching
-\citep{stephens2000dealing,jasra2005markov,buscicchio2019label} only where the frequencies are resolved. For display
-and for the reference pass each draw $\theta_{1:S}$ is relabelled to the truth $\theta^\star_{1:S}$ by
-\begin{gather}
-  \hat\sigma = \operatorname*{arg\,min}_{\sigma\in\mathfrak S_S}
-  \sum_{s=1}^{S}\bigl\|\mathbf m(\theta_{\sigma(s)}) - \mathbf m(\theta^\star_s)\bigr\|^2,
-  \label{eq:evaluation-matching}\\
-  \mathbf m(\theta) = \Bigl(\frac{f_0}{f_+ - f_-},\ \log_{10}\Amp,\ \hat n(\alpha,\delta)\Bigr),
-  \nonumber
-\end{gather}
-found over the \rev{$S!$ permutations of the sources ($\EvaluationPermutations$ for $S=4$)}, with $(f_-, f_+)$ the window's range of $f_0$
-(\cref{eq:forward-model-window-interior}) and $\hat n$ the unit sky vector. The orientation angles are left out, since
-their symmetries (\cref{eq:psi-phi-symmetry}) make the cost multimodal. Because the truth is used, a posterior too wide
-to separate two sources is sorted back onto them and looks better than it is.
+\paragraph{Slots.}
+\label{app:evaluation-slots}
+Slot $k$ of a draw is compared with slot $k$ of the truth. The truth is in order of $\tilde\snr$, the \ac{snr} over the
+instrument and the unresolved sources (\cref{eq:chart-ranking}), as the training labels are. The flow learned the
+posterior of the slots under that order, so its draws are taken as they come: they do not hold the unresolved sources the
+order depends on, and are never sorted. The truth does not enter the assignment, so an exact posterior passes. The draws
+of a chain have no slots and are sorted by $\tilde\snr$, which each draw determines where the chain samples
+every source that matters in the window. Where two sources have nearly the same $\tilde\snr$, either can hold the lower
+slot: this label switching
+\citep{stephens2000dealing,jasra2005markov,buscicchio2019label} is part of the marginal of a slot, which then has a mode
+at each source, and it widens the slot's $f_0$. The scorecard below reads such a slot as not found, though both sources
+may be well measured.
 
 \paragraph{Scorecard.}
 \label{app:evaluation-scorecard}
-Each source of the scorecard windows (\EvaluationWindowSources{} sources) gets the quantities of
-\cref{tab:evaluation-scorecard} after relabelling, with $f_0$ in bins of $1/\Tobs$, grouped by true \ac{snr} in bands
+Each of the $S$ slots of every eval window gets the quantities of
+\cref{tab:evaluation-scorecard}, with $f_0$ in bins of $1/\Tobs$, grouped by the true $\tilde\snr$ in bands
 $<\EvaluationBandOne$, \EvaluationBandOne--\EvaluationBandTwo, \EvaluationBandTwo--\EvaluationBandThree{} and
 $\ge\EvaluationBandThree$, since the ideal width (below) runs from \EvaluationIdealLo{} to \num{\EvaluationIdealHi}
 bins over the visible sources.
 
 \begin{table}[h]
   \centering
-  \caption{Reference-pass quantities per source, on the relabelled draws.}
+  \caption{Reference-pass quantities per slot.}
   \label{tab:evaluation-scorecard}
   \small
   \begin{tabular}{@{}l>{\raggedright\arraybackslash}p{0.5\textwidth}l@{}}
@@ -77,21 +74,20 @@ bins over the visible sources.
     \midrule
     Width $w$ & $1.4826\,\MAD(f_0)$, with $\MAD$ the median absolute deviation: the standard deviation for a Gaussian, robust to stray draws
       & median over found \\
-    Width ratio & $w/w^\star$ (scorecard), $w$ over the chains' width (eval windows), with $w^\star$ of \cref{eq:evaluation-ideal-width}
+    Width ratio & $w/w^\star$, or $w$ over the chains' width where chains exist, with $w^\star$ of \cref{eq:evaluation-ideal-width}
       & median over found \\
     Found & $w <{}$ \rev{one bin}: the frequency is pinned to the bin spacing
       & fraction \\
-    Off-peak & an $f_0$ draw more than five chain widths and half a bin from the chains' median
-      & fraction of draws \\
     Offset & median of $f_0$ minus the truth & median over found \\
     Coverage & truth inside the central \qty{68}{\percent} and \qty{95}{\percent} intervals & mean \\
     \bottomrule
   \end{tabular}
 \end{table}
 
-Coverage and offset are not a calibration test, since they use the truth, and coverage is optimistic: a flow that returns the prior still puts the truth in its central \qty{68}{\percent}
-interval for a share \EvaluationMockPriorCover{} of the sources in the narrow band \rev{(\cref{tab:evaluation-mocks})} and \EvaluationMockPriorCoverFull{}
-in the full band \rev{(the same mock, run on the full band)}, and only its width shows the failure.
+Coverage and offset are not a calibration test, since they group the slots by the $\tilde\snr$ of the truth, and coverage
+alone says little: on the earlier configuration, a flow that returns the prior still puts the truth in its central \qty{68}{\percent}
+interval for a share \EvaluationMockPriorCover{} of the sources in the narrow band (\cref{tab:evaluation-mocks}) and \EvaluationMockPriorCoverFull{}
+in the full band (the same mock, run on the full band), and only its width shows the failure.
 
 \paragraph{The ideal width.}
 For a sinusoid of \ac{snr} $\snr$ observed for $\Tobs$ in stationary noise, with the time origin at the centre, the
@@ -101,15 +97,17 @@ $\Gamma_{\phi\phi} = \snr^2$, and the frequency width is
   w^\star = \frac{\sqrt{12}}{2\pi\,\snr\,\Tobs}\,\Tobs = \frac{\sqrt3}{\pi\,\snr}\bins.
   \label{eq:evaluation-ideal-width}
 \end{equation}
-This is a scale, not a bound: other correlations widen the real width. Since $f_0$ is the frequency at the start of the observation (\cref{app:forward-model}), a measured chirp
-widens it by a factor of \EvaluationStartFactor{} over the centred one, so a full-band ratio above one is not by itself a
+The scorecard takes $\tilde\snr$ for $\snr$, so the unresolved sources count as noise here too. This is a scale, not a bound: other correlations widen the real width. Since $f_0$ is the frequency at the start of the observation (\cref{app:forward-model}), a measured chirp
+widens it by a factor of \EvaluationStartFactor{} over the centred one, so a ratio above one at high frequency is not by itself a
 failure. Ratios against the chains are the comparison that counts.
 
 \paragraph{Widths and shapes against the chains.}
 \label{app:evaluation-mcmc}
 Chain and flow draws are compared with $(\psi,\phi_0)$ folded onto the copy nearest the truth, and orientation through
-the phases $\phi_0 \pm 2\psi$, since $\phi_0$ alone inherits the spread of $\psi$. Widths are $1.4826\,\MAD$ per parameter, flow over chain, against
-the joint chains of every eval window. The chains are an evaluation reference only.
+the phases $\phi_0 \pm 2\psi$, since $\phi_0$ alone inherits the spread of $\psi$. Widths are $1.4826\,\MAD$ per parameter, flow over chain.
+A chain must sum over the same unresolved sources as the flow, so a like-for-like reference exists only at the top of the
+band, where all sources that reach a window can be sampled jointly (\cref{app:mcmc}). The chains are an evaluation
+reference only.
 
 % added 2026-11-18 (user): the Jensen-Shannon divergence of eq. 30 of delmond2026neural; results in app:results-js
 The shapes of the marginals, offsets and tails included, are compared with the Jensen--Shannon divergence
@@ -127,7 +125,7 @@ it is
 \end{equation}
 It is symmetric, finite when one density vanishes where the other does not, invariant under one-to-one maps of the
 coordinate, and with base-2 logarithms lies in $[0,1]$. We estimate it per source and coordinate from the flow's and the
-chain's \ResultsJsDraws{} draws each, relabelled and folded as above, on $B=\ResultsJsBins$ bins whose edges are
+chain's \ResultsJsDraws{} draws each, folded as above, on $B=\ResultsJsBins$ bins whose edges are
 quantiles of the pooled draws:
 \begin{equation}
   \hat D_{\mathrm{JS}} = \frac12\sum_{b=1}^{B}\hat p_b\log_2\frac{\hat p_b}{\hat m_b}
@@ -139,33 +137,34 @@ with $\hat p_b$ and $\hat q_b$ the shares of the flow's and the chain's draws in
 \ResultsJsFloorMedian{} and its 95th percentile \ResultsJsFloorHigh{}, the floor of the comparison
 (\num{2000} simulated pairs). Between two Gaussians it is \ResultsJsGaussWidthTwo{} for a width ratio of 2 and
 \ResultsJsGaussOffsetOne{} for an offset of one width.
-\Cref{app:results-js} gives the results.
+\Cref{app:results-js} gives the results of the earlier configuration.
 
 \subsection{Validation Pass}
 \label{app:evaluation-validation}
 
-The validation pass draws \EvaluationValidation{} windows, each with its own $\fw$, sources and noise from the prior,
+The validation pass draws \EvaluationValidation{} windows per subband, each with its own $\fw$, scene and noise drawn as in training,
 and $M = \EvaluationValidationDraws$ flow draws on each. If the flow is the exact posterior, the rank of any scalar test
 quantity $g$ of the truth among the draws, the number of draws with $g(\theta_m) < g(\theta^\star)$ (ties broken at
 random), is uniform on $\{0,\dots,M\}$ \citep{talts2018validating}. A failure is a non-uniform histogram: ranks mostly
 high mean a bias, ranks piled in the middle a posterior too wide, ranks piled at the ends one too narrow.
 
 \paragraph{Slots and strata.}
-The same $g$ is applied to the truth and to every draw without using the truth. Slots are therefore defined by each
-parameter set's own \ac{snr}: the truth and each draw are sorted independently by the \acp{snr} of their own sources, a
-fixed function of the parameters, so the ranks stay uniform under an exact posterior, unlike those after
-\cref{eq:evaluation-matching}. Strata follow the same rule: a source is binned in the bands of
-\cref{app:evaluation-scorecard} by $\hat\snr$, the median own \ac{snr} of the draws in its slot, and window quantities by
+The same $g$ is applied to the truth and to every draw without using the truth. Slots are those of
+\cref{app:evaluation-slots}, which the draws come in, and the ranks stay uniform under an exact posterior. Strata do not
+use the truth either: a source is binned in the bands of
+\cref{app:evaluation-scorecard} by $\hat\snr$, the median over the draws in its slot of the \ac{snr} over the instrument alone (\cref{eq:gw-snr}), and window quantities by
 the draws' median total \ac{snr}.
 
 \paragraph{Tests.}
 \Cref{tab:evaluation-tests} lists them. The coordinate and \ac{tarp} ranks test the parameters alone, which the prior passes; data-dependent
-quantities catch it \citep{modrak2023simulation}. The likelihood is only a test quantity on draws already made.
+quantities catch it \citep{modrak2023simulation}. The flow's posterior is marginal over the unresolved sources, so its own
+likelihood is not available; the likelihood here is that of the $S$ inferred sources in stationary noise, a fixed function
+of the parameters and the data, whose ranks are uniform under the exact posterior all the same. It is only a test quantity on draws already made.
 
 \begin{table}[t]
   \centering
   \caption{Rank tests of the validation pass. ``Slot'' is per source slot, ``window'' over all
-  \rev{$8S$} coordinates of a window. None needs the truth's labels or a reference posterior.}
+  $8S$ coordinates of a window. None needs the truth's labels or a reference posterior.}
   \label{tab:evaluation-tests}
   \small
   \begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.30\textwidth}l>{\raggedright\arraybackslash}p{0.44\textwidth}@{}}
@@ -192,7 +191,8 @@ and the share of ranks in the middle half (above one half: too wide).
 \subsection{Sensitivity of the Tests}
 \label{app:evaluation-sensitivity}
 
-Passing means something only if the tests fail on wrong posteriors, which we check on a toy and on mocks.
+Passing means something only if the tests fail on wrong posteriors, which we check on a toy and on mocks, both with the
+four sources a window of the earlier configuration (\cref{app:earlier}).
 
 \paragraph{Size and power on an exact toy.}
 \label{app:evaluation-power}
@@ -251,7 +251,7 @@ mock is also the \rev{reference} of \cref{tab:results-validation}.
   \caption{The mock ladder on the narrow band. Width over the ideal width
   (\cref{eq:evaluation-ideal-width}): median over the \EvaluationMockLoudSources{} scorecard sources with
   $\snr\ge\EvaluationMockLoudSnr$.
-  Coverage: share of sources inside the central \qty{68}{\percent} interval after relabelling.
+  Coverage: share of sources inside the central \qty{68}{\percent} interval after relabelling to the truth.
   Validation $p$-values: the smallest over the eight coordinate ranks, \acs{tarp}, and the overlap
   and log-likelihood ranks. Flow over \acs{mcmc}: range over
   the eight physical parameters of the median width ratio against the joint reference chains, over the
@@ -298,21 +298,23 @@ Three readings shape how the results are read.
 \subsection{Checkpoint and Sampler Settings}
 \label{app:evaluation-weights}
 
-\rev{Every pass evaluates the run's checkpoint with the lowest eval-catalogue loss (\cref{app:training-loop}),
-which guards against a run that degrades late; it is chosen on the eval windows, so its results on them are
-optimistic. The runs of \cref{app:results} were all evaluated at that checkpoint (\cref{tab:results-runs})}, except the full band with $S=4$, whose run diverged: its Student-t continuation is evaluated at
+Every pass evaluates the run's last checkpoint by default, at the end of the cooldown (\cref{app:training-schedules}). The checkpoint
+with the lowest eval-catalogue loss (\cref{app:training-loop}) is a fallback for a run that degrades late; it is chosen on
+the eval windows, so its results on them are optimistic. The runs of the earlier configuration were all evaluated at that checkpoint
+(\cref{tab:results-runs}), except the full band with $S=4$, whose run diverged: its Student-t continuation is evaluated at
 its last checkpoint, since its logged loss does not compare across the switch (\cref{app:results-runs}).
 % updated 2026-11-19: was "and is the only usable one of the full-band run with S=4, which diverged" (pre-t44).
-The flow predicts the endpoint $Z_1$ in the frame (\cref{app:fm}), and the sampler takes \EvaluationOdeSteps{} midpoint
-steps toward the predicted mean from standard normal base draws in the frame (\cref{app:fm-frame}), in the precision the
-run was trained in.
+The sampler takes \EvaluationOdeSteps{} Heun steps from standard normal base draws
+(\cref{app:fm-sampling}), in the precision the run was trained in. The earlier configuration was sampled
+with as many uniform midpoint steps (\cref{app:earlier-flow}).
 
 \subsection{Sampler Steps and Robustness}
 \label{app:evaluation-sampler}
 
 \paragraph{Step count.}
 A coarse grid can collapse narrow posteriors late in the path (\cref{fig:fm-sensitivity}b), and a collapse only narrows.
-On the source-count runs (narrow band, $S=4$, and full band, $S=8$; 128 draws per window) the median $f_0$ width of the
+These measurements are on the earlier configuration and its uniform midpoint sampler
+(\cref{app:earlier-flow}); they have to be repeated on the subbands with the sampler of \cref{app:fm-sampling}. On its runs (narrow band, $S=4$, and full band, $S=8$; 128 draws per window) the median $f_0$ width of the
 sources at $\snr\ge15$, over its width at \ResultsSamplerNarrowMax{} uniform midpoint steps, is
 \ResultsSamplerNarrowEight, \ResultsSamplerNarrowSixteen, \ResultsSamplerNarrowThirtyTwo{} and
 \ResultsSamplerNarrowSixtyFour{} at 8, 16, 32 and 64 steps on the narrow band, and \ResultsSamplerFullEight{} already at 8
@@ -320,13 +322,14 @@ steps on the full band. \EvaluationOdeSteps{} steps are within \qty{2}{\percent}
 depend on the grid: the power-2 and log grids give \ResultsSamplerGridLo--\ResultsSamplerGridHi{} times the uniform
 grid's from \ResultsSamplerGridFrom{} steps up, on both bands. Euler converges from below
 (\ResultsSamplerEulerNarrowThirtyTwo{} and \ResultsSamplerEulerFullThirtyTwo{} of the converged width at
-\EvaluationOdeSteps{} steps), so every width here is read with the midpoint rule.
+\EvaluationOdeSteps{} steps), so every width of that configuration is read with the midpoint rule.
 
 \paragraph{Out of distribution.}
-The flow is trained on one noise \ac{psd}, a fixed prior and exactly $S$ sources per window. Each case changes one of these
+The flow of the earlier configuration was trained on one noise \ac{psd}, a fixed prior and exactly $S$ sources per
+window. Each case changes one of these
 on the eval windows, keeping window, truth and noise: the \ac{psd} halved and doubled; the loudest source's $f_0$, $\fdot$
 or amplitude past the prior's bulk; the quietest source's amplitude below it; one source removed or added; an empty window.
-On the narrow band with $S=4$ (\ResultsRobustInjections{} windows, \ResultsRobustDraws{} draws) the flow is robust to its
+On the narrow band with $S=4$ (\ResultsRobustInjections{} windows, \ResultsRobustDraws{} draws) that flow is robust to its
 prior's edges and fragile to its noise model. With the loudest source past the prior, or the noise halved, the share of
 sources at $\snr\ge7$ whose truth lies within one flow width of its median is \ResultsRobustOtherWithinLo{} to
 \qty{\ResultsRobustOtherWithinHi}{\percent}, against \qty{\ResultsRobustBaseLoudWithin}{\percent} in distribution\rev{ for the same sources}. With the
@@ -337,3 +340,30 @@ double, and only \qty{\ResultsRobustNoiseFaintWithin}{\percent} cover the truth 
 \qty{\ResultsRobustFullNoiseLoudWithin}{\percent} cover the truth within one width
 (\qty{\ResultsRobustFullBaseLoudWithin}{\percent} in distribution), and the other cases keep
 \ResultsRobustFullOtherWithinLo{} to \qty{\ResultsRobustFullOtherWithinHi}{\percent}.
+
+\subsection{Protocol of the Earlier Configuration}
+\label{app:evaluation-earlier}
+
+The results of \cref{app:earlier,app:results} used the same passes with these differences. The eval windows held one prior
+draw of the run's $S$ sources and nothing else, with window \acp{snr}
+from 1.2 to 98 in the narrow band and from 0 to 380 in the full band, rising with $S$ (median 8.6 to 20 and
+6.8 to 12). The scorecard added \EvaluationRandom{} prior windows to them (\EvaluationWindows{} in all, with
+\EvaluationWindowSources{} sources) at \EvaluationDraws{} draws each. A draw counts as off-peak if its $f_0$ is more than
+five chain widths and half a bin from the chains' median.
+
+\paragraph{Relabelling draws to the truth.}
+\label{app:evaluation-matching}
+The slots were in order of $f_0$, which is not a readable order where frequencies overlap. For display and for the
+reference pass, though not for the validation pass, each draw $\theta_{1:S}$ was relabelled to the truth
+$\theta^\star_{1:S}$ by
+\begin{gather}
+  \hat\sigma = \operatorname*{arg\,min}_{\sigma\in\mathfrak S_S}
+  \sum_{s=1}^{S}\bigl\|\mathbf m(\theta_{\sigma(s)}) - \mathbf m(\theta^\star_s)\bigr\|^2,
+  \label{eq:evaluation-matching}\\
+  \mathbf m(\theta) = \Bigl(\frac{f_0}{f_+ - f_-},\ \log_{10}\Amp,\ \hat n(\alpha,\delta)\Bigr),
+  \nonumber
+\end{gather}
+found over all $S!$ permutations, with $(f_-, f_+)$ the window's range of $f_0$
+(\cref{eq:forward-model-window-interior}) and $\hat n$ the unit sky vector. The orientation angles were left out, since
+their symmetries (\cref{eq:psi-phi-symmetry}) make the cost multimodal. Because the truth was used, a posterior too wide
+to separate two sources was sorted back onto them and looks better than it is.

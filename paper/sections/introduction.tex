@@ -16,9 +16,10 @@ their parameters must be inferred jointly (\cref{fig:related-crowding}).
 \begin{figure}[t]
   \centering
   \includegraphics[width=\columnwidth]{figures/training-window.pdf}
-  \caption{An example of four \ac{gb} signals in one narrow-band frequency window, in channel $A$ for
-  two years of observation and normalised by the square root of the noise \acs{psd}, each labelled with
-  its \acs{snr} from \cref{eq:gw-snr} \citep{cutler1994gravitational}.}
+  \caption{A window of subband 3 in channel $A$, two years of observation, in units of the noise's
+  \acs{rms}. Top: the data. Middle: the \BandThreeSlots{} loudest sources, which we infer, one row per slot
+  with its \acs{snr}. Bottom: all the other sources of the Galaxy that reach the window, which we
+  marginalise. The guard bands are shaded.}
   \label{fig:forward-model-window}
 \end{figure}
 
@@ -45,7 +46,7 @@ Gee-Moo \citep{deng2025modular} & \num{9542} (\num{7620} identified) & \num{1000
 SlotFlow \citep{houba2025slotflow} & up to 10 sinusoids, no response & 4 GH200, \qty{190}{\hour}; \qty{13}{\milli\second} per draw & ${\sim}760$ \acs{gpu} h \\
 \midrule
 \tabgroup{ours}
-this work, $S=16$ & \num{\NarrowBandFittedSixteen} (at most) & 1 A100, \ResultsFullHours\,h; \AmortisationFullFlowSeconds\,s per window & \ResultsFullHours{} \acs{gpu} h \\
+this work, $S=\BandSlotsMin$--$\BandSlotsMax$ & up to \BandSlotsMax{} per window & 1 A100, \pending{--}\,h; \pending{--}\,s per window & \pending{--} \acs{gpu} h \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -59,26 +60,30 @@ it in a fraction of a second. For \acp{gb} it has so far treated one source, two
 in a narrow band, or a factorised set of toy signals
 \citep{korsakova2024neural,houba2025slotflow,delmond2026neural} (\cref{tab:related-closest}).
 
-We bring \acs{sbi} to the global fit's unit of work: the joint posterior of the $S$
-sources of a frequency window, $8S$ parameters under the full instrument response, for windows
-anywhere in the band. A conditional flow-matching model
+We bring \acs{sbi} to the global fit's unit of work: the joint posterior of the loudest sources of a
+frequency window, \BandSlotsMin{} to \BandSlotsMax{} of them and so up to $8\times\BandSlotsMax$ parameters, under the full
+instrument response and in the presence of every other source of the Galaxy, for windows anywhere in the band. A conditional flow-matching model
 \citep{lipman2023flow,liu2023flow,albergo2023building,dax2023flow} draws it with no likelihood
 evaluation.
 
 \paragraph{Contributions.}
 \begin{itemize}
-  \item \emph{Joint posteriors of overlapping \acp{gb} from the flow alone}, with $S$ from two to
-    sixteen sources per window under broad catalogue priors, for windows anywhere in the band
-    from \qtyrange{\PriorsFullLowMhz}{\PriorsFullHighMhz}{\milli\hertz}
-    (\cref{sec:gw-slicing,sec:narrow-band}). Runs with increasing $S$ measure how the joint
-    posterior scales.
+  \item \emph{Joint posteriors with the rest of the Galaxy marginalised.} Training windows hold the
+    whole population, up to thousands of sources, and only the loudest, at most \BandSlotsMax{}, are labelled.
+    The flow then learns their joint posterior with the unresolved sources integrated out exactly as the
+    population distributes them, not as a Gaussian confusion noise (\cref{sec:gw-slicing}).
+  \item \emph{One network for five subbands.} The band is divided where the width of the sources'
+    responses doubles, and one network, whose maps do not depend on the length of a window, trains on
+    all the subbands together, over
+    \qtyrange{\BandOneLow}{\BandFiveHigh}{\milli\hertz} (\cref{sec:narrow-band}).
   \item \emph{Coordinates without the posterior's symmetries.} A flat chart of eight coordinates
-    per source folds each source's equivalent copies into one mode, and slots ordered in frequency
-    remove the labelling modes (\cref{sec:method-chart}).
-  \item \emph{A one-way multi-stream transformer} that encodes the data once per window, so every
-    draw and every sampler step reuses it (\cref{sec:method-network}).
-  \item \emph{Subbands of fixed shapes.} Dividing the band where the width of the sources'
-    responses doubles gives five subproblems (\cref{sec:narrow-band}).
+    per source folds each source's equivalent copies into one mode, and slots ordered by \ac{snr}
+    remove the labelling modes and keep the slots for the sources that matter (\cref{sec:method-chart}).
+  \item \emph{A frame of quantiles.} The network reads off the data an interval per coordinate that
+    should hold \qty{80}{\percent} of the posterior, by a quantile loss with bounded gradients, and the flow's
+    target is measured in it (\cref{sec:method-frame}).
+  \item \emph{A one-way multi-stream transformer} whose data side never sees the draws, so all the draws
+    of a window evaluated together share one pass over the data (\cref{sec:method-network}).
   \item \emph{Validation on known answers.} A toy with an exact posterior shows that ranks of
     data-space quantities catch phase, sky and dependence errors that parameter ranks miss, and
     mock posteriors are run through the whole evaluation (\cref{sec:validation}).

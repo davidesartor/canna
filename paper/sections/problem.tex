@@ -9,14 +9,15 @@ step towards a global fit by \acs{sbi} (\cref{sec:followups}).
 % 2026-11-22 (user): Figure 3 placed here so that it lands on page 4.
 \begin{figure}[t]
   \centering
-  \includegraphics[width=\columnwidth]{figures/narrow-band.pdf}
-  \caption{The band is divided where the response width doubles into five subbands (shaded
-  and white strips; \cref{tab:narrow-band-bands}). (a)~Response width: sources with power above the noise, by $f_0$ and by the
-  bins that hold all of it; contours hold \qtylist{50;90;99}{\percent} of them. Solid segments: each subband's $R$, which keeps every above-noise bin of
-  \qty{\NarrowBandSharePercent}{\percent} of the sources at each $f_0$; in the high tail that $R$
-  (dashed) climbs to \NarrowBandTopR{}. (b)~Where the sources are: share per dex of $f_0$ of the catalogue's sources (grey)
-  and of the visible ones, $\snr\ge\NarrowBandVisibleSnr$ (blue), with each subband's share of the
-  visible ones; the bracket marks the $f_0$ range of the narrow band (orange).}
+  \includegraphics[width=\columnwidth]{figures/subbands.pdf}
+  \caption{The band is divided where the response width doubles, into five subbands
+  (\cref{tab:narrow-band-bands}); the grey range 0 holds no visible source and is not simulated. (a)~The number of response points a visible source needs to keep
+  \qty{\BandKeepPercent}{\percent} of its $\snr^2$, against its $f_0$; contours hold
+  \qtylist{50;90}{\percent} of the visible sources. Bars: each subband's $R$. (b)~Where the sources
+  are: share per dex of $f_0$ of the whole Galaxy (grey) and of the visible sources,
+  $\snr\ge\BandVisibleSnr$ (filled), with each subband's share of the visible ones.
+  (c)~The centres $\fw$ of the training windows, share per dex, coloured by subband, against the resolved sources
+  (orange): $\snr\ge\BandVisibleSnr$ over the instrument and every unresolved source.}
   \label{fig:narrow-band}
 \end{figure}
 
@@ -60,21 +61,22 @@ and we call a source \emph{visible} when $\snr\ge\RatesVisibleSnr$. The \ac{snr}
 many bins a response spans, so per bin even a visible source stands little above the noise
 (\cref{fig:forward-model-window}).
 
-The $S_w$ sources of a window $w$ centred on $\fw$, $\Theta_w = (\theta_1,\dots,\theta_{S_w})$, are
-independent draws from one per-source prior $\pi_w(\theta) = \pi(\theta\mid\fw)$,
+The Galaxy holds $N=\num{\RatesCatalogue}$ such sources, which we take as independent draws from one
+population $\pi(\theta)$, fitted to a simulated Galactic catalogue of double white dwarfs
+\citep{perego2025towards,breivik2020cosmic} (\cref{tab:priors-source}, \cref{fig:priors},
+\cref{app:priors-sources}). The sources of any stretch of the band are then a Poisson process,
 \begin{equation}
-  \pi_w(\Theta_w) = \prod_{s=1}^{S_w}\pi_w(\theta_s),
+  \{\theta_s\} \sim \operatorname{PP}\bigl(N\,\pi(\theta)\bigr),
   \label{eq:priors-window-prior}
 \end{equation}
-fitted to a simulated Galactic catalogue of double white dwarfs
-\citep{perego2025towards,breivik2020cosmic} (\cref{tab:priors-source}, \cref{fig:priors},
-\cref{app:priors-sources}). It is closer to a real population than the flat or log-flat priors of
-other analyses \citep{strub2022bayesian,deng2025modular,delmond2026neural}, and it is broad: most of
-its sources lie below the noise.
+whose intensity fixes how many there are as well as what they look like. It is closer to a real
+population than the flat or log-flat priors of other analyses
+\citep{strub2022bayesian,deng2025modular,delmond2026neural}, and it is broad: most of its sources lie
+far below the noise.
 
 \begin{table}[t]
-\caption{The prior of one source in window $w$: a Gaussian in the logarithms of $(f_0,\fdot,\Amp)$,
-with $f_0$ truncated to the window, a catalogue sky and an isotropic orientation.}
+\caption{The population $\pi(\theta)$ of one source: a Gaussian in the logarithms of $(f_0,\fdot,\Amp)$
+over the whole band, a catalogue sky and an isotropic orientation.}
 \label{tab:priors-source}
 \centering
 \footnotesize
@@ -91,30 +93,42 @@ $\phi_0$ & $\Unif(0, 2\pi)$ \\
 \end{tabular}
 \end{table}
 
-\subsection{Likelihood and Windows}
+\subsection{Windows and the Target Posterior}
 \label{sec:gw-slicing}\label{sec:gw-factorisation}\label{sec:gw-windows}
 
 The noise is stationary, so the likelihood is diagonal in frequency, and a \ac{gb}'s response covers
-only $R$ bins around $f_0\Tobs$ (\cref{sec:narrow-band}), so each bin involves only the sources whose
-responses reach it. We therefore cut the band into windows of $K = \ForwardModelWindowResponses{}R$
-bins. A source belongs to the window whose interior holds its $f_0$, and a guard band of $R/2$ bins
-at each edge keeps its whole response inside (\cref{app:forward-model-windows}). With $d_w$ the data
-of window $w$, the posterior of all the band's sources $\Theta$ factorises,
+only $R$ bins around $f_0\Tobs$ (\cref{sec:narrow-band}): each bin involves only the sources whose
+responses reach it. We therefore cut the band into windows of $K = \BandWindowResponses{}R$
+bins. A source belongs to the window whose interior, the middle $R$ bins, holds its $f_0$; a guard
+band of $R/2$ bins at each edge keeps its whole response inside (\cref{app:forward-model-windows}).
+
+The data $d_w$ of window $w$ hold up to thousands of sources, of which few can be told apart. We split them
+in two. The \emph{inferred} sources $\Theta_w=(\theta_1,\dots,\theta_S)$ are the $S$ loudest
+of the interior, with $S$ between \BandSlotsMin{} and \BandSlotsMax{} set by frequency (\cref{sec:narrow-band-slots}), in falling order of $\tilde\snr$, their \ac{snr} when the sources
+too weak to resolve count as noise too (\cref{eq:chart-ranking}). The
+\emph{unresolved} ones $U_w$ are all the others: every other source of the interior, and the
+neighbours whose responses reach in through the guard bands. Our target is the posterior of the first
+with the second marginalised,
 \begin{equation}
-\begin{gathered}
-  p(\Theta\mid d) = \textstyle\prod_{w} p(\Theta_w\mid d_w),\\
-  p(\Theta_w\mid d_w) \propto p(d_w\mid\Theta_w)\,\pi_w(\Theta_w),
-\end{gathered}
+  p(\Theta_w\mid d_w) \propto \int p(d_w\mid\Theta_w,U_w)\,\pi(\Theta_w,U_w)\,\dd U_w,
   \label{eq:gw-factorisation}
 \end{equation}
-with the Whittle likelihood
+where $\pi(\Theta_w,U_w)$ is the Poisson process of \cref{eq:priors-window-prior} with its sources
+sorted into the two sets, and the likelihood is Whittle's,
 \begin{equation}
-  \log p(d_w\mid\Theta_w) = -\sum_{k\in w}\sum_{c}\frac{\bigl|\tilde d_{k,c}-\sum_{s\in w}\tilde h_c(f_k;\theta_s)\bigr|^2}{P_c(f_k)}
+  \log p(d_w\mid\Theta_w,U_w) = -\sum_{k\in w}\sum_{c}\frac{\bigl|\tilde d_{k,c}-\sum_{s}\tilde h_c(f_k;\theta_s)\bigr|^2}{P_c(f_k)},
   \label{eq:loglik}
 \end{equation}
-up to a constant. One network conditioned on $\fw$ then serves the whole band, window by window and in
+up to a constant, with $s$ running over $\Theta_w$ and $U_w$ alike. The integral has a random number of
+dimensions, up to hundreds of thousands, and a sampler would replace it by an approximate Gaussian
+confusion noise \citep{karnesis2021characterization}. For \ac{sbi} it costs nothing: simulate every
+source, and show the network only $\Theta_w$ as the label. The training pairs $(\Theta_w,d_w)$ are then
+draws from the joint distribution whose conditional is \cref{eq:gw-factorisation}, up to the reuse of
+the faintest sources described in \cref{app:priors-training}.
+
+One network conditioned on the window's frequencies serves the whole band, window by window and in
 parallel. It reads the window whitened, $y\in\R^{K\times6}$, the real and imaginary parts of
-$\tilde d_{k,c}$ in the three channels divided by $\sqrt{P_c(f_k)/2}$, and its target is
-$p(\Theta_w\mid y,\fw) = p(\Theta_w\mid d_w)$. In real data the wings of loud neighbours break the
-factorisation, and a global fit updates overlapping segments in turn \citep{littenberg2020global}
-(\cref{sec:followups}).
+$\tilde d_{k,c}$ in the three channels divided by $\sqrt{P_c(f_k)/2}$. Each window treats what its
+neighbours leak into it as unknown, which is correct but gives up what the neighbours' own data say
+about those sources; a global fit recovers it by updating overlapping segments in turn
+\citep{littenberg2020global} (\cref{sec:followups}).

@@ -1,6 +1,6 @@
 % =======================================================================================
 \clearpage
-\section{Training Cost and Break-Even}
+\section{Training Cost and Break-Even of the Earlier Configuration}
 \label{app:amortisation}
 % =======================================================================================
 % Added 2026-11-19 (user): fit against training time from the cooldown forks, and the number of
@@ -8,9 +8,9 @@
 % measured chain times are not those of an optimised pipeline). Numbers from
 % paper/scripts/numbers_amortisation.py, figures from fig_amortisation.py.
 
-Training is paid once per band, sampling once per window. This appendix shows how the fit depends on
-the training time and after how many windows the training is repaid by the cheaper sampling, which backs
-the cost claim of \cref{sec:experiments}.
+Training is paid once, sampling once per window. This appendix concerns the earlier configuration of
+\cref{app:earlier}: it shows how the fit depends on the training time, and after how many windows the
+training is repaid by the cheaper sampling.
 
 \paragraph{Fit against training time.}
 Each cooldown fork is the same run trained for a shorter schedule (\cref{app:training-loop}): the

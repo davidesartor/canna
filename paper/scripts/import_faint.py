@@ -14,7 +14,6 @@ import numpy as np
 import yaml
 
 from canna.lisa.injections import sort_by_f0
-from canna.lisa.mcmc import load_reference
 from canna.lisa.problem import LisaGB
 from canna.lisa.samples import load
 from canna.lisa.simulator import sample_physical

@@ -1,0 +1,318 @@
+% =======================================================================================
+\section{The Earlier Configuration}
+\label{app:earlier}
+% =======================================================================================
+
+The trained models we have evaluated so far use an earlier configuration of the same method. This
+appendix defines it and gives its results; \cref{app:mcmc,app:results,app:amortisation} hold the
+\ac{mcmc} reference, the details and the runs. The backbone, the chart and the optimiser
+are those of the main text. Six things differ.
+\begin{itemize}
+  \item \emph{Bands.} Two networks instead of five subbands: a narrow band with
+    $R=\PriorsNarrowR$ and the full band with $R=\PriorsFullR$ (\cref{tab:priors-bands}).
+  \item \emph{Sources.} A window held exactly $S$ sources, independent draws from the prior with $f_0$
+    in the interior, for one fixed $S$ per model (\ResultsNarrowCounts{} on the narrow band,
+    \ResultsFullCounts{} on the full band). All of them were inferred and nothing else was in the data
+    but noise.
+  \item \emph{Order.} The slots were sorted by $f_0$.
+  \item \emph{Frame.} The centre and scale were trained as a posterior mean and standard deviation, by a
+    weighted Gaussian likelihood (\cref{app:earlier-frame}).
+  \item \emph{Flow.} The path ran inside the frame, the network predicted its endpoint, and times and
+    sampler steps were uniform (\cref{app:earlier-flow}).
+  \item \emph{Windows.} Centres were drawn towards windows with a visible source
+    (\cref{app:earlier-windows}).
+\end{itemize}
+The results therefore speak for the flow, the network and the calibration checks on up to 16
+overlapping sources, and not for a window of the real Galaxy, which holds thousands.
+
+\subsection{Bands and Windows}
+\label{app:earlier-windows}
+
+Windows centred on the catalogue's $f_0$ marginal sit low in
+the band, where sources are faint: the upper half of the full band in $\log f_0$, which holds most of
+the visible sources, would get \qty{\PriorsFullTopShare}{\percent} of the windows, and
+\qty{\PriorsFullWithVisible}{\percent} of windows would hold a visible source. Training therefore
+centred windows where sources can be seen. Of \PriorsCandidates{} candidates $\log_{10}f_c^{(m)}$
+drawn uniformly over the band, each with one prior sky and orientation and alone in its window at the
+conditional mean $\fdot$, one is picked with weight
+\begin{equation}
+\begin{gathered}
+  w_m \propto \Normal\bigl(\log_{10}f_c^{(m)};\, \PriorsMeanF, \PriorsStdF^2\bigr)\,
+  \Phi\!\Bigl(\frac{\PriorsInterceptAmp + \PriorsSlopeAmp\log_{10}f_c^{(m)} - \log_{10}\Amp_k^{(m)}}{\PriorsResidualAmp}\Bigr),\\
+  j = \operatorname{clip}\!\Bigl(\operatorname{round}\frac{f_c\Tobs - 2R}{\PriorsStride{}},\ j_{\rm lo},\ j_{\rm hi}\Bigr),
+\end{gathered}
+  \label{eq:priors-window}
+\end{equation}
+the catalogue's $f_0$ marginal times the chance that $\log_{10}\Amp$ exceeds $\log_{10}\Amp_k^{(m)}$,
+the amplitude at which the candidate reaches $\snr=k=\PriorsVisibleSnr$; $j_{\rm lo}$ and
+$j_{\rm hi}$ are the first and last windows whose interior reaches the band. A share of
+\qty{\PriorsUniformWindowsPercent}{\percent} of windows skipped the weights and was centred
+log-uniformly. This put
+\qty{\PriorsFullTrainingTopShare}{\percent} of the full band's windows in its upper half and
+\qty{\PriorsFullTrainingWithVisible}{\percent} with a visible source; in the narrow band the share
+rose from \qty{\PriorsNarrowWithVisible}{\percent} to \qty{\PriorsNarrowTrainingWithVisible}{\percent}.
+
+\begin{table}[t]
+\caption{The two bands of the earlier configuration. Every other prior is shared. Source and window shares are over
+\num{\PriorsPriorWindows} windows per band centred on the catalogue's $f_0$ marginal, and
+\num{\PriorsCutWindows} centred by \cref{eq:priors-window} (training); a source is visible at
+$\snr\ge\PriorsVisibleSnr$ alone in its window. Steps, windows and sources seen are those of the reported runs of the
+B network (\cref{tab:results-runs}), at the batch of \cref{app:priors-training}; the simulation share is the time spent drawing a batch
+inside one training step on an \PriorsNarrowStepChip{} (narrow band) and an \PriorsFullStepChip{} (full band).}
+\label{tab:priors-bands}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.4\columnwidth}rr@{}}
+\toprule
+ & narrow & full \\
+\midrule
+band & \qtyrange{\PriorsNarrowLowMhz}{\PriorsNarrowHighMhz}{\milli\hertz} & \qtyrange{\PriorsFullLowMhz}{\PriorsFullHighMhz}{\milli\hertz} \\
+response $R$ / window $4R$ [bins] & \num{\PriorsNarrowR} / \num{\PriorsNarrowW} & \num{\PriorsFullR} / \num{\PriorsFullW} \\
+distinct windows & \num{\PriorsNarrowWindows} & \num{\PriorsFullWindows} \\
+catalogue above \qty{\PriorsCatalogueCutMhz}{\milli\hertz} in the band & \qty{\PriorsNarrowCatalogueShare}{\percent} & \qty{\PriorsFullCatalogueShare}{\percent} \\
+visible sources & \qty{\PriorsNarrowVisible}{\percent} & \qty{\PriorsFullVisible}{\percent} \\
+windows with a visible source, catalogue / training & \qty{\PriorsNarrowWithVisible}{\percent} / \qty{\PriorsNarrowTrainingWithVisible}{\percent} & \qty{\PriorsFullWithVisible}{\percent} / \qty{\PriorsFullTrainingWithVisible}{\percent} \\
+chirp drift above one bin & \qty{\PriorsNarrowDriftOver}{\percent} of sources & \qty{\PriorsFullDriftOver}{\percent} of sources \\
+\midrule
+training steps & \numrange{1.41e6}{1.79e6} & \numrange{2.11e6}{3.20e6} \\
+windows seen & \numrange{0.9e8}{1.2e8} & \numrange{1.4e8}{2.0e8} \\
+sources seen & \numrange{2.3e8}{7.2e8} & \numrange{8.2e8}{2.2e9} \\
+simulation share of a step & \qty{\PriorsNarrowDrawShare}{\percent} (\num{\PriorsNarrowDrawMs}~of~\qty{\PriorsNarrowStepMs}{\milli\second}) & \qty{\PriorsFullDrawShare}{\percent} (\num{\PriorsFullDrawMs}~of~\qty{\PriorsFullStepMs}{\milli\second}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The Frame}
+\label{app:earlier-frame}
+
+The frame was \cref{eq:fm-frame} with $(\mu_\pi,\sigma_\pi)$ the mean and standard deviation of the
+slot's coordinate under the prior, sources in order of $f_0$. For $x_f$ these are the moments of the
+$k$-th of $S$ uniform order statistics on $[-1,1]$, mean $2k/(S+1)-1$ and standard deviation
+$2\sqrt{k(S+1-k)/((S+1)^2(S+2))}$.
+
+The frame was trained on the Gaussian negative log-likelihood of $X_1$, up to a constant and a
+factor of two, with a weight and a ridge,
+\begin{equation}
+  \mathcal L_{\rm frame} = \E\;\frac{1}{8S}\sum_{k=1}^{S}\sum_{i=1}^{8}
+  \Bigl[\operatorname{sg}\bigl(e^{\delta_{s,ki}}\bigr)\bigl(\kappa_{ki}^2 + 2\delta_{s,ki}\bigr)
+  + \lambda\bigl(\delta_{\mu,ki}^2 + \delta_{s,ki}^2\bigr)\Bigr],\qquad
+  \kappa = \frac{X_1-\mu}{\sigma},
+  \label{eq:fm-frame-loss}
+\end{equation}
+with $\operatorname{sg}$ the stop-gradient and $\lambda = \FlowMatchingFrameDecay{}$. The frame
+depends on $(y,\fw)$ alone, so the weight is the same for every $X_1$ the posterior holds and does
+not move the minimiser of each observation's term: up to the ridge, $\mu = \E[X_1\mid y,\fw]$ and
+$\sigma^2 = \Var(X_1\mid y,\fw)$, the posterior's marginal moments. What the weight changes is the
+balance across observations. The gradient of $\kappa^2$ in $\delta_\mu$ is $-2\kappa\,e^{-\delta_s}$,
+which grows as the frame narrows: a loud source, whose frame is many decades narrower than the
+prior, would dominate the batch. With the weight it is $-2\kappa$, the same for every source in
+standardised units. The curvature in $\delta_\mu$ is still $2e^{-\delta_s}$, so a loud source's
+term is far stiffer than a quiet one's, and the optimiser's steps, the same size for every source,
+can throw it many widths off. The ridge sits outside the weight and bounds that: as
+$e^{\delta_s}\to 0$ its pull on $\delta_s$ stays $2\lambda\delta_s$ while the likelihood's fades, so
+the frame's width settles no lower than $\sigma \approx \lambda\ln(1/\lambda)$ prior widths. A loud
+source's frame is then wider than its posterior and the flow narrows the rest in $Z_1$; a quiet
+source's is unchanged, the ridge being small against its likelihood.
+
+\paragraph{Student-t variant.}
+The continuation of the full band with $S=4$ (\cref{app:results-runs}) replaces $\kappa^2$ in
+\cref{eq:fm-frame-loss} by the Student-t term $(\nu+1)\ln(1+\kappa^2/\nu)$ with $\nu=4$, weight and
+ridge unchanged. Under the weight, the Gaussian term's gradients are $-2\kappa$ in $\delta_\mu$ and
+$2e^{\delta_s}(1-\kappa^2)$ in $\delta_s$, unbounded in $\kappa$: one entry whose frame has
+collapsed far below its error fills a clipped step on its own. Those of the Student-t are
+$-2(\nu+1)\kappa/(\nu+\kappa^2)$, at most $(\nu+1)/\sqrt\nu$ in size, and
+$2e^{\delta_s}\bigl[1-(\nu+1)\kappa^2/(\nu+\kappa^2)\bigr]$, at most $2\nu e^{\delta_s}$. The
+Student-t is a scale mixture of Gaussians, and its expected precision weight given the residual,
+$(\nu+1)/(\nu+\kappa^2)$, discounts an outlier instead of following it. The frame is then no longer
+the moment match: its scale lies below the posterior's standard deviation, and the flow, which
+reads it through the stop-gradient, takes up the difference in $Z_1$. The logged frame loss stays
+the Gaussian one, so it does not compare across the switch.
+
+In both forms the ridge that keeps the training stable is also a floor on the width of the loudest
+sources' frames, which is what the quantile loss of \cref{app:fm-frame} removes.
+
+\subsection{The Flow}
+\label{app:earlier-flow}
+
+The path was straight in the frame, from a standard normal $Z_0$ to the sources in it,
+\begin{equation}
+  Z_s = (1-s)\,Z_0 + s\,Z_1,\qquad Z_1 = \frac{X_1-\mu}{\sigma},
+  \label{eq:earlier-path}
+\end{equation}
+where the main text's path is straight in the flow coordinates (\cref{eq:fm-path}). The source tokens saw
+$Z_s$, the same point $\mu+\sigma Z_s$ in the flow coordinates, and the frame itself, all through a
+stop-gradient on the frame. The network predicted the mean $\hat Z_1$ and the log standard deviation
+$\log\tau$ of the endpoint given $Z_s$, and minimised its Gaussian negative log-likelihood, up to a
+constant and a factor of two,
+\begin{equation}
+  \E\,\frac{1}{8S}\sum_{k,i}\Bigl[\Bigl(\frac{Z_{1,ki}-\hat Z_{1,ki}}{\tau_{ki}}\Bigr)^2 + 2\log\tau_{ki}\Bigr],
+  \label{eq:earlier-loss}
+\end{equation}
+at times uniform on $[0,1]$ and stratified over the batch. The sampler followed the velocity
+$(\hat Z_1-Z_s)/(1-s)$ with \FlowMatchingOdeSteps{} uniform midpoint steps and returned $X=\mu+\sigma Z$.
+
+Here the frame has to be right for the flow to work at all: wherever it is much wider than the
+posterior, $Z_1$ is narrow, few training times fall where it is resolved, and the uniform steps
+collapse it (\cref{app:fm-sensitivity}). In the main text a wide frame costs neither.
+
+\begin{table*}[t]
+\centering
+\caption{Summary of the six models. Model: the 64-epoch main run, its fork cooled from epoch 32
+(e32) or the continuation from epoch 44 (t44), with the epoch evaluated in brackets
+(\cref{app:results-runs}). Every model is scored on the same \EvaluationInjections{} evaluation windows with
+joint \acs{mcmc} and \ResultsValidationInjections{} prior windows of the \acs{sbc}. JS: Jensen--Shannon divergence in bits between the flow's and the chains'
+one-dimensional marginals, median over the sources at $\snr=7$--15 and $\snr\ge15$ of the mean over
+the eight coordinates (\cref{tab:results-js}); \ResultsSummaryFloor{} from sampling noise alone.
+\acs{sbc}: share of true coordinates inside the central \qty{68}{\percent} of the draws and the
+smallest $\gamma$-test $p$-value over the eight coordinates, for the flow on the prior windows and
+for the joint \acs{mcmc} on the evaluation windows (\cref{app:results-validation}).}
+\label{tab:results-summary}
+\small
+\begin{tabular}{@{}lrlrrrrrr@{}}
+\toprule
+ & & & \multicolumn{2}{c}{JS} & \multicolumn{2}{c}{\acs{sbc} flow} & \multicolumn{2}{c}{\acs{sbc} \acs{mcmc}} \\
+\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(l){8-9}
+problem & $S$ & model & 7--15 & $\ge15$ & 68\% & $p_{\min}$ & 68\% & $p_{\min}$ \\
+\midrule
+\ResultsSummaryRows
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/corner-narrow-4-alt.pdf}
+\caption{Flow and joint \ac{mcmc} (filled) on one eval window of the narrow band, $S=4$:
+\qty{68}{\percent} and \qty{95}{\percent} contours of the eight parameters with the four sources' draws
+pooled, so each source is one cluster; crosses and dotted lines mark the truths. $f_0$ is in bins from
+the window start, the sky in ecliptic coordinates, and $\psi$, $\phi_0$ are folded onto the copy nearest
+the truth. The legend names the window and the sources' \acp{snr}.}
+\label{fig:corner-narrow-4}
+\end{figure*}
+
+\subsection{Results on the Narrow Band}
+\label{sec:results-narrow}
+
+With two sources per window the flow's posteriors match the joint chains, and the match degrades
+as sources are added (\cref{tab:results-summary,fig:results}).
+
+At $\snr=7$--40 and $S=2$ every width ratio lies in
+\ResultsNarrowTwoWidthLo--\ResultsNarrowTwoWidthHi, and the off-peak share of loud $f_0$ draws,
+\qty{\ResultsNarrowTwoOff}{\percent}, is close to the chains' own \qty{\ResultsNarrowTwoMcmcOff}{\percent}.
+With $S=8$ the $f_0$ width is \ResultsNarrowEightFzeroLow{} times the chains' at $\snr=7$--15,
+\qty{\ResultsNarrowEightFoundLow}{\percent} of those sources are found and
+\qty{\ResultsNarrowEightOff}{\percent} of the loud draws are off-peak. Below $\snr=7$ the flow
+returns the prior, as do the chains. The sky is the weakest parameter, with an excess that grows
+with the \ac{snr} at every $S$ (\cref{fig:results}b). The JS divergence ranks the models the same
+way (\cref{app:results-js}).
+
+\Cref{fig:corner-narrow-4} shows all four sources of one window with $S=4$, the one among those whose four
+sources are visible where the flow overlaps the chains best: the flow places every source where the
+chains have it, with their widths and correlations. The closest loud pair of the same model and the
+windows of the other models, chosen by rule, are in \cref{app:results-corners}.
+
+\subsection{Results on the Full Band}
+\label{sec:results-full}
+
+On the full band the flow is close to the chains for faint sources but does not yet resolve the
+loud ones. At $\snr=15$--40 its $f_0$ widths are \ResultsFullFourFzeroMid{} to
+\ResultsFullSixteenFzeroMid{} times the chains' for $S=4$ to 16; above $\snr=40$ they are
+\ResultsFullFourFzeroLoud{} to \ResultsFullSixteenFzeroLoud{} times, and only
+\qty{\ResultsFullSixteenFoundLoud}{\percent} of the loud sources are found for $S=16$
+(\qty{\ResultsFullFourFoundLoud}{\percent} for $S=4$).
+
+The misses are at high frequency. Above \qty{\ResultsFullSplitMhz}{\milli\hertz} lie
+\qty{\ResultsFullSixteenLoudHighShare}{\percent} of the loud sources for $S=16$ but
+\qty{\ResultsFullSixteenUnfoundHighShare}{\percent} of those not found, and the excess is mostly the
+flow's refinement of its frame: read from the data alone, the frame is wide by design on loud
+sources, and the flow narrows it \ResultsFullSixteenContractLow-fold below that frequency but only
+\ResultsFullSixteenContractHigh-fold above (\cref{app:results-mcmc}). These sources have the widest
+responses, some beyond the $R$ of this configuration (\cref{sec:narrow-band-bands}), and the prior
+produces few of them, so training sees few examples. Batches drawn from one
+subband at a time (\cref{sec:narrow-band}) are the answer the present configuration gives.
+
+\subsection{Calibration}
+
+Coverage is nominal in all six problems, yet the data disagree with every flow slightly. After
+relabelling, every model covers \ResultsCoverSixtyEightLo--\ResultsCoverSixtyEightHi{} of the true
+coordinates at the \qty{68}{\percent} level, even where the loud full-band $f_0$ widths are several
+times the chains': as the mocks predicted, coverage does not see excess width.
+
+The data-space ranks do (\cref{tab:results-validation}, \cref{fig:results-rank-ecdf}). With
+\ResultsValidationInjections{} windows the $\gamma$ test \citep{sailynoja2022graphical} rejects even
+the Gaussian mock, so we read the offset of the mean rank from one half, positive when the truth
+fits the data better than the draws do. Every flow's log-likelihood offset exceeds its mock's by
+\ResultsLikeExcessLo{} to \ResultsLikeExcessHi, and its overlap offset is \ResultsFlowOverlapOffsetLo{}
+to \ResultsFlowOverlapOffsetHi{} against the mock's \ResultsMockOverlapOffsetLo{} to
+\ResultsMockOverlapOffsetHi, the narrow band with $S=2$ included although its marginals have the
+chains' widths. No single group of coordinates carries the offset: a draw with a displaced $f_0$
+carries a phase that partly makes up for it, so each draw is a coherent fit displaced from the truth
+along a direction that mixes the groups (\cref{app:results-validation}). Whether another chart or
+loss removes the offset is open.
+
+\paragraph{By frequency and \acs{snr}.}\label{sec:results-sbc-heatmap}
+Coverage and $p_{\min}$ in \cref{tab:results-summary} pool every source of a problem, but the posterior's
+difficulty changes with frequency and loudness. \Cref{fig:sbc-heatmap} splits the \acs{sbc} of each model by
+both, each source binned by its draws' median $f_0$ and \acs{snr}, which depend on the data alone: binning by
+the true values would condition on the truth, and even exact posteriors would fail. Of the 100 cells
+with enough sources, 14 have $p_{\min}<0.01$, against about 8 expected for exact posteriors, and 3 fall
+below the test's resolution of 0.001. They follow no pattern in frequency, \acs{snr} or coordinate, so
+binning reveals no region where the flow is miscalibrated beyond the pooled offset above.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/sbc-heatmap.pdf}
+  \caption{\acs{sbc} by frequency and \acs{snr} for the six models of \cref{tab:results-summary}, on the same
+  \num{1000} prior windows: in each cell, the smallest $\gamma$-test $p$-value over the eight flow coordinates
+  and, in brackets, the number of sources. Rows are five $f_0$ ranges, log-uniform over the band; columns are
+  five \acs{snr} ranges holding about the same number of sources. Both are the draws' medians, so the binning
+  depends on the data alone. Cells with fewer than 20 sources are left blank, and the test resolves $p$ down to
+  \num{0.001}. With eight coordinates per cell, an exact posterior gives $p_{\min} < 0.01$ in up to about one cell in
+  thirteen.}
+  \label{fig:sbc-heatmap}
+\end{figure*}
+
+\subsection{Cost of a Posterior}
+\label{app:earlier-cost}
+
+A posterior costs a fraction of a second (\cref{fig:fm-cost}), with the widths settled by 32 to 64
+sampler steps (\cref{app:evaluation-sampler}). A joint \ac{mcmc} chain of one evaluation window takes
+\qtyrange{\McmcCostJointLo}{\McmcCostJointHi}{\hour} on \McmcJointCores{} \ac{cpu} cores in the narrow band, and about
+\qtyrange{\McmcCostFullSixteenLo}{\McmcCostFullSixteenHi}{\hour} in the full band with $S=16$
+(\cref{app:mcmc-cost}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics{figures/sampling-cost.pdf}
+  \caption{Wall time to draw posterior samples of one window, against model size: the flow on
+  one A100 (blue; full band filled markers, narrow band hollow; best of three windows), and the joint
+  \ac{mcmc} reference over all sources of a window on \McmcJointCores{} CPU cores (black; median
+  and range over the chains, one per injection).
+The network measured predates the frame stream, so its parameter counts are below those of \cref{tab:network-sizes}.}
+  \label{fig:fm-cost}
+\end{figure}
+
+On one A100, \FlowMatchingCostDraws{} draws of one window take \qty{\FlowMatchingCostNarrow}{\second} with the
+narrow-band B model and \qty{\FlowMatchingCostFull}{\second} with the full-band one, and
+\FlowMatchingCostDrawsMore{} draws take \qty{\FlowMatchingCostFullMore}{\second}: the cost is linear in the
+draws and almost independent of the band, since the network evaluations dominate and the data are
+encoded once (\cref{fig:fm-cost}). Across sizes, \FlowMatchingCostDraws{} draws take
+\qty{\FlowMatchingCostSmallest}{\second} (XS) to \qty{\FlowMatchingCostLargest}{\second} (full-band XL). The \ac{mcmc}
+reference (\cref{app:mcmc}) runs one chain per injection over all the sources of its window.
+The flow is about $10^{4.8}$ to $10^{5.8}$ times faster per window. The hardware
+differs, so the ratio is a wall-time comparison, not one of compute; and the flow's cost is paid
+once more in training (\cref{app:training}).
+
+\subsection{What the Reference Can Say}
+\label{app:earlier-reference}
+
+The reference holds only where the chains have converged. For the narrow band with $S=8$ and the
+full band with $S=16$ the chains started from Fisher draws never leave that start for faint
+sources: below $\snr=\ResultsInvisibleSnr$ their $f_0$ widths are \ResultsNarrowEightFaintMcmcPrior{}
+and \ResultsFullSixteenFaintMcmcPrior{} of the prior's, against \ResultsNarrowEightFaintFlowPrior{}
+and \ResultsFullSixteenFaintFlowPrior{} for the flow. We therefore compare from $\snr=7$ up, where
+prior-started chains confirm the reference for $S=8$; for the full band with $S=16$ they come out
+wider, so its ratios up to $\snr\approx20$ are upper bounds on the flow's excess width
+(\cref{app:results-mcmc}). The chains serve as a rough reference for the flow's widths, not as a posterior in their own
+right, so we do not refine them further.

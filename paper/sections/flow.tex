@@ -8,8 +8,8 @@ We train one conditional generative model of the window posterior $p(\Theta_w\mi
 \cref{eq:gw-factorisation} over all windows of a band. A loud source's posterior is decades
 narrower than its prior and a quiet source's is the prior, so no absolute scale suits both, and
 the flow works in relative quantities throughout. Its coordinates are relative to the window and
-its noise, and carry none of the posterior's symmetries (\cref{sec:method-chart}). Its variable
-is relative to a Gaussian frame that the network reads off the data (\cref{sec:method-frame}).
+its noise, and carry none of the posterior's symmetries (\cref{sec:method-chart}). Its output
+is relative to a frame, an interval per coordinate, that the network reads off the data (\cref{sec:method-frame}).
 Its loss measures each error relative to the spread the data leave (\cref{sec:method-fm}).
 \Cref{sec:architecture} describes the network and its training.
 
@@ -17,16 +17,18 @@ Its loss measures each error relative to the spread the data leave (\cref{sec:me
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/architecture.pdf}
-  \caption{The network: four streams, each with its own normalisations, attention projections and
-  feed-forward. The source stream (blue) has one token per source slot, in order of $f_0$, and the
-  sink stream (violet) \NetworkSinksWord{} tokens; they attend jointly. The data stream (grey) has
-  one token per \NetworkPatch{} frequency bins of the window, and the register stream (green) one
-  frame register per slot, which the frame head reads; they attend jointly. Conditioning (orange, dashed) modulates every normalisation and residual gate:
-  $\nu$ from the flow time and the window in the source stream and head, $\nu_f$ from the window
-  alone in the data stream, the registers and the frame head. The data side never reads the
-  sources, so its keys and values and the frame are computed once per observation and serve every
-  draw and sampler step. Rotary positions place each source at its $f_0$ and each data token at its
-  centre frequency.}
+  \caption{From the data to the sources; the spectra are sketches. \emph{Top:} the whitened window
+  is cut into patches of $Q=\NetworkPatch$ bins, and each patch becomes the time samples of its band,
+  entered as a compressed amplitude and a gated phase. \emph{Bottom:} four streams, each with its own
+  normalisations, attention projections and feed-forward: data (grey), one frame register per source
+  slot (aqua), one token per source (blue) and \NetworkSinksWord{} sinks (violet). They meet in one
+  masked attention per block. The coloured squares are the streams each one reads: the data and the
+  registers never read the sources or the sinks, so they and the frame do not depend on the draw.
+  Below the squares is the frequency at which rotary positions place a token. Conditioning (orange)
+  modulates every normalisation and residual gate: $\nu_f$ from the window alone, $\nu$ also from the
+  flow time $s$. The registers give each slot's frame, the \qtyrange{10}{90}{\percent} interval
+  $\mu\pm\sigma$ of its coordinates. The sources give the mean $m$ of the flow's direction in
+  that frame, which they never see themselves.}
   \label{fig:network-architecture}
 \end{figure*}
 
@@ -53,14 +55,16 @@ centre and with the radius warped by $\operatorname{asinh}$,
 \end{equation}
 where $u(\fw)$ is the noise amplitude at the window centre (\cref{app:chart-unit}) and
 $\phi_0^{\rm mid}$ the phase referred to mid-observation (\cref{eq:chart-phase}). The sources occupy
-$S$ slots in order of $f_0$, the ordering cure for label switching
-\citep{stephens2000dealing,jasra2005markov,buscicchio2019label} that the global fit also uses
-\citep{littenberg2020global}.
+their slots in order of $\tilde\snr$, their \ac{snr} over the instrument and the unresolved sources, loudest
+first (\cref{sec:narrow-band-slots}). An ordering is the
+standard cure for label switching \citep{stephens2000dealing,jasra2005markov,buscicchio2019label};
+the global fit orders by $f_0$ \citep{littenberg2020global}, which cannot tell a source worth a slot
+from one that is not.
 
 The signal is linear in $\zeta_\pm$ (\cref{eq:forward-model-helicity}), so at fixed frequency, drift
 and sky the likelihood is Gaussian in these four real numbers, and the four extrinsic parameters
 reach the data only through them. The four phase copies of a source share $\phi_0\pm2\psi$ and so
-map to one point, and the frequency ordering leaves each mode one copy instead of $S!$
+map to one point, and the \ac{snr} ordering leaves each mode one copy instead of $S!$
 (\cref{app:chart-slots}). Face-on sources, where much of the prior's mass lies, sit at a regular point of the
 plane, where one of $z_\pm$ vanishes, and not at a coordinate pole. Every coordinate is unbounded and
 without a periodic direction, so the flow's paths are straight lines (\cref{app:chart-flat}).
@@ -73,54 +77,81 @@ Standard \ac{fmpe} fails on posteriors a small fraction of a bin wide in $f_0$, 
 of one coordinate shows (\cref{prop:fm-sensitivity}, \cref{fig:fm-sensitivity}). The velocity loss
 pays an excess of order $s_0 w_m$ for a model $w_m$ wide against a prior of width $s_0$, whatever
 the true width $w\ll w_m$, so it barely rewards the last decades of narrowing, and a sampler with
-uniform steps on the prior's scale returns the narrowest posteriors collapsed.
+uniform time steps returns the narrowest posteriors collapsed.
 
-The network first reads from the data alone a Gaussian \emph{frame} for each slot, a mean $\mu$
-and a standard deviation $\sigma$ per coordinate (\cref{eq:fm-frame}). It is trained on the
-Gaussian likelihood of the window's true sources $X_1$ in the flow coordinates, so that it learns
-the mean and width of each coordinate's posterior marginal; a weight keeps loud sources, whose
-frames are the narrowest, from dominating the batch (\cref{eq:fm-frame-loss}). The flow runs on
-$Z=(X-\mu)/\sigma$, from a standard normal $Z_0$ to $Z_1=(X_1-\mu)/\sigma$ along the straight path
+The network first reads from the data alone a \emph{frame} for each slot, a centre $\mu$ and a
+half-width $\sigma$ per coordinate (\cref{eq:fm-frame}). The frame is an interval: $\mu-\sigma$ and
+$\mu+\sigma$ are trained to be the \qty{10}{\percent} and \qty{90}{\percent} quantiles of the
+coordinate's posterior marginal, by the quantile loss
 \begin{equation}
-  Z_s = Z_0 + s\,(Z_1 - Z_0),\qquad s\in[0,1].
+  \mathcal L_{\rm frame} = \E\,\frac{1}{8S}\sum_{k,i}\bigl[\ell_{0.1}(X_1-\mu+\sigma)+\ell_{0.9}(X_1-\mu-\sigma)\bigr]_{ki},
+  \label{eq:frame-loss}
+\end{equation}
+with $\ell_q(e)=\max(qe,(q-1)e)$, $k$ the slot, $i$ the coordinate and $X_1$ the window's true
+sources in the flow coordinates. The loss is linear in the error, so its gradient is bounded: no
+loud source with a frame too narrow for its error can dominate a batch, as it does in a Gaussian
+likelihood, and no floor on the width is needed; \cref{app:fm-frame} gives its units and its minimiser. It also asks nothing of the
+shape of the posterior, only where its bulk lies.
+
+The path is straight in the flow coordinates, from a standard normal $Z_0$ to the sources,
+\begin{equation}
+  X_s = (1-s)\,Z_0 + s\,X_1,\qquad s\in[0,1],
   \label{eq:fm-path}
 \end{equation}
-In the frame the posterior of $Z_1$ has a mean near zero and a width near one for every source, so
-the flow spends its capacity on what a Gaussian per coordinate misses: correlations, tails and
-multiple modes.
+and the network sees the point $X_s$ as it is, without the frame. The frame scales what the network
+predicts. Let $\kappa=(X_1-\mu)/\sigma$ be the sources in the frame. Per coordinate, the point on the
+path is a rotation from $Z_0$ to $\kappa$,
+\begin{equation}
+\begin{aligned}
+  W_s &= \frac{X_s-s\mu}{\sqrt{(1-s)^2+s^2\sigma^2}} = Z_0\cos\theta+\kappa\sin\theta,\\
+  \tan\theta &= \frac{s\,\sigma}{1-s},
+\end{aligned}
+  \label{eq:frame-angle}
+\end{equation}
+with the angle $\theta$ running from $0$ at the base to $\pi/2$ at the sources. It turns where the
+path passes from the width of the base to that of the posterior, at $1-s\approx\sigma$, so each
+coordinate has its own clock, set by its own width. In the frame the posterior is centred near zero
+with a width near one for every source, so the flow spends its capacity on what an interval per
+coordinate misses: correlations, tails and multiple modes.
 
 \subsection{A Loss Relative to the Posterior Width}
 \label{sec:method-fm}
 
-Given $Z_s$ and $s$ the network predicts, per coordinate, the mean $\hat Z_1$ and the log standard
-deviation $\log\tau$ of a Gaussian over the endpoint $Z_1$. Its velocity is the one that reaches
-the mean in the remaining path,
+The flow's target is the direction in which $W_s$ moves,
 \begin{equation}
-  \vnet = \frac{\hat Z_1 - Z_s}{1-s},
+  U = \frac{\dd W_s}{\dd\theta} = \kappa\cos\theta - Z_0\sin\theta .
   \label{eq:fm-velocity}
 \end{equation}
-and the network minimises the sum of the frame's likelihood $\mathcal L_{\rm frame}$ and the
-endpoint's negative log-likelihood, up to a constant and a factor of two,
+Given $X_s$ and $s$ the network predicts the mean $m$ of $U$ per coordinate, and minimises the sum of
+the frame's loss $\mathcal L_{\rm frame}$ and the squared error,
 \begin{equation}
-  \mathcal L = \mathcal L_{\rm frame} + \E\,\frac{1}{8S}\sum_{k,i}
-  \Bigl[\Bigl(\frac{Z_{1,ki}-\hat Z_{1,ki}}{\tau_{ki}}\Bigr)^2 + 2\log\tau_{ki}\Bigr],
+  \mathcal L = \mathcal L_{\rm frame} + \E\,\frac{1}{8S}\sum_{k,i}\bigl(U_{ki}-m_{ki}\bigr)^2,
   \label{eq:loss}
 \end{equation}
-with $k$ the slot and $i$ the coordinate, and the expectation over windows, draws of $Z_0$ and times uniform along the path. The two terms
-share the network but not their gradients: the frame sees only the first, and the flow reads the
-frame through a stop-gradient, so it cannot move the frame to ease its own task
-(\cref{app:fm-frame}). At the optimal $\tau$ the second term is, for every point, coordinate and
-source, a velocity loss divided by its own irreducible part,
+with the expectation over windows, draws of $Z_0$ and times. The frame enters $U$ through a
+stop-gradient, so the flow cannot move it to ease its own task (\cref{app:fm-frame}). Where the
+posterior is the frame's own normal, $W_s$ is a standard normal at every time, the mean of $U$ is
+zero and nothing has to move: the network learns only the departure from the frame.
+
+Given $X_s$, the velocity $u=X_1-Z_0$ of standard flow matching is an affine function of $U$. The
+second term is therefore, for every point, coordinate and source, a velocity loss in units set by
+the frame,
 \begin{equation}
-  \frac{(\vnet - u)^2}{\Var(u\mid Z_s,y,\fw)},\qquad u = Z_1 - Z_0 ,
+  (m - U)^2 = \frac{(\vnet - u)^2}{V_\sigma(s)},\qquad
+  V_\sigma(s) = \frac{\sigma^2}{(1-s)^2+s^2\sigma^2},
   \label{eq:fm-relative}
 \end{equation}
-because the factors of $1-s$ cancel (\cref{app:fm-loss}).
+with $\vnet$ the velocity that $m$ stands for and $V_\sigma$ the variance $u$ would have given $X_s$
+if the posterior were normal with standard deviation $\sigma$ (\cref{app:fm-loss}). A source the data
+pin down weighs as much as one whose posterior is its prior, with no weights over coordinates or
+sources: the frame has already measured each width. In the Gaussian model, with a frame as wide as
+the posterior and the times below, a model $w_m$ wide pays an excess proportional to
+$(w_m/w-w/w_m)^2$, which depends on the widths only through their ratio (\cref{prop:fm-sensitivity}).
 
-A source the data pin down therefore weighs as much as one whose posterior is its prior, with no
-weights over time or coordinates. In the
-Gaussian model the likelihood pays $2$ for every e-fold by which the model is too wide, whatever
-the true width: $\Delta L_{\rm nll}\simeq\ln(w_m^2/w^2)+w^2/w_m^2-1$ depends on the widths only
-through $w_m/w$. The frame brings the width to the order of one in $Z$, where the uniform sampler
-is exact in the model. Draws use \FlowMatchingOdeSteps{} midpoint steps of $\vnet$ and are mapped
-back by $X=\mu+\sigma Z$ (\cref{app:fm-sampling}). \Cref{app:fm} gives the derivations.
+Training times and sampler steps follow the same clock. A posterior of width $w$ forms at
+$1-s\approx w$, so training draws $1-s$ log-uniform over \FlowMatchingDecades{} decades, which gives every
+width the same share of the batch, and draws use \FlowMatchingOdeSteps{} Heun steps of
+$\dd W=m\,\dd\theta$ on a geometric grid of $1-s$, mapped back by $X=\mu+\sigma W$. In the Gaussian
+model this sampler returns every subband's ideal $f_0$ width to within \WarpFrameError{} even from the
+prior's frame, where uniform steps collapse them (\cref{fig:fm-sensitivity}, \cref{app:fm-sampling}).
+\Cref{app:fm} gives the derivations.

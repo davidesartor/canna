@@ -59,12 +59,12 @@ SlotFlow \citep{houba2025slotflow}, \acs*{nsf} per slot
   & \acs*{rjmcmc} \\
 \midrule
 this work, flow matching
-  & 2 to 16, fixed per run, ordered in $f_0$
+  & the \BandSlotsMin{} to \BandSlotsMax{} loudest of a full Galactic scene, ordered by \acs*{snr}
   & \rwyes & \rwyes & \rwno
   & full response; $A$, $E$, $T$; $\Tobs=\qty{\RelatedWorkTobs}{\year}$; $(f_0, \fdot, \Amp)$ from a
-    Galactic catalogue over \qtyrange{\RelatedWorkFzeroLow}{\RelatedWorkFzeroHigh}{\milli\hertz}; most sources
-    below the noise, visible ones at \acs*{snr} \numrange{\RelatedWorkSnrLow}{\RelatedWorkSnrHigh}
-  & joint \acs*{mcmc} \\
+    Galactic catalogue over \qtyrange{\RelatedWorkFzeroLow}{\RelatedWorkFzeroHigh}{\milli\hertz}; unresolved
+    sources marginalised, visible ones at \acs*{snr} \numrange{\RelatedWorkSnrLow}{\RelatedWorkSnrHigh}
+  & joint \acs*{mcmc}, at the top of the band \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -80,7 +80,7 @@ Neural density estimators enter it as fitted priors, proposals and compact catal
 fitted to one source's chains \citep{korsakova2024neural}; \citet{sasli2026learned} show on
 non-\ac{gb} benchmarks that learned birth proposals help once the fit has equilibrated rather than
 while it is assembled. We use the sampler only as a reference (\cref{app:evaluation,app:mcmc}), a
-joint \ac{mcmc} over all \rev{$8S$} parameters of each evaluation injection. A window
+joint \ac{mcmc} over all sources of a window, where they can be sampled. A window
 posterior from \acs{sbi} could in turn serve a global fit as a proposal or as the initial state of its
 chains.
 
@@ -88,10 +88,10 @@ chains.
 \label{app:related-globalfit}
 The Milky Way holds tens of millions of double white dwarfs in the \ac{lisa} band
 \citep{nelemans2001gravitational,korol2017prospects,lamberts2019predicting}; the simulated Galaxy
-behind our prior holds \num{\RatesCatalogue} between \qty{\PriorsFullLowMhz}{\milli\hertz} and
-\qty{\PriorsFullHighMhz}{\milli\hertz}. Over \qty{\ForwardModelTobsYears}{\year} that band spans
-about $10^6$ Fourier bins, and below a few millihertz a window of \RatesNarrowWindow{} bins holds
-\numrange{\RatesNarrowAllLo}{\RatesNarrowAllHi} of them (\cref{sec:gw-rates}). Only
+behind our prior holds \num{\RatesCatalogue} between \qty{\NoiseBandLow}{\milli\hertz} and
+\qty{\NoiseBandHigh}{\milli\hertz}. Over \qty{\ForwardModelTobsYears}{\year} that band spans
+about $10^6$ Fourier bins, and the interior of one of our windows holds up to \num{\BandOneAllHi} of them
+(\cref{sec:gw-rates}). Only
 \qty{\RelatedWorkVisibleShare}{\percent} reach an \ac{snr} of \RelatedWorkSnrLow{} alone in their window;
 the rest form a confusion foreground \citep{timpano2006characterizing,karnesis2021characterization}.
 Of order $10^4$ will be resolved, with eight parameters each: a posterior over some $10^5$
@@ -125,33 +125,29 @@ three times those of \ac{rjmcmc}. None of these has, to our knowledge, been exte
 posterior over more than two sources under the \ac{lisa} response.
 
 \paragraph{Crowding.}
-Our sources are drawn from the prior, not placed by hand, and \cref{fig:related-crowding} shows what
-that implies. Over the whole band the closest two sources of a window are a median
-\RelatedWorkClosestFull{} bins apart, and \qty{\RelatedWorkCloserFull}{\percent} of windows hold a
-pair closer than Delmond et al.'s hardest. A window is $4R$ bins wide, so the median doubles from one
-subband to the next, from \RelatedWorkClosestLowTail{} bins in the low tail to
-\RelatedWorkClosestHighTail{} in the high tail, and \qty{\RelatedWorkSubBinCore}{\percent} of core
-windows hold a pair within one bin. Among the Galaxy's resolvable sources overlap is rarer: fewer
-than \qty{1}{\percent} of pairs above \ac{snr} 7 have a match above one half after a year
-\citep{littenberg2020global}.
+Our scenes are drawn from the catalogue, not placed by hand, and \cref{fig:related-crowding} shows what that implies for
+the slots. How many of them hold a source above \ac{snr} \RelatedWorkSnrLow{} depends on the subband
+(\cref{sec:narrow-band-slots}), and so does how close these visible sources sit: where a window holds two or more, the
+closest two are a median \RelatedWorkClosestTwo{} bins apart in subband 2, \RelatedWorkClosestThree{} in subband 3,
+\RelatedWorkClosestFour{} in subband 4 and \RelatedWorkClosestFive{} in subband 5. Of those windows,
+\qtylist{\RelatedWorkCloserTwo;\RelatedWorkCloserThree;\RelatedWorkCloserFour;\RelatedWorkCloserFive}{\percent} hold a
+pair closer than Delmond et al.'s hardest. Nearness in frequency is not yet confusion: sources of different sky position
+within one bin can have distinct waveforms, and fewer than \qty{1}{\percent} of the pairs above \ac{snr} 7 have a match
+above one half after a year \citep{littenberg2020global}.
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=3.25in]{figures/crowding.pdf}
-\caption{How crowded the training windows are: the distribution of the closest $f_0$ separation
-among the \RelatedWorkSourcesWord{} sources of a window, over \RelatedWorkCrowdingWindows{}
-training windows (\cref{eq:priors-window}) of the whole band at $R=\NarrowBandHighFreqR$ (the full run) and
-of each of its five subbands at the subband's own $R$ (\cref{tab:narrow-band-bands}), in each analysis's own
-bins of $1/\Tobs$ (\qty{\RelatedWorkDelmondTobs}{\year} for \citet{delmond2026neural},
-\qty{\RelatedWorkTobs}{\year} here). Vertical lines: the two source pairs of
-\citet{delmond2026neural}, \RelatedWorkDelmondEasiest{} bins apart (close to \ac{mcmc}) and
-\RelatedWorkDelmondHardest{} (broad, sometimes biased). Over the whole band
-\qty{\RelatedWorkCloserFull}{\percent} of windows hold a pair closer than their hardest one; per
-subband from low to high $f_0$, \qtylist{\RelatedWorkCloserLowTail;\RelatedWorkCloserLowFreq;\RelatedWorkCloserCore;\RelatedWorkCloserHighFreq;\RelatedWorkCloserHighTail}{\percent}.}
+\includegraphics[width=\textwidth]{figures/slots.pdf}
+\caption{Who fills the slots, over \BandSlotWindows{} simulated windows per subband. (a) \Ac{snr} of the source in each
+slot, in order of $\tilde\snr$: median and 10--90\% range; dashed, \ac{snr} \RelatedWorkSnrLow. (b) Distance in $f_0$ between the
+closest two visible sources of a window, over the windows that hold at least two, for subbands 2--4 (subbands 1 and 5
+rarely have two); grey, below one bin. Vertical lines, the two source pairs of \citet{delmond2026neural}, each in the bins
+of its own analysis (\qty{\RelatedWorkDelmondTobs}{\year} for theirs, \qty{\RelatedWorkTobs}{\year} here):
+\RelatedWorkDelmondEasiest{} bins (close to \ac{mcmc}) and \RelatedWorkDelmondHardest{} (broad, sometimes biased).}
 \label{fig:related-crowding}
 \end{figure}
 
-Overlap costs the flow width. On the narrow band, sources at $\snr\ge7$ whose nearest injected
+Overlap costs the flow width. On the narrow band of the earlier configuration (\cref{app:earlier}), sources at $\snr\ge7$ whose nearest injected
 neighbour is more than \ResultsSepFarBins{} bins away have $f_0$ posteriors \ResultsNarrowFourSepFar{}
 ($S=4$) and \ResultsNarrowEightSepFar{} ($S=8$) times the joint \ac{mcmc}'s width; within
 \ResultsSepCloseBins{} bins, \ResultsNarrowFourSepClose{} and \ResultsNarrowEightSepClose{} times
@@ -183,15 +179,14 @@ label switching
     ordered sources \citep{delmond2026neural}; slots matched to injections in the loss
     \citep{houba2025slotflow}; permutation-equivariant models with optimal-transport
     couplings \citep{klein2023equivariant,tong2024improving}
-  & slots ordered in $f_0$ as in the global fit, so that each slot has a frame of its own
-    (\cref{app:chart-slots}); the ordering folds the posterior at a boundary between close sources \\
+  & slots ordered from loud to faint, so that each slot has a frame of its own and the faintest are the ones cut
+    (\cref{app:chart-slots}); two sources of nearly equal \acs*{snr} swap slots \\
 objective and base
   & flow matching \citep{lipman2023flow,dax2023flow}, with fixed time weights
     \citep{karras2022elucidating,kingma2023understanding}; a point-estimate endpoint
     \citep{yim2023fast}
-  & a Gaussian base placed and scaled per source by a frame read off the data, and an endpoint
-    Gaussian trained on its likelihood, which weights each point's error by its own irreducible
-    part \citep{kendall2018multi} (\cref{app:fm}) \\
+  & a target placed and scaled per source by a frame read off the data, whose ends are the \qty{10}{\percent} and
+    \qty{90}{\percent} quantiles of the marginal, trained with the pinball loss (\cref{app:fm}) \\
 network
   & Dingo-T1 reads the strain as tokens \citep{kofler2026flexible}; the Simformer is a transformer
     over parameters and data \citep{gloeckler2024allinone}; t-\acs*{fmpe} generates a variable number
@@ -217,8 +212,8 @@ for ground-based detectors \citep{chua2020learning,green2020gravitational,green2
 and for \ac{lisa}'s massive black-hole binaries \citep{du2024advancing,liang2024rapid,spadaro2026accurate}, but
 their overlapping-signal analyses cover pairs
 \citep{langendorff2023normalizing,alvey2023crowded,papalini2025can}, and \citet{papalini2025can}, the
-closest in spirit, use a discrete flow, a fixed pair and neither a per-source frame nor ordered
-slots. And the one precedent for a data-dependent frame, labrador \citep{roulet2026domain}, heterodynes the data against
+closest in spirit, use a discrete flow, a fixed pair and neither a per-source frame nor slots
+ordered by loudness. And the one precedent for a data-dependent frame, labrador \citep{roulet2026domain}, heterodynes the data against
 a reference waveform and folds the parameter space to remove multimodality, but takes its reference
 from a per-event optimisation where our frame comes from the network.
 

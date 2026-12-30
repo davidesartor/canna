@@ -1,12 +1,10 @@
-"""figures/priors.pdf: the per-source prior in three panels (2026-11-20, user's layout).
+"""figures/priors.pdf: the source prior in three panels.
 
-(a) Corner of (log f0, log fdot, log A) over the full band, the catalogue prior's own windows (visible_snr = 0):
-    the drawn sources in blue, those at SNR >= 7 in red (contours), and the SNR = 7 line in grey in the joints.
+(a) Corner of (log f0, log fdot, log A) over the whole Galaxy (grey), the sources at SNR >= 7 (blue) and the
+    amplitude at which an average source reaches SNR 7 (orange).
 (b) The sky prior in ecliptic (lambda, beta), Mollweide: the bulge and the two discs, each in its own shade.
 (c) The orientation angles: the orbit's plane inclined by iota to the sky, psi to the line of nodes, phi0 along
     the orbit.
-
-The drawn sources are cached in data/figures/priors-draws.npz (local only), so restyling never re-simulates.
 """
 
 import json
@@ -14,16 +12,14 @@ import math
 
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.colors import LinearSegmentedColormap, to_rgb
-from matplotlib.patches import Patch
+from matplotlib.colors import to_rgb
 
 import style
+from canna.lisa.physics import SOURCE_COVARIANCE, SOURCE_MEAN
+from canna.lisa.problem import F0_BAND, LisaGB, amplitude_unit
 
 VISIBLE_SNR = 7.0
-WINDOWS = 8192
-DRAWS = style.PAPER / "data/figures/priors-draws.npz"
 REPORT = style.REPO / "reports/prior/f0-fdot-amplitude/data/f0-fdot-amplitude.json"
-PRIOR_SHADES = [style.BLUE_RAMP[0], style.BLUE_RAMP[2]]  # the 86% and 39% regions of the drawn sources
 SKY_PARTS = {  # component index in physics.SKY_WEIGHTS: (label, colour, top alpha), drawn in this order
     1: ("thick disc", style.AQUA, 0.55),
     2: ("thin disc", style.BLUE, 0.95),
@@ -31,49 +27,20 @@ SKY_PARTS = {  # component index in physics.SKY_WEIGHTS: (label, colour, top alp
 }
 
 
-def draw_sources() -> dict:
-    """WINDOWS full-band windows centred by the catalogue's f0 marginal, their sources and each one's SNR alone."""
-    import jax
-    import jax.random as jr
-
-    from canna.lisa import config
-    from canna.lisa.problem import LisaGB, sample_f
-    from canna.lisa.simulator import sample_physical, source_snrs
-
-    problem = LisaGB(**config.load("full-B").problem | dict(visible_snr=0.0))
-
-    def one(key):
-        key_f, key_p = jr.split(key)
-        f = sample_f(problem, key_f)
-        p = sample_physical(problem, key_p, f)
-        return p, source_snrs(problem, p, f)
-
-    p, snr = jax.lax.map(one, jr.split(jr.key(0), WINDOWS), batch_size=256)
-    p, snr = np.asarray(p).reshape(-1, 8), np.asarray(snr).ravel()
-    out = dict(
-        log_f0=np.log10(p[:, 0]),
-        log_fdot=np.log10(p[:, 1]),
-        log_a=np.log10(p[:, 2]),
-        snr=snr,
-        f0_range=np.asarray(problem.f0_range),
-    )
-    DRAWS.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(DRAWS, **out)
-    return out
-
-
 style.setup()
-d = dict(np.load(DRAWS)) if DRAWS.is_file() else draw_sources()
-x = np.stack([d["log_f0"], d["log_fdot"], d["log_a"]], axis=1)
+d = np.load(style.PAPER / "data/figures/catalogue.npz")
+x = np.log10(d["p"][:, :3])
 visible = d["snr"] >= VISIBLE_SNR
 report = json.loads(REPORT.read_text())
-curves = report["bands"]["full"]["curves"]
-curve_f0, curve_a7 = np.asarray(curves["log_f0"]), np.asarray(curves["amp_snr7"])
-mean, cov = np.asarray(report["prior"]["mean"]), np.asarray(report["prior"]["cov"])
+sky_average = report["sky_average"]
+curve_f0 = np.linspace(*np.log10(F0_BAND), 200)
+squared_snr = np.interp(curve_f0, np.log10(sky_average["f0"]), sky_average["galactic"]["C"])
+curve_a7 = np.log10(VISIBLE_SNR * np.asarray(amplitude_unit(LisaGB(), 10**curve_f0)) / np.sqrt(squared_snr))
+mean, cov = SOURCE_MEAN, SOURCE_COVARIANCE
 
 
 def a7(log_f0):
-    """log10 A at which a source of sky- and orientation-average response reaches SNR 7 (the report's curve)."""
+    """log10 A at which a source of sky- and orientation-average response reaches SNR 7."""
     return np.interp(log_f0, curve_f0, curve_a7)
 
 
@@ -91,20 +58,6 @@ def threshold_gap(coords: dict) -> np.ndarray:
     log_f0 = known[0] if 0 in known else conditional_mean(known, 0, stacked)
     log_a = known[2] if 2 in known else conditional_mean(known, 2, stacked)
     return log_a - a7(log_f0)
-
-
-def mass_levels(h: np.ndarray, shares=(0.86, 0.39)) -> list[float]:
-    """Density levels enclosing the given shares of a 2-D histogram's mass."""
-    flat = np.sort(h.ravel())[::-1]
-    cum = np.cumsum(flat) / flat.sum()
-    return [flat[np.searchsorted(cum, s)] for s in shares]
-
-
-def smooth(h: np.ndarray) -> np.ndarray:
-    k = np.array([1, 4, 6, 4, 1]) / 16
-    for axis in (0, 1):
-        h = np.apply_along_axis(lambda r: np.convolve(r, k, mode="same"), axis, h)
-    return h
 
 
 FIG_H = 2.85
@@ -131,49 +84,43 @@ for r in range(3):
             ax.set_axis_off()
             continue
         ax.set_xlim(lo[c], hi[c])
-        ax.tick_params(labelsize=5, length=2, pad=1)
+        ax.tick_params(labelsize=6, length=2, pad=1)
         ticks = ([-4, -3], [-20, -16], [-24, -23, -22])
         ax.set_xticks(ticks[c])
         if r != c:
             ax.set_yticks(ticks[r])
-        if r == c:  # marginal: the prior (blue), the visible sources (red)
+        if r == c:  # marginals: the whole Galaxy, and its visible sources
             edges = np.linspace(lo[c], hi[c], 41)
-            ax.stairs(np.histogram(x[:, c], edges, density=True)[0], edges, color=PRIOR_SHADES[1], fill=True, lw=0, alpha=0.8)
-            ax.stairs(np.histogram(x[visible, c], edges, density=True)[0], edges, color=style.RED, lw=0.8)
+            style.area(ax, edges, np.histogram(x[:, c], edges, density=True)[0], style.MUTED)
+            style.area(ax, edges, np.histogram(x[visible, c], edges, density=True)[0], style.SOURCE)
             ax.set_yticks([])
             ax.spines["left"].set_visible(False)
-        else:  # joint: prior regions, visible sources, the SNR = 7 line
+        else:
             ax.set_ylim(lo[r], hi[r])
-            h, xe, ye = np.histogram2d(x[:, c], x[:, r], bins=60, range=[[lo[c], hi[c]], [lo[r], hi[r]]])
-            h = smooth(h)
-            levels = mass_levels(h)
-            xc, yc = 0.5 * (xe[1:] + xe[:-1]), 0.5 * (ye[1:] + ye[:-1])
-            ax.contourf(xc, yc, h.T, levels=[levels[0], levels[1], h.max() * 1.01], colors=PRIOR_SHADES)
-            # the visible sources' 39% and 86% regions, as red outlines (few sources: coarser, smoother)
-            hv, xv, yv = np.histogram2d(x[visible, c], x[visible, r], bins=30, range=[[lo[c], hi[c]], [lo[r], hi[r]]])
-            hv = smooth(smooth(hv))
-            ax.contour(0.5 * (xv[1:] + xv[:-1]), 0.5 * (yv[1:] + yv[:-1]), hv.T, levels=sorted(mass_levels(hv)),
-                       colors=style.RED, linewidths=[0.6, 1.0])
+            limits = [[lo[c], hi[c]], [lo[r], hi[r]]]
+            style.region(ax, x[:, c], x[:, r], style.MUTED, limits, bins=60)
+            # few visible sources: coarser, smoother
+            style.region(ax, x[visible, c], x[visible, r], style.SOURCE, limits, bins=40, passes=2)
             gx, gy = np.meshgrid(np.linspace(lo[c], hi[c], 300), np.linspace(lo[r], hi[r], 300))
-            ax.contour(gx, gy, threshold_gap({c: gx, r: gy}), levels=[0], colors=style.INK2, linewidths=0.9)
+            ax.contour(gx, gy, threshold_gap({c: gx, r: gy}), levels=[0], colors=style.THRESHOLD, linewidths=style.LINE)
         if r < 2:
             ax.set_xticklabels([])
         else:
-            ax.set_xlabel(names[c], fontsize=6, labelpad=1)
+            ax.set_xlabel(names[c], fontsize=6.5, labelpad=1)
         if c > 0 or r == 0:
             if r != c:
                 ax.set_yticklabels([])
         else:
-            ax.set_ylabel(names[r], fontsize=6, labelpad=1)
+            ax.set_ylabel(names[r], fontsize=6.5, labelpad=1)
 axes[0, 2].legend(
     handles=[
-        Patch(color=PRIOR_SHADES[1], label="prior"),
-        plt.Line2D([], [], color=style.RED, lw=1.0, label=rf"visible, SNR $\geq$ {VISIBLE_SNR:.0f}"),
-        plt.Line2D([], [], color=style.INK2, lw=0.9, label=rf"SNR $=$ {VISIBLE_SNR:.0f} on average"),
+        style.key(style.MUTED, "whole Galaxy"),
+        style.key(style.SOURCE, rf"visible, SNR $\geq$ {VISIBLE_SNR:.0f}"),
+        plt.Line2D([], [], color=style.THRESHOLD, lw=style.LINE, label=rf"SNR $=$ {VISIBLE_SNR:.0f} on average"),
     ],
     loc="upper right",
     bbox_to_anchor=(1.0, 1.08),
-    fontsize=5.5,
+    fontsize=6.3,
     frameon=False,
     handlelength=1.4,
     borderaxespad=0,
@@ -192,7 +139,7 @@ from canna.lisa.physics import (  # noqa: E402
 )
 
 ax = sub_b.add_subplot(projection="mollweide")
-sub_b.subplots_adjust(left=0.1, right=0.98, bottom=0.3, top=0.93)
+sub_b.subplots_adjust(left=0.15, right=0.98, bottom=0.3, top=0.93)
 ra = np.linspace(-math.pi, math.pi, 721)
 dec = np.linspace(-math.pi / 2, math.pi / 2, 361)
 RA, DEC = np.meshgrid(ra, dec)
@@ -219,17 +166,17 @@ for k, (label, colour, top_alpha) in SKY_PARTS.items():
 ax.pcolormesh(-RA[:, ::-1], DEC, image[:, ::-1], shading="auto", antialiased=False, rasterized=True)
 ax.grid(color=style.GRID, lw=0.5)
 ax.set_xticks(np.radians([-120, -60, 0, 60, 120]))
-ax.set_xticklabels([f"{t}°" for t in (120, 60, 0, 300, 240)], fontsize=5, color=style.INK2)
+ax.set_xticklabels([f"{t}°" for t in (120, 60, 0, 300, 240)], fontsize=6, color=style.INK2)
 ax.set_yticks(np.radians([-60, -30, 0, 30, 60]))
-ax.tick_params(axis="y", labelsize=5, colors=style.INK2)
+ax.tick_params(axis="y", labelsize=6, colors=style.INK2)
 ax.set_xlabel(r"ecliptic longitude $\lambda$", fontsize=6, labelpad=2)
-ax.set_ylabel(r"ecliptic latitude $\beta$", fontsize=6, labelpad=1)
+ax.set_ylabel(r"ecliptic latitude $\beta$", fontsize=6.5, labelpad=1)
 ax.legend(
-    handles=[Patch(color=c, alpha=0.8, label=f"{lab} ({SKY_WEIGHTS[k]:.0%})") for k, (lab, c, _) in reversed(SKY_PARTS.items())],
+    handles=[style.key(c, f"{lab} ({SKY_WEIGHTS[k]:.0%})") for k, (lab, c, _) in reversed(SKY_PARTS.items())],
     loc="upper center",
     bbox_to_anchor=(0.5, -0.17),
     ncol=2,
-    fontsize=5.5,
+    fontsize=6.3,
     frameon=False,
     handlelength=1.0,
     columnspacing=0.8,
@@ -255,7 +202,7 @@ def draw_orientation(ax, azim=65, elev=20, psi_deg=30, iota_deg=35, phi0_deg=75)
 
     # sky plane
     sq = S * np.array([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]])
-    ax.plot_trisurf(sq[:, 0], sq[:, 1], sq[:, 2], color="#e4e4e8", alpha=0.55, shade=False, zorder=0)
+    ax.plot_trisurf(sq[:, 0], sq[:, 1], sq[:, 2], color=style.FILL, alpha=0.8, shade=False, zorder=0)
     ax.plot(*np.vstack([sq, sq[:1]]).T, color=style.AXIS, lw=0.5, zorder=0.5)
     # the orbit: below the sky plane dashed and drawn first, its plane tinted, above the sky plane solid
     t = np.linspace(0, 2 * math.pi, 361)
@@ -264,7 +211,7 @@ def draw_orientation(ax, azim=65, elev=20, psi_deg=30, iota_deg=35, phi0_deg=75)
     ax.plot(*np.where(below[:, None], orbit, np.nan).T, color=style.BLUE, lw=0.9, ls=(0, (2.5, 1.5)), zorder=1)
     disc = np.vstack([np.zeros(3), orbit])
     tri = [[0, i, i + 1] for i in range(1, len(disc) - 1)]
-    ax.plot_trisurf(disc[:, 0], disc[:, 1], disc[:, 2], triangles=tri, color=style.BLUE_RAMP[1], alpha=0.35,
+    ax.plot_trisurf(disc[:, 0], disc[:, 1], disc[:, 2], triangles=tri, color=style.wash(style.SOURCE, 0.3), alpha=0.6,
                     shade=False, zorder=2)
     ax.plot(*np.where(~below[:, None], orbit, np.nan).T, color=style.BLUE, lw=1.2, zorder=3)
     # line of nodes: where the two planes meet
@@ -287,11 +234,11 @@ def draw_orientation(ax, azim=65, elev=20, psi_deg=30, iota_deg=35, phi0_deg=75)
             color=style.ORANGE, zorder=5.1)
     # phi0: along the orbit from the ascending node to the binary at the start of the observation
     path = arc(node, in_orbit, 0, phi0, R)
-    ax.plot(*path.T, color=style.GREEN, lw=1.6, zorder=6)
-    ax.quiver(*path[-6], *(path[-1] - path[-6]), color=style.GREEN, lw=1.6, arrow_length_ratio=1.0, zorder=6)
+    ax.plot(*path.T, color=style.ORANGE, lw=1.4, zorder=6)
+    ax.quiver(*path[-6], *(path[-1] - path[-6]), color=style.ORANGE, lw=1.4, arrow_length_ratio=1.0, zorder=6)
     ax.scatter(*path[-1], s=12, color=style.INK, zorder=7, depthshade=False)
     ax.text(*(1.4 * R * (math.cos(phi0 / 2) * node + math.sin(phi0 / 2) * in_orbit)), r"$\phi_0$", fontsize=7.5,
-            color=style.GREEN, zorder=7.1)
+            color=style.ORANGE, zorder=7.1)
     ax.view_init(elev=elev, azim=azim)
     ax.set_box_aspect((1, 1, 0.85), zoom=1.15)
     ax.set(xlim=(-S, S), ylim=(-S, S), zlim=(-1.0, 1.7))

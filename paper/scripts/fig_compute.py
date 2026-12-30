@@ -1,4 +1,4 @@
-"""Figure: step time and memory plan of every LisaFlow size on an A100, both bands."""
+"""Figure: step time and memory plan of every LisaFlow size on an A100, both window lengths."""
 
 import json
 
@@ -7,7 +7,8 @@ from style import plt
 
 STEP = style.REPO / "reports/benchmarks/step-time-memory/data"
 SIZES = ("XS", "S", "B", "L", "XL")
-BANDS = {"full": style.BLUE, "narrow": style.ORANGE}
+BANDS = {"full": style.SUBBANDS[3], "narrow": style.SUBBANDS[2]}
+WINDOWS = {"full": "512-bin window", "narrow": "256-bin window"}  # the benchmark's names of the two configurations
 LIMIT = dict(color=style.MUTED, lw=0.7, ls=(0, (1, 1.5)))
 
 
@@ -51,7 +52,7 @@ for band, color in BANDS.items():
         [r["step"] for r in rows],
         color=color,
         marker="o",
-        label=f"{band} band",
+        label=WINDOWS[band],
     )
     for r in rows:
         if r["micro"] > 1:
@@ -80,7 +81,7 @@ for band, color in BANDS.items():
 left = min(PARAMS_BY_SIZE.values())
 for level, name in (
     (check["full-B"]["limit"], "usable memory of the A100"),
-    (check["full-B"]["draw_plan"], "simulated full-band batch alone"),
+    (check["full-B"]["draw_plan"], "simulated 512-bin batch alone"),
 ):
     ax_memory.axhline(level, **LIMIT)
     style.direct_label(ax_memory, left, level, name, dx=0, dy=2, va="bottom")

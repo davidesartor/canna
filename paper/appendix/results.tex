@@ -1,15 +1,15 @@
 % =======================================================================================
-\section{Results}
+\section{Results of the Earlier Configuration}
 \label{app:results}\label{app:results-narrow}\label{app:results-full}
 % =======================================================================================
 % Numbers: scripts/numbers_results.py -> numbers/results.tex; figure: scripts/fig_results.py.
 % Input: data/runs/source-count.json (local), from scripts/import_runs.py over outputs/runs/261103-*.
 
-This appendix holds the evidence behind \cref{sec:experiments}: the six training runs and which
+This appendix concerns the earlier configuration of \cref{app:earlier} and holds the evidence behind it: the six training runs and which
 model of each problem is reported, the width and JS-divergence tables against the joint chains, the
 validation pass with its data-space ranks, one corner plot per model, and the longer-run forks
-that qualify the comparison. Every run uses the B network (\cref{app:network}), the recipe of
-\cref{app:training} and the priors of \cref{app:priors}, and is evaluated on its own eval
+that qualify the comparison. Every run uses the B network (\cref{app:network}), the optimiser of
+\cref{app:training} and the priors of \cref{app:priors,app:earlier-windows}, and is evaluated on its own eval
 catalogue of \EvaluationInjections{} windows log-uniform over its band
 (\cref{app:evaluation-injections}) against the joint chains of the same injections and noise
 (\cref{app:mcmc}). Widths are $1.4826\,\MAD$ of the draws, after relabelling to the truth and folding
@@ -40,7 +40,7 @@ band & $S$ & steps [M] & epochs & warmup & hours & outcome & best NLL (epoch) \\
 Five runs trained to their end with every loss finite. The full-band run with $S=4$ diverged at
 epoch \ResultsFullFourDivergedEpoch, just before its cooldown, after isolated single-step spikes of
 the frame's loss (\cref{app:training-optimiser}). We report its continuation from the snapshot at
-epoch 44 with the Student-t frame loss of \cref{app:fm-frame}, which trained the remaining epochs and
+epoch 44 with the Student-t frame loss of \cref{app:earlier-frame}, which trained the remaining epochs and
 the cooldown with every loss finite and is evaluated at its last checkpoint, epoch \ResultsEpochs;
 the best-checkpoint rule reads the logged, Gaussian frame loss, which does not compare across the
 switch.
@@ -94,12 +94,12 @@ model & \acs{snr} & $n$ & $f_0$ & $\log\fdot$ & $\log\Amp$ & $\alpha$ & $\delta$
 source \ac{snr}, for the models of \cref{tab:results-widths}. (c)~The
 eval-catalogue loss of the cooldown forks against the epoch at which their cooldown starts, and of the
 main runs at theirs (\cref{app:results-forks}); the full band with $S=4$ has no cooled main run (its Student-t continuation's
-logged loss does not compare, \cref{app:fm-frame}).}
+logged loss does not compare, \cref{app:earlier-frame}).}
 \label{fig:results}
 \end{figure}
 
-\Cref{tab:results-widths} is the evidence for the narrow- and full-band subsections of
-\cref{sec:experiments}. Two further readings of it do not appear there. The loud draws of the full
+\Cref{tab:results-widths} is the evidence for
+\cref{sec:results-narrow,sec:results-full}. Two further readings of it do not appear there. The loud draws of the full
 band are off-peak in $f_0$ for \qty{\ResultsFullFourOff}{\percent}, \qty{\ResultsFullEightOff}{\percent}
 and \qty{\ResultsFullSixteenOff}{\percent} of the $S=4$, 8 and 16 models, against
 \qty{\ResultsFullFourMcmcOff}{\percent}, \qty{\ResultsFullEightMcmcOff}{\percent} and
@@ -271,7 +271,7 @@ closest pair at $\snr\ge7$ if there is none). Each plot shows $f_0$, $\ln\Amp$ a
 of both sources as offsets from the truth, the sources in $f_0$ order and folded in $(\psi,\phi_0)$;
 the axes span the central \qty{96}{\percent} of the flow and the chains together, so a few far-tail
 draws fall outside. The legend gives the window, the two \acp{snr} and their separation.
-The corner of the main text (\cref{fig:corner-narrow-4}) is chosen differently: all four sources of the
+\Cref{fig:corner-narrow-4} is chosen differently: all four sources of the
 window, among those whose four sources are visible, where the flow overlaps the chains best.
 
 \begin{figure*}[p]
@@ -338,7 +338,7 @@ the chains sit on it. Contours as in \cref{fig:corner-narrow-2}.}
 \caption{Eval-catalogue loss / flow over joint-\ac{mcmc} $f_0$ width at $\snr=15$--40, for the forks that
 start their cooldown at epochs 4 to 32, and for the main run, which starts it at the planned
 \qty{80}{\percent} of its \ResultsEpochs{} epochs; in brackets the epoch evaluated. Full $S=4$'s main column is
-its Student-t continuation from epoch 44, whose logged loss does not compare (n/c, \cref{app:fm-frame}).}
+its Student-t continuation from epoch 44, whose logged loss does not compare (n/c, \cref{app:earlier-frame}).}
 \label{tab:results-forks}
 \small
 \begin{tabular}{@{}lccccc@{}}

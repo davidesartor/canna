@@ -134,11 +134,14 @@ envelopes of \cref{eq:forward-model-slow} before the transform. The noise-orthog
   A = \frac{Z-X}{\sqrt2},\qquad E = \frac{X-2Y+Z}{\sqrt6},\qquad T = \frac{X+Y+Z}{\sqrt3}.
   \label{eq:forward-model-aet}
 \end{equation}
+Our implementation agrees with the expressions of \citet{babak2021lisa} to a relative error of at most
+\num{\ForwardModelTdiMaxLow} up to \qty{\ForwardModelTdiLowMhz}{\milli\hertz}; the median error is
+\num{\ForwardModelTdiMedianHigh} between \ForwardModelTdiHighLoMhz{} and \qty{\ForwardModelTdiHighHiMhz}{\milli\hertz}.
 
 \subsection{Windows}
 \label{app:forward-model-windows}
 
-A window $w$ is $K = \ForwardModelWindowResponses{}R$ consecutive bins with first bin and centre
+A window $w$ is $K = \BandWindowResponses{}R$ consecutive bins with first bin and centre
 \begin{equation}
   k_0(\fw) = \ForwardModelWindowStride{}\,\operatorname{rint}\Bigl(\frac{\fw\Tobs - K/2}{\ForwardModelWindowStride{}}\Bigr),
   \qquad \fw = \frac{k_0 + K/2}{\Tobs}.
@@ -147,34 +150,40 @@ A window $w$ is $K = \ForwardModelWindowResponses{}R$ consecutive bins with firs
 A source's response fills bins $q-R/2,\dots,q+R/2-1$, which lie inside the window when
 $k_0+R/2\le q\le k_0+K-R/2$. Since both bounds are integers this holds whenever $f_0\Tobs$ lies
 between them, so a guard band of $R/2$ bins at each edge leaves an interior of
-$\ForwardModelInteriorResponses{}R$ bins in which a source belongs to the window,
+$R$ bins in which a source belongs to the window,
 \begin{equation}
-  \max\Bigl(\frac{k_0 + R/2}{\Tobs},\, f_{\min}\Bigr) \le f_0 \le
-  \min\Bigl(\frac{k_0 + K - R/2}{\Tobs},\, f_{\max}\Bigr).
+  \frac{k_0 + R/2}{\Tobs} \le f_0 \le \frac{k_0 + K - R/2}{\Tobs}.
   \label{eq:forward-model-window-interior}
 \end{equation}
-The window index is clipped to the range whose interiors just cover the band.
+Interiors tile the band, and are not clipped at the edges of a subband: a window centred near an edge infers sources of
+the next subband too, with the $R$ of its own.
 
 \subsection{Accuracy of the Truncated Response}
 \label{app:forward-model-accuracy}
 
-Against a \num{\ForwardModelReferencePoints}-point reference, the $R$-bin response keeps a source's
-power: at most \qty{\ForwardModelNarrowTruncOutsideMax}{\percent} lies outside its $R$ bins and the
-\ac{snr} is kept to \num{\ForwardModelFullTruncRhoDev}. It does not keep the exact shape of the
-spectrum, because the rectangular window leaks a tone that falls between bins: the median error is
-\qty{\ForwardModelNarrowTruncRelMedian}{\percent} (narrow band) and
-\qty{\ForwardModelFullTruncRelMedian}{\percent} (full band), below \qty{1}{\percent} on a bin centre
-and up to \qty{\ForwardModelNarrowTruncRelOffBin}{\percent} halfway between bins
-(\cref{fig:forward-model}). Training, the test injections and the reference \ac{mcmc} share this
-response, so the comparison between the flow and the chains is unaffected.
+Each subband takes the smallest power of two $R$ at which \qty{\BandSharePercent}{\percent} of the visible sources
+keep at least \qty{\BandKeepPercent}{\percent} of their $\snr^2$ in their $R$ bins
+(\cref{fig:forward-model}b, \cref{sec:narrow-band-bands}). With half the $R$ the same share would lose up to \BandOneLostHalf,
+\BandTwoLostHalf, \BandThreeLostHalf, \BandFourLostHalf{} and \qty{\BandFiveLostHalf}{\percent} in subbands 1 to 5. The response keeps the power but not the exact shape of the
+spectrum, because the rectangular window leaks a tone that falls between bins. Against a
+\num{\ForwardModelReferencePoints}-point response, the median error of the loudest source of a window falls from
+\qty{\TruncOneMedian}{\percent} in subband 1 to \TruncTwoMedian, \TruncThreeMedian, \TruncFourMedian{} and
+\qty{\TruncFiveMedian}{\percent} in subbands 2 to 5; in subbands 2 to 4 its median is at most
+\qty{\TruncCoreOnBin}{\percent} on a bin centre and at most \qty{\TruncCoreOffBin}{\percent} halfway between bins
+(\cref{fig:forward-model}a). The difference between the two responses has itself an \ac{snr} above 1 for \ForwardModelOneResidual,
+\ForwardModelTwoResidual, \ForwardModelThreeResidual, \ForwardModelFourResidual{} and
+\qty{\ForwardModelFiveResidual}{\percent} of the four loudest sources of a window. Training, the test injections and the reference \ac{mcmc} share this response, so the
+comparison between the flow and the chains is unaffected; an analysis of real data would need the leakage modelled, by a
+taper or by more bins.
 
 \begin{figure}[t]
   \centering
   \includegraphics{figures/forward-model.pdf}
-  \caption{The error of the truncated response is leakage between bins. (a)~Each source's relative error against a
-  \num{\ForwardModelReferencePoints}-point response, against its signed offset from the nearest bin
-  centre: below \qty{1}{\percent} on a bin centre, several per cent halfway (narrow band orange,
-  full band blue; 1024 of \num{4096} prior sources per band). (b)~The median and 16--84\% range of
-  that error over a ladder of $R$, falling close to $R^{-1/2}$, with each band's own $R$ dashed.}
+  \caption{What the truncated response loses. (a)~Relative error of the $R$-bin response against a
+  \num{\ForwardModelReferencePoints}-point one, against the offset of $f_0$ from the nearest bin, for the loudest
+  source of simulated windows of each subband. The error is leakage between bins, smallest on a bin
+  centre. (b)~Share of a source's $\snr^2$ outside its $R$ bins, the value that
+  \qty{\BandSharePercent}{\percent} of visible sources stay below, against $R$. Filled markers are the $R$ of each
+  subband, the dashed line the \qty{\BandLostPercent}{\percent} limit.}
   \label{fig:forward-model}
 \end{figure}

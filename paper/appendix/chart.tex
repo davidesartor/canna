@@ -6,7 +6,7 @@
 This appendix defines the flow coordinates of \cref{sec:method-chart}, the map from a window's
 physical sources to $\R^{\ChartCoords{}S}$, and derives the properties the main text relies on:
 the four phase copies of a source map to one point, the helicity amplitudes make the likelihood
-Gaussian, the coordinates are flat, and the slots in order of $f_0$ remove the labelling. It opens
+Gaussian, the coordinates are flat, and the slots in order of \ac{snr} remove the labelling. It opens
 with the symmetries the chart removes and ends with the slot ordering. The chart depends on the
 window through its centre frequency $\fw$, so converting between physical and flow coordinates
 always needs the $\fw$ of the observation. \Cref{fig:chart} shows what the chart does to the prior.
@@ -31,12 +31,11 @@ so every source's posterior has four exact copies in $(\psi,\phi_0)\in[0,2\pi)^2
 
 \paragraph{Exchangeable sources.}
 The sources are independent and identically distributed and enter the likelihood through their
-sum, so the likelihood is invariant under the \rev{$S!$ relabellings ($\PriorsPermutations{}$ for $S=\PriorsSources{}$)}: the
+sum, so the likelihood is invariant under the $S!$ relabellings of any $S$ of them: the
 label-switching problem of mixture models \citep{stephens2000dealing,jasra2005markov}, which
 \ac{mcmc} analyses of gravitational-wave sources meet as well \citep{buscicchio2019label}. With
-\cref{eq:psi-phi-symmetry}, every mode of an unordered posterior has
-\rev{$S!\,4^S$ equivalent copies, $\num{\PriorsCopies}$ for $S=\PriorsSources{}$}. The
-chart folds the phase copies (\cref{app:chart-helicity}), and the slots in order of $f_0$ remove
+\cref{eq:psi-phi-symmetry}, every mode of an unordered posterior has $4^S S!$ equivalent copies, \num{\PriorsCopies} for four sources. The
+chart folds the phase copies (\cref{app:chart-helicity}), and the slots in order of \ac{snr} remove
 the permutations (\cref{app:chart-slots}).
 
 \subsection{The Map}
@@ -62,12 +61,11 @@ the prior has mass.
 \paragraph{Frequency.}
 $[f_{\rm lo}, f_{\rm hi}]$ is the window interior of \cref{eq:priors-interior}. A window is
 narrow against the prior's spread in $\log f_0$ (\cref{app:priors-sources}), so $x_f$ is close to
-$\Unif(-1,1)$: its standard deviation is \ChartXfStd{} in both bands, against $1/\sqrt3$. One unit
-of $x_f$ spans $(4R-R)/2$ bins, \ChartBinsPerUnitNarrow{} in the narrow band and
-\ChartBinsPerUnitFull{} in the full band. The flow always predicts an order-one position inside the
+$\Unif(-1,1)$. One unit of $x_f$ spans $R/2$ bins, from \WarpOneBinsPerUnit{} in subband 1 to
+\WarpFiveBinsPerUnit{} in subband 5. The flow always predicts an order-one position inside the
 window; the absolute frequency reaches the network through its conditioning on $\fw$
-(\cref{app:network}). In single precision, $x_f$ resolves \num{\ChartFThirtyTwoBinsFull} bins near
-the window edges in the full band, far below any posterior width.
+(\cref{app:network}). In single precision, $x_f$ resolves \num{\WarpFiveResolution} bins near
+the window edges in subband 5, far below any posterior width.
 
 \paragraph{Drift.}
 $\log_{10}\fdot$ is standardised by its conditional mean and standard deviation given $f_0$ under
@@ -129,10 +127,9 @@ $\snr^2\propto\lvert\zeta_+\rvert^2+\lvert\zeta_-\rvert^2\propto 1+6\cos^2\iota+
 \end{equation}
 where $16/5$ is the average of the numerator over $\cos\iota$ and $C = \rev{\NoiseCGalactic{}}$ is the
 mean of $\kappa^2$ over the \rev{Galactic} sky prior. The drawn sources follow \cref{eq:chart-kappa}
-within \qty{\ChartKappaLawRms}{\percent} root-mean-square; $\kappa$ runs from \ChartKappaNarrowLow{}
-(edge-on) to \ChartKappaNarrowHigh{} (face-on) in the narrow band and from \ChartKappaFullLow{} to
-\ChartKappaFullHigh{} in the full band (1st and 99th percentiles), where the response departs from
-its low-frequency limit. The $\operatorname{asinh}$ warp of the radius is linear for faint
+within \qty{\ChartKappaLawRms}{\percent} root-mean-square; $\kappa$ runs from \ChartKappaLow{}
+(edge-on) to \ChartKappaHigh{} (face-on) in subband 3, and from \ChartKappaTopLow{} to
+\ChartKappaTopHigh{} in subband 5 (1st and 99th percentiles). The $\operatorname{asinh}$ warp of the radius is linear for faint
 amplitudes and logarithmic for loud ones, so a source's coordinates stay of order one from the
 noise floor to the loudest sources.
 
@@ -211,14 +208,14 @@ uniform and independent of the other parameters under the prior, as $\phi_0$ is.
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/chart.pdf}
-  \caption{The helicity chart on prior draws. (a)~Narrow-band sources by the radii of their two
+  \caption{The helicity chart on prior draws. (a)~The sources to infer in
+  subband 3 by the radii of their two
   helicity amplitudes, coloured by $\lvert\cos\iota\rvert$. Face-on sources lie far from the
   diagonal, their weak helicity orders of magnitude below the dominant one. (b)~\ac{snr} per unit
   amplitude of the same sources against inclination, with the sky-averaged law
-  \cref{eq:chart-kappa} (line). (c)~The prior's marginal in each of the \ChartCoords{} flow
-  coordinates, narrow band orange and full band blue, with the full band's closed-form marginal
-  dashed where it exists. The $z_\pm$ densities are on a logarithmic axis; their spike at zero is
-  the many sources far below one noise unit.}
+  \cref{eq:chart-kappa} (black line). (c)~The \ChartCoords{} flow coordinates of the sources to infer, the
+  $S$ loudest of each training window, by subband. The $z_\pm$ densities are on a logarithmic
+  axis; the spike at zero is the inferred sources that are still below the noise.}
   \label{fig:chart}
 \end{figure*}
 
@@ -229,18 +226,17 @@ All \ChartCoords{} coordinates are flat: the flow acts on $\R^{\ChartCoords{}}$ 
 no manifold, no angle with a branch cut and no exponential or logarithm map. The flow-matching
 path between a base point and a target is the straight line of constant velocity
 (\cref{app:fm}), and the sampler's steps stay in the chart whatever the network predicts. The
-frame of \cref{app:fm-frame} is an affine map per coordinate, so a straight path in the frame is a
-straight path in the chart. Neither training nor sampling evaluates a density of the prior, and
+frame of \cref{app:fm-frame} shifts and scales the flow's target, one coordinate at a time, and leaves the path as it is. Neither training nor sampling evaluates a density of the prior, and
 the chart's Jacobian never enters.
 
 The pushed-forward prior is not simple, but it is well scaled (\cref{fig:chart}c): $x_f$ is close
-to uniform, the drift and sky coordinates have standard deviations between \ChartUnitStdLow{} and
-\ChartUnitStdHigh{}, and no pair of the \ChartCoords{} coordinates is correlated by more than
-$\lvert r\rvert = \ChartMaxCorr{}$ over \ChartPriorDraws{} prior sources per band. The helicity
-components are the exception: in noise units the prior's sources are faint, and their standard
-deviations lie between \ChartZStdLow{} and \ChartZStdHigh{}. The scale that matters for them is the
-posterior's, about one noise unit for every source the data resolve. The frame starts from these
-prior moments and is trained to the posterior's (\cref{app:fm-frame}), so the flow sees every
+to uniform, and over the sources to infer in subbands 2 to 4 the drift has a standard deviation of
+\InferredDriftLow--\InferredDriftHigh{} and the sky of \InferredSkyLow--\InferredSkyHigh{}. Taking the
+loudest sources shifts the mean drift, since they are the heavier and faster ones. The helicity components have
+standard deviations of \InferredHelicityLow--\InferredHelicityHigh{} with heavy tails, and no pair of the
+\ChartCoords{} coordinates is correlated by more than $\lvert r\rvert = \InferredMaxCorrelation{}$. The scale that matters for them is the
+posterior's, about one noise unit for every source the data resolve. The frame starts from the
+prior's moments and is trained to the posterior's quantiles (\cref{app:fm-frame}), so the flow predicts every
 coordinate on the posterior's scale, whatever its scale under the prior.
 
 A flat chart of the sphere distorts lengths away from $b=0$, but the prior sits near the galactic
@@ -248,27 +244,48 @@ plane, where the distortion is small, and little of its mass lies at the poles o
 longitude. A Riemannian flow on the product of the sphere and the phase torus would remove both at
 the cost of geodesic paths and exponential maps.
 
-\subsection{Sources in Frequency Order}
+\subsection{Sources in Order of SNR}
 \label{app:chart-slots}
 
-The $S$ sources of a window are exchangeable under the prior and the likelihood
-(\cref{app:priors-symmetries}), so every mode of the posterior has $S!$ copies, one per labelling.
-We break the symmetry by an ordering: the slots hold the sources in order of $f_0$, in training
-targets and in the frame (\cref{app:fm}), and the flow learns the posterior restricted to
-$f_{0,1}\le\dots\le f_{0,S}$, which has one copy of each mode. This is the label-switching remedy
-of mixture models \citep{stephens2000dealing,jasra2005markov} and the ordering of
-\citet{delmond2026neural}; slots matched to the targets in the loss by the Hungarian algorithm
-\citep{houba2025slotflow} would leave the network to learn the labelling as well. Each slot has a
-frame of its own, centred on the $k$-th lowest source.
+The $S$ inferred sources are exchangeable under the likelihood (\cref{app:priors-symmetries}), so a
+posterior over an unordered set has $S!$ copies of every mode, one per labelling. We break the symmetry by an
+ordering: slot $k$ holds the source with the $k$-th highest \ac{snr} in the window, in the training targets and in
+the frame (\cref{app:fm}). An ordering is the usual
+remedy for label switching in mixture models \citep{stephens2000dealing,jasra2005markov}. Slots matched to the
+targets inside the loss by the Hungarian algorithm \citep{houba2025slotflow} would leave the network to learn the
+labelling as well.
 
-Every ordering has a boundary where two labellings meet. In frequency it falls between sources
-close in $f_0$, the overlap that is hardest to resolve: where two sources' $f_0$ posteriors overlap,
-the ordered posterior is folded at $f_{0,k} = f_{0,k+1}$, and its marginals per slot are cut there.
-The frame takes the moments of the folded marginals, and the flow places the edge. Its draws are
-not forced into order, and close sources may swap in a draw's tail; the order matters only for
-which slot learns which source.
+\paragraph{The \acs*{snr} that ranks.}
+The \ac{snr} $\snr$ of \cref{eq:gw-snr} counts only the instrument's noise, but in a crowded window a source also
+competes with its neighbours. We rank by the \ac{snr} over the instrument and the unresolved sources together,
+\begin{equation}
+  \tilde\snr_s^2 = \frac{\snr_s^2}{1 + c_s + \displaystyle\sum_{r\ne s,\ r\notin\mathcal R} o_{sr}\,\frac{\snr_r^2}{4R}},
+  \qquad \mathcal R = \{r : \tilde\snr_r \ge \RatesVisibleSnr\},
+  \label{eq:chart-ranking}
+\end{equation}
+where $o_{sr}$ is the share of the $R$ bins of source $s$ that the response of source $r$ also covers, $\snr_r^2/4R$ the
+mean power of source $r$ over the instrument's in its $R$ bins of $A$ and $E$, and $c_s$ the same ratio for the faint
+sources that are simulated together (\cref{app:priors-training}). The resolved set $\mathcal R$ appears on both sides. We
+grow it from none: every other source first counts as noise, the sources that reach $\tilde\snr=\RatesVisibleSnr$
+join $\mathcal R$ and stop counting, and the step repeats until no new source joins. Here \emph{resolved} is a
+property of the source and its neighbours, not of the slots: a slot may hold a source outside $\mathcal R$.
 
-Scores against the injections still need a labelling. They pair drawn sources with injected ones
-by the cheapest assignment over frequency, amplitude and sky, and the calibration tests relabel
-the truth and every draw by the same truth-independent rule, each set's own \ac{snr}, loudest
-first (\cref{app:evaluation}).
+The order depends on the whole window and not on a source's own parameters alone, so a set of $S$ parameter vectors does
+not reveal it. The labels carry it in training, where every source is known, and the flow learns the joint posterior of
+the slots so labelled.
+
+\paragraph{Why not the frequency.}
+\Citet{delmond2026neural} order the sources by $f_0$, and so did our earlier configuration (\cref{app:earlier}). That
+order needs every source of the window: a faint source that enters or leaves the set moves all the slots above
+it. With hundreds of sources per window the set must be cut, and the cut is by \ac{snr}, so the same quantity decides
+which sources are inferred and in which slot. The first slot always holds the source that stands out most, whatever
+the number of sources in the window.
+
+\paragraph{The boundary.}
+Every ordering has a boundary where two labellings meet. Here it lies between sources of equal $\tilde\snr$: where the
+posteriors of $\tilde\snr$ of two sources overlap, either may hold the lower slot, and the marginals of both slots
+have two modes, one per source. The loudest sources, whose \acp{snr} are well apart, are rarely affected; neighbouring faint
+slots are. The frame's interval covers both modes, so it is wide in $f_0$ for such a slot, and the flow
+places the modes inside it. The same boundary lies at the last slot, between the faintest inferred source and the
+loudest one left out. The flow's draws keep the slots they were drawn in: sorting each by the \acp{snr} of its own sources would
+apply another rule than the one that labels the truth (\cref{app:evaluation-slots}).

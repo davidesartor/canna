@@ -18,9 +18,7 @@ import json
 
 import numpy as np
 import yaml
-from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
-from scipy.ndimage import gaussian_filter
 
 import e64
 import style
@@ -31,10 +29,9 @@ CACHE = style.PAPER / "data/corners" / f"{BAND}-{N}-alt4.npz"
 COLUMNS = [0, 2, 3]  # of mcmc.COLUMNS: f0 [bins], log A, lon (equatorial)
 NAMES = [r"\Delta f_0", r"\Delta\ln\mathcal{A}", r"\Delta\alpha"]
 UNITS = [" [bins]", "", " [rad]"]
-MASSES = (0.95, 0.68)
-BINS = 36
+SHARES = (0.95, 0.68)
 VISIBLE = 7
-SETS = [("mcmc", style.BLUE, True), ("flow", style.ORANGE, False)]
+SETS = [("flow", style.SOURCE), ("mcmc", style.REFERENCE)]
 
 
 def width(x):
@@ -82,36 +79,6 @@ def build_cache() -> None:
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     np.savez(CACHE, **sets, run=run["run"], eval=ev, injection=j, snr=snr[j], f0_bins=f0[j], score=score)
     print(f"picked injection {j}, score {score:.2f} -> {CACHE.name}")
-
-
-def credible_levels(density, masses):
-    ordered = np.sort(density.ravel())[::-1]
-    cumulative = np.cumsum(ordered) / ordered.sum()
-    return sorted({ordered[min(np.searchsorted(cumulative, m), len(ordered) - 1)] for m in masses})
-
-
-def contours(ax, x, y, extent, filled, color):
-    # 1024 draws per set: coarser 2-D bins and more smoothing than the 1-D histograms, or the 95% contour frays
-    hist, xe, ye = np.histogram2d(x, y, bins=22, range=extent)
-    density = gaussian_filter(hist.T, 1.4)
-    if density.max() <= 0:
-        return
-    xc, yc = (xe[1:] + xe[:-1]) / 2, (ye[1:] + ye[:-1]) / 2
-    levels = credible_levels(density, MASSES)
-    if len(levels) < 2:
-        return
-    if filled:
-        ax.contourf(xc, yc, density, levels=[*levels, density.max() * 1.01],
-                    colors=[to_rgba(color, 0.3), to_rgba(color, 0.75)])
-    else:
-        ax.contour(xc, yc, density, levels=levels, colors=color, linewidths=[0.55, 0.95])
-
-
-def extent_of(sets, c):
-    lo = min(np.quantile(s[:, c], 0.02) for s in sets)
-    hi = max(np.quantile(s[:, c], 0.98) for s in sets)
-    pad = 0.05 * (hi - lo) or 1e-6
-    return lo - pad, hi + pad
 
 
 POOLED = style.PAPER / "data/corners" / f"{BAND}-{N}-pooled.npz"
@@ -162,22 +129,6 @@ def pooled_extent(c):
     return lo - pad, hi + pad
 
 
-def pooled_contours(ax, x, y, extent, filled, color):
-    hist, xe, ye = np.histogram2d(x, y, bins=44, range=extent)
-    density = gaussian_filter(hist.T, 0.9)
-    if density.max() <= 0:
-        return
-    xc, yc = (xe[1:] + xe[:-1]) / 2, (ye[1:] + ye[:-1]) / 2
-    levels = credible_levels(density, MASSES)
-    if len(levels) < 2:
-        return
-    if filled:
-        ax.contourf(xc, yc, density, levels=[*levels, density.max() * 1.01],
-                    colors=[to_rgba(color, 0.3), to_rgba(color, 0.75)])
-    else:
-        ax.contour(xc, yc, density, levels=levels, colors=color, linewidths=[0.55, 0.95])
-
-
 style.setup()
 fig, axes = plt.subplots(k, k, figsize=(style.FULL, style.FULL * 0.92), layout="constrained")
 ext = [pooled_extent(c) for c in range(k)]
@@ -188,20 +139,23 @@ for r in range(k):
             ax.axis("off")
             continue
         if r == c:
-            for name, color, filled in SETS:
-                ax.hist(sets[name][:, c], bins=60, range=ext[c], density=True, histtype="step", color=color, lw=0.8)
-                if filled:
-                    ax.hist(sets[name][:, c], bins=60, range=ext[c], density=True, color=to_rgba(color, 0.2))
+            for name, color in SETS:
+                height, edges = np.histogram(sets[name][:, c], bins=60, range=ext[c], density=True)
+                if name == "flow":
+                    style.area(ax, edges, height, color)
+                else:
+                    ax.stairs(height, edges, color=color, lw=style.OUTLINE + 0.15, zorder=2.5)
             for t in truth[:, c]:
                 ax.axvline(t, color=style.INK, lw=0.5, ls=(0, (2, 1.5)), zorder=5)
             ax.set_yticks([])
         else:
-            for name, color, filled in SETS:
-                pooled_contours(ax, sets[name][:, c], sets[name][:, r], [ext[c], ext[r]], filled, color)
-            ax.plot(truth[:, c], truth[:, r], "x", color=style.INK, ms=3, mew=0.7, zorder=5)
+            for name, color in SETS:
+                style.region(ax, sets[name][:, c], sets[name][:, r], color, [ext[c], ext[r]], bins=44, shares=SHARES,
+                             fill=name == "flow")
+            ax.plot(truth[:, c], truth[:, r], "x", color=style.INK, ms=3, mec=style.INK, mew=0.7, zorder=5)
             ax.set_ylim(ext[r])
         ax.set_xlim(ext[c])
-        ax.tick_params(labelsize=4.5, length=1.5, pad=1)
+        ax.tick_params(labelsize=5.5, length=1.5, pad=1)
         if r < k - 1:
             ax.set_xticklabels([])
         else:
@@ -212,9 +166,9 @@ for r in range(k):
             ax.set_ylabel(PHYS_NAMES[r], fontsize=6.5)
 snr = d["snr"]
 fig.legend(
-    handles=[*(Line2D([], [], color=color, lw=1.0) for _, color, _ in SETS),
-             Line2D([], [], color=style.INK, marker="x", ls="none", ms=3.5, mew=0.8)],
-    labels=["joint MCMC", "flow", "truths"], loc="upper right", frameon=False, fontsize=7,
+    handles=[style.key(style.SOURCE, "flow"), Line2D([], [], color=style.REFERENCE, lw=style.LINE),
+             Line2D([], [], color=style.INK, marker="x", ls="none", ms=3.5, mec=style.INK, mew=0.8)],
+    labels=["flow", "joint MCMC", "truths"], loc="upper right", frameon=False, fontsize=7,
     title=(f"{BAND} band, S = {N}: injection {int(d['injection'])}, four sources pooled\n"
            f"at SNR {', '.join(f'{s:.0f}' for s in snr)}"),
     title_fontsize=7, bbox_to_anchor=(0.98, 0.98),
