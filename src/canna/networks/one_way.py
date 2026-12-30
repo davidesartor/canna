@@ -72,8 +72,12 @@ class Stream(eqx.Module):
     qkv_proj: eqx.nn.Linear
     out_proj: eqx.nn.Linear
     mlp: FeedForward
+    branch_scale: float = eqx.field(static=True)
 
-    def __init__(self, dim: int, expand: int, *, key: Key[Array, ""], **kwargs):
+    def __init__(
+        self, dim: int, expand: int, branch_scale: float = 1.0, *, key: Key[Array, ""], **kwargs
+    ):
+        self.branch_scale = branch_scale
         keys = jr.split(key, 4)
         # the shift, scale and gate of the attention, then of the MLP: zero-init, so every update starts as the identity
         self.modulation = jax.tree.map(
@@ -105,10 +109,10 @@ class Stream(eqx.Module):
         h: Float[Array, "T D"],
         modulation: tuple[Float[Array, " D"], ...],
     ) -> Float[Array, "T D"]:
-        """The tokens after the attention output h and the MLP."""
+        """The tokens after the attention output h and the MLP, each update times branch_scale."""
         _, _, gate, shift, scale, gate_mlp = modulation
-        z = z + project(self.out_proj, h) * gate
-        return z + self.mlp(modulate(z, shift, scale)) * gate_mlp
+        z = z + project(self.out_proj, h) * gate * self.branch_scale
+        return z + self.mlp(modulate(z, shift, scale)) * gate_mlp * self.branch_scale
 
 
 class OneWayBlock(eqx.Module):
@@ -121,11 +125,18 @@ class OneWayBlock(eqx.Module):
     sinks: Stream
 
     def __init__(
-        self, dim: int, num_heads: int, expand: int, *, key: Key[Array, ""], **kwargs
+        self,
+        dim: int,
+        num_heads: int,
+        expand: int,
+        branch_scale: float = 1.0,
+        *,
+        key: Key[Array, ""],
+        **kwargs,
     ):
         self.qk_gain = jnp.ones((num_heads,), kwargs.get("dtype", jnp.float32))
         self.data, self.registers, self.sources, self.sinks = (
-            Stream(dim, expand, key=key, **kwargs) for key in jr.split(key, 4)
+            Stream(dim, expand, branch_scale, key=key, **kwargs) for key in jr.split(key, 4)
         )
 
     def __call__(
@@ -164,13 +175,16 @@ class OneWayMMDiT(eqx.Module):
         num_heads: int,
         num_blocks: int,
         expand: int = 2,
+        branch_scale: float = 1.0,
         *,
         key: Key[Array, ""],
         **kwargs,
     ):
         assert hidden_dim % num_heads == 0, "dim should be divisible by num_heads"
         # no biases: every parameter but the qk gain is a matrix Muon can take
-        make = partial(OneWayBlock, hidden_dim, num_heads, expand, use_bias=False, **kwargs)
+        make = partial(
+            OneWayBlock, hidden_dim, num_heads, expand, branch_scale, use_bias=False, **kwargs
+        )
         self.blocks = eqx.filter_vmap(lambda key: make(key=key))(jr.split(key, num_blocks))
 
     def run(

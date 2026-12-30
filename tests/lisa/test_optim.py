@@ -100,7 +100,7 @@ def second_updates(hidden_dim):
 
 
 def test_only_the_weights_that_read_the_width_slow_down_with_it():
-    """muP: doubling the width halves the updates of the hidden and output weights, not the input layers'."""
+    """muP: doubling the width halves AdamW's updates of the weights that read it, divides Muon's by sqrt(2) and keeps the input layers'."""
     narrow, wide = second_updates(32), second_updates(64)
     assert {name for name, (kind, _) in narrow.items() if kind == "adam"} == {
         "c_mlp.linear2.weight",
@@ -110,9 +110,9 @@ def test_only_the_weights_that_read_the_width_slow_down_with_it():
         "x_unembed.linear2.weight",
         "frame_unembed.weight",
     }
+    ratios = dict(adam_input=1.0, adam=0.5, muon=np.sqrt(0.5))
     for name, (kind, before) in narrow.items():
-        ratio = 1.0 if kind == "adam_input" else 0.5
-        np.testing.assert_allclose(wide[name][1] / before, ratio, rtol=0.1, err_msg=name)
+        np.testing.assert_allclose(wide[name][1] / before, ratios[kind], rtol=0.1, err_msg=name)
 
 
 def test_the_decay_per_step_is_the_same_at_every_width():

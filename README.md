@@ -160,8 +160,10 @@ trained, on narrow slices.
 - **Optimiser.** Muon (lr 2e-4, momentum 0.95 Nesterov, update RMS 0.2·lr, decoupled decay
   0.1) for the backbone and the output modulations, and AdamW (lr 2e-4, b2 0.95, no decay)
   for the embeddings, conditioning MLPs and heads, on gradients clipped to norm 1. The lrs are
-  XS's: every weight that reads the hidden width takes lr · 256/width, with Muon's decay per
-  step held fixed (muP), so lrs tuned on XS carry over to the other sizes. Both lrs
+  XS's and scale so that they carry over to the other sizes. Across width (muP), on the weights
+  that read the hidden width, AdamW takes lr · 256/width and Muon lr · √(256/width), because the
+  spectral norm of its fixed-RMS update grows as √width; Muon's decay per step is held fixed.
+  Across depth (CompleteP), every residual branch is multiplied by 4/blocks. Both lrs
   warm up linearly over 5k steps, hold, then cool to 0 as 1 − √ over the last 20% (Hägele+24).
   Besides the latest checkpoint, `best/` keeps the epoch with the lowest eval-catalog
   volume + flow MSE (`LISA_WEIGHTS=best`). An average of the weights (mean age 5% of the steps so

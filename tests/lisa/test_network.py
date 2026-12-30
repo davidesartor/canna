@@ -218,6 +218,11 @@ def test_bf16_backbone_keeps_float32_params_and_output():
     )
 
 
+@pytest.mark.parametrize("blocks, scale", [(4, 1.0), (8, 0.5), (16, 0.25)])
+def test_the_residual_branches_shrink_with_the_number_of_blocks(blocks, scale):
+    assert flow(blocks=blocks).backbone.blocks.sources.branch_scale == scale
+
+
 def test_no_biases_inside_the_blocks():
     assert flow().backbone.blocks.sources.mlp.linear1.bias is None
     assert flow().backbone.blocks.sources.modulation.bias is None

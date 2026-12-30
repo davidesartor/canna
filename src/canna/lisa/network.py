@@ -26,8 +26,8 @@ SINUSOID_FREQS, SINUSOID_DECADES = 64, 4.0
 # |z| cos k phi and |z| sin k phi of both helicity amplitudes for k = 2..HARMONICS (k = 1 is the coordinate itself)
 HARMONICS = 6
 HELICITY = (slice(4, 6), slice(6, 8))
-# the width the learning rates are tuned at, XS: the init and the optimizer scale from it (muP)
-BASE_WIDTH = 256
+# XS, the size the lrs are tuned at: the init, the residual branches and the optimizer scale from it (muP, CompleteP)
+BASE_WIDTH, BASE_BLOCKS = 256, 4
 # the standard normal's 90% quantile: the frame's half-width reaches from the center to the 90% quantile
 Z90 = 1.2816
 # the finest period of the frequency features (f0, a data token's lowest and highest bin), in bins
@@ -190,8 +190,14 @@ class LisaFlow(eqx.Module):
 
         # attention sinks: per-draw tokens that start from c, each with its own embedding
         self.sink_slot = 0.02 * jr.normal(next(keys), (sinks, hidden_dim), param_dtype)
+        # the blocks' learned updates add up along the stream, so each shrinks as 1 / blocks
         self.backbone = OneWayMMDiT(
-            hidden_dim, num_heads, num_blocks, key=next(keys), **kwargs
+            hidden_dim,
+            num_heads,
+            num_blocks,
+            branch_scale=BASE_BLOCKS / num_blocks,
+            key=next(keys),
+            **kwargs,
         )
         self.x_modulation = Modulation(hidden_dim, key=next(keys), **kwargs)
         # the mean of the target per coordinate, zero at init

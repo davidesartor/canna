@@ -1,5 +1,7 @@
 """Muon on the matrices, AdamW on the rest; linear warmup, a constant lr, then a 1 - sqrt cooldown to 0."""
 
+import math
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -59,9 +61,11 @@ def schedule(config: Config, peak: float) -> optax.Schedule:
 def optimizer(config: Config) -> optax.GradientTransformation:
     """Muon with decoupled decay on its matrices (Moonlight), AdamW without decay on the rest (F48), on clipped gradients.
 
-    muP: the lr of a weight that reads the hidden width falls as 1 / width, so XS's best lrs hold at every size.
+    muP, so XS's best lrs hold at every size: on a weight that reads the hidden width, AdamW's lr falls as 1 / width and
+    Muon's as 1 / sqrt(width), since the spectral norm of its fixed-RMS update grows as sqrt(width).
     """
     width = config.network["hidden_dim"] / BASE_WIDTH
+    muon_width = math.sqrt(width)
     # a float32 first moment: bf16 drops a smooth gradient's small increments
     adam = lambda peak: optax.adamw(
         schedule(config, peak),
@@ -83,10 +87,10 @@ def optimizer(config: Config) -> optax.GradientTransformation:
         optax.partition(
             dict(
                 muon=optax.contrib.muon(
-                    schedule(config, config.learning_rate / width),
+                    schedule(config, config.learning_rate / muon_width),
                     beta=MUON_MOMENTUM,
                     # the decay per step, lr * weight_decay, is the same at every width
-                    weight_decay=config.weight_decay * width,
+                    weight_decay=config.weight_decay * muon_width,
                     mu_dtype=jnp.bfloat16,
                     nesterov=True,
                     consistent_rms=MUON_RMS,

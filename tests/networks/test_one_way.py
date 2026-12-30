@@ -33,8 +33,8 @@ def moved(z):
     return z + rand(z.shape, 99)
 
 
-def network(blocks=3):
-    return OneWayMMDiT(D, HEADS, blocks, key=key())
+def network(blocks=3, **kwargs):
+    return OneWayMMDiT(D, HEADS, blocks, key=key(), **kwargs)
 
 
 def both(net, x, y, r, s, c=C, rope_x=ROPE_X):
@@ -89,6 +89,40 @@ def test_is_the_identity_at_init():
     r_out, x_out = both(network(), x, y, r, s)
     close(x_out, x, atol=0.0)
     close(r_out, r, atol=0.0)
+
+
+def test_the_branch_scale_multiplies_what_a_block_adds():
+    x, y, r, s = tokens()
+
+    def added(branch_scale):
+        net = perturbed(network(1, branch_scale=branch_scale))
+        # without the MLP, whose input holds the attention's update, the block is linear in the scale
+        gates = lambda n: [
+            getattr(n.blocks, name).modulation.weight
+            for name in ("data", "registers", "sources", "sinks")
+        ]
+        net = eqx.tree_at(gates, net, replace_fn=lambda w: w.at[:, 5].set(0.0))
+        r_out, x_out = both(net, x, y, r, s)
+        return r_out - r, x_out - x
+
+    for full, half in zip(added(1.0), added(0.5)):
+        differs(full, jnp.zeros_like(full))
+        close(half, 0.5 * full)
+
+
+def test_the_branch_scale_multiplies_the_mlp_update():
+    x, _, _, _ = tokens()
+
+    def added(branch_scale):
+        block = jax.tree.map(
+            lambda a: a[0] if eqx.is_array(a) else a,
+            perturbed(network(1, branch_scale=branch_scale)).blocks,
+        )
+        # no attention output, so the MLP reads the same tokens at every scale
+        return block.sources.update(x, jnp.zeros_like(x), block.sources.modulate_by(C)) - x
+
+    differs(added(1.0), jnp.zeros_like(x))
+    close(added(0.5), 0.5 * added(1.0))
 
 
 def test_the_sources_read_every_stream_once_perturbed():
