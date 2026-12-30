@@ -16,8 +16,7 @@ if [[ ! -d "$SRC" ]]; then
 fi
 echo "frozen src: $SRC"
 for CHIP in "${CHIPS[@]}"; do
-    TAG="${CHIP//_/}"
-    [[ "${LISA_BF16:-none}" == none ]] || TAG+="-bf16$LISA_BF16"
+    TAG="${CHIP//_/}-five-bands-bf16${LISA_BF16:-backbone}"
     [[ ! -e "reports/benchmarks/training-overhead/data/$TAG.jsonl" ]] || {
         echo "data/$TAG.jsonl exists: move it aside first" >&2; exit 1; }
     sbatch --export=ALL,BENCH_SRC="$SRC" $CANNA_SBATCH_GPU --gres="gpu:$CHIP:1" \

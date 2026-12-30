@@ -7,7 +7,7 @@ the config's later stages are skipped. Checkpoints are written under each --targ
 and removed after.
 
 Run from the repo root (see overhead.sbatch):
-    BENCH_T0=$(date +%s.%N) .venv/bin/python reports/benchmarks/training-overhead/scripts/bench_overhead.py out.jsonl --configs narrow-XS full-B --targets outputs /tmp
+    BENCH_T0=$(date +%s.%N) .venv/bin/python reports/benchmarks/training-overhead/scripts/bench_overhead.py out.jsonl --configs XS B --targets outputs /tmp
 """
 
 import argparse
@@ -31,23 +31,26 @@ import jax.random as jr
 import numpy as np
 
 from canna.lisa import config
+from canna.lisa.injections import eval_injections
 from canna.lisa.network import (
     LOSS_F0_BINS,
-    LOSS_GROUPS,
     LOSS_LOG10_SNR,
     LOSS_SNR_BINS,
     LOSS_TIME_BINS,
     LOSS_TIME_DECADES,
 )
 from canna.lisa.train import (
+    catalog_batch,
     checkpoint_manager,
     diagnostics,
-    eval_catalog,
+    empty_histories,
     restore_checkpoint,
     save_checkpoint,
     setup,
     train_epoch,
 )
+from canna.lisa.problem import LisaGB
+from canna.lisa.simulator import sample_galaxies, subband_shares
 
 GIB = 2**30
 
@@ -79,51 +82,56 @@ def plan_gib(compiled) -> float:
 
 
 def write_history(
-    run_dir: Path, histories: dict[str, np.ndarray], interval: int
+    run_dir: Path,
+    histories: dict[str, np.ndarray],
+    interval: int,
+    problems: dict[int, LisaGB],
 ) -> None:
     """The trainer's history.npz, as train.main writes it after every epoch."""
-    done = len(histories["loss_history"])
+    done = len(histories["loss"])
     np.savez(
         run_dir / "history.tmp.npz",
         epoch=done,
         steps=np.arange(1, done + 1) * interval,
-        losses=histories["loss_history"].astype(np.float32),
+        losses=histories["loss"].astype(np.float32),
         loss_names=np.array(["frame", "flow", "grad_norm"]),
-        catalog=histories["catalog_history"],
-        catalog_names=np.array(["frame", "flow", "w_rms"]),
-        frame_width=histories["frame_history"][:, 0],
-        frame_calibration=histories["frame_history"][:, 1],
-        f0_fisher=histories["fisher_history"],
-        flow_width_snr=histories["flow_snr_history"][:, 0],
-        flow_calibration_snr=histories["flow_snr_history"][:, 1],
-        flow_width_f0=histories["flow_f0_history"][:, 0],
-        flow_calibration_f0=histories["flow_f0_history"][:, 1],
+        catalog=histories["catalog"].mean(1),
+        bands=np.array(list(problems)),
+        band_shares=subband_shares(problems),
+        catalog_bands=histories["catalog"],
+        catalog_names=np.array(
+            ["frame", "flow", "w_rms"]
+            + [f"max_{stream}" for stream in ("data", "registers", "sources", "sinks")]
+        ),
+        average=histories["average_loss"],
+        average_names=np.array(
+            ["latest_frame", "latest_flow", "frame", "flow", "catalog_frame", "catalog_flow"]
+        ),
+        eval_interval=interval // histories["average_loss"].shape[1],
+        frame_width=histories["frame"][:, 0],
+        frame_calibration=histories["frame"][:, 1],
+        f0_fisher=histories["fisher"],
+        flow_mse_snr=histories["flow_snr"],
+        flow_mse_f0=histories["flow_f0"],
         groups=np.array(["f0", "fdot", "sky", "z+", "z-"]),
         snr_edges=np.linspace(*LOSS_LOG10_SNR, LOSS_SNR_BINS + 1),
-        f0_edges=np.linspace(-4, -2, LOSS_F0_BINS + 1),
+        f0_edges=np.concatenate(
+            [
+                np.linspace(*np.log10(problem.f0_range), LOSS_F0_BINS + 1)[i > 0 :]
+                for i, problem in enumerate(problems.values())
+            ]
+        ),
         time_edges=LOSS_TIME_DECADES
         * (np.arange(LOSS_TIME_BINS + 1) / LOSS_TIME_BINS - 1),
     )
     os.replace(run_dir / "history.tmp.npz", run_dir / "history.npz")
 
 
-def full_histories(total_steps: int, interval: int) -> dict[str, np.ndarray]:
-    """The trainer's histories at their full size for this log interval."""
-    epochs = total_steps // interval
-    return dict(
-        loss_history=np.full((epochs, interval, 3), 0.5),
-        catalog_history=np.full((epochs, 3), 0.5),
-        frame_history=np.full(
-            (epochs, 2, LOSS_F0_BINS, LOSS_SNR_BINS, len(LOSS_GROUPS)), 0.5, np.float32
-        ),
-        fisher_history=np.full((epochs, LOSS_F0_BINS, LOSS_SNR_BINS), 0.5, np.float32),
-        flow_snr_history=np.full(
-            (epochs, 2, LOSS_TIME_BINS, LOSS_SNR_BINS, len(LOSS_GROUPS)), 0.5, np.float32
-        ),
-        flow_f0_history=np.full(
-            (epochs, 2, LOSS_TIME_BINS, LOSS_F0_BINS, len(LOSS_GROUPS)), 0.5, np.float32
-        ),
-    )
+def full_histories(cfg: config.Config, interval: int, n_bands: int) -> dict[str, np.ndarray]:
+    """The trainer's histories at their full size for this log interval, filled."""
+    evals = max(1, interval // cfg.eval_interval)
+    empty = empty_histories(cfg.total_steps // interval, interval, evals, n_bands)
+    return {name: np.full_like(rows, 0.5) for name, rows in empty.items()}
 
 
 def evict(path: Path) -> None:
@@ -159,7 +167,7 @@ def bench(
         config=cfg.name,
         bf16=cfg.bf16,
         batch=cfg.batch_size,
-        micro_batches=cfg.micro_batches,
+        micro_batches=1,
         draws=cfg.draws,
         total_steps=cfg.total_steps,
         log_interval=cfg.log_interval,
@@ -174,14 +182,15 @@ def bench(
             record["oom"] = f"{stage_name}: {str(e).splitlines()[0][:300]}"
             raise OutOfMemory from e
 
-    (problem, tx, state), record["setup_s"] = stage("setup", lambda: wall(setup, cfg))
+    (problems, tx, state), record["setup_s"] = stage("setup", lambda: wall(setup, cfg))
     record["params"] = sum(
         x.size for x in jax.tree.leaves(eqx.filter(state.flow, eqx.is_inexact_array))
     )
     record["state_gib"] = (
         sum(x.nbytes for x in jax.tree.leaves(eqx.filter(state, eqx.is_array))) / GIB
     )
-    histories = full_histories(cfg.total_steps, cfg.log_interval)
+    record["bands"] = list(problems)
+    histories = full_histories(cfg, cfg.log_interval, len(problems))
 
     # the async save alone, then waited out: what it blocks on and the whole write; then a cold
     # restore, the files dropped from this node's cache as a requeue on a fresh node finds them
@@ -226,8 +235,9 @@ def bench(
             wall(
                 write_history,
                 history_dir,
-                full_histories(cfg.total_steps, interval),
+                full_histories(cfg, interval, len(problems)),
                 interval,
+                problems,
             )[1]
             for _ in range(repeats)
         )
@@ -238,23 +248,35 @@ def bench(
     # the eval-catalog diagnostics and the fused epoch, compiled ahead (a restart's compiles, and the
     # memory plans), then a first call of each
     dynamic, static = eqx.partition(state, eqx.is_array)
-    catalog = eval_catalog(problem, cfg.seed)
-    key_catalog = jr.split(jr.key(cfg.seed), 3)[0]
+    injections = {b: eval_injections(problem, cfg.seed) for b, problem in problems.items()}
+    key_catalog, key_galaxies = jr.split(jr.split(jr.key(cfg.seed), 3)[0])
+    catalogs = {
+        b: catalog_batch(problem, key_catalog, injections[b])
+        for b, problem in problems.items()
+    }
+    galaxies = {
+        b: sample_galaxies(problem, jr.fold_in(key_galaxies, b))
+        for b, problem in problems.items()
+    }
 
     def diag(dynamic):
-        return diagnostics(
-            problem, eqx.combine(dynamic, static), key_catalog, catalog
-        )
+        state = eqx.combine(dynamic, static)
+        return {
+            b: diagnostics(problem, state.flow, catalogs[b], injections[b].snr)
+            for b, problem in problems.items()
+        }
 
     def epoch(dynamic):
         new_state, history = train_epoch(
-            problem,
+            problems,
+            galaxies,
             tx,
             eqx.combine(dynamic, static),
             cfg.batch_size,
             steps,
             cfg.draws,
-            cfg.micro_batches,
+            catalogs,
+            cfg.eval_interval,
         )
         return eqx.filter(new_state, eqx.is_array), history
 
@@ -290,7 +312,7 @@ def bench(
                     checkpoints, eqx.combine(dynamic, static), i + 1, histories
                 )
                 saved = time.perf_counter()
-                write_history(run_dir, histories, cfg.log_interval)
+                write_history(run_dir, histories, cfg.log_interval, problems)
                 parts["epoch_s"].append(trained - start)
                 parts["diagnostics_s"].append(diagnosed - trained)
                 parts["save_s"].append(saved - diagnosed)
@@ -362,15 +384,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--configs",
         nargs="+",
-        default=[
-            f"{b}-{s}" for b in ("narrow", "full") for s in ("XS", "S", "B", "L", "XL")
-        ],
+        default=["XS", "S", "B", "L", "XL"],
     )
     parser.add_argument("--targets", nargs="+", default=["outputs"])
-    parser.add_argument("--steps", type=int, default=5)
+    parser.add_argument("--steps", type=int, default=6)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--loop-epochs", type=int, default=3)
-    parser.add_argument("--history-intervals", type=int, nargs="+", default=[100, 1000])
+    parser.add_argument("--history-intervals", type=int, nargs="+", default=[120, 1200])
     args = parser.parse_args()
     main(
         args.out,

@@ -1,4 +1,4 @@
-# canna.lisa takeaways (current state, 2026-11-19, F72)
+# canna.lisa takeaways (current state, 2026-12-29, F73)
 
 One `0<nn>-<slug>.md` per finding F<nn>, outcome first. The literature lives in
 [../literature/](../literature/): [GW and cosmology
@@ -7,6 +7,9 @@ schedules](../literature/optimizers-schedules/000-takeaways.md), [diffusion and 
 matching](../literature/diffusion-flow-matching/000-takeaways.md) and the others; the findings
 keep only its consequences for our code.
 
+- **The size pilot is planned; its first wave was cancelled and awaits resubmission** ([F73](073-size-pilot-plan.md)): XS to XL on the core
+  subbands at batch 1024 and one budget of 614M samples (23 h on B); ten XS runs pick the learning rate, at full and 1/8 length,
+  then S, B, L and XL take it untuned.
 - **The Student-t continuation of full S=4 is the best full-band model** ([F72](072-full4-student-t-continuation-results.md)):
   trained epochs 45-64 with every loss finite (max step gradient 3e6 vs 9e17 Gaussian); loud flow/chains 6.6x f0,
   5.0x sky (e32 9.7x, 7.0x; full S=8 10.7x, 8.6x), 77-83% of SNR >= 15 found, SBC 68% 0.691, JS 0.19/0.29. Its

@@ -5,11 +5,9 @@ Stdlib only; run from the repo root:
 """
 
 import json
-import re
 from pathlib import Path
 
 HERE = Path(__file__).parents[1]
-REPO = HERE.parents[2]
 CARDS = {
     "NVIDIA A100-SXM4-80GB": "A100 80 GB",
     "NVIDIA L40S": "L40S",
@@ -31,17 +29,8 @@ SWEEP_BATCH, SWEEP_DRAWS = 256, 16
 
 
 def defaults() -> dict:
-    """The sweep's batch and draws, and the band yamls' total_steps, without importing canna."""
-    total = {
-        band: int(
-            re.search(
-                r"^total_steps: (\d+)",
-                (REPO / f"src/canna/lisa/configs/band/{band}.yaml").read_text(),
-                re.M,
-            )[1]
-        )
-        for band in ("narrow", "full")
-    }
+    """The sweep's batch and draws, and the run lengths of its narrow and full bands."""
+    total = dict(narrow=650_000, full=240_000)
     return dict(batch=SWEEP_BATCH, draws=SWEEP_DRAWS, total=total)
 
 

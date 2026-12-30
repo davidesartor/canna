@@ -8,7 +8,7 @@
 # submit_overhead.sh, or from the repo root after `source slurm/<cluster>.env` (unity or trex):
 #     sbatch --export=ALL,BENCH_SRC=outputs/bench-src-<stamp>,LISA_BF16=backbone $CANNA_SBATCH_GPU \
 #         --gres=gpu:a100:1 reports/benchmarks/training-overhead/scripts/overhead.sbatch a100-bf16backbone
-# Configs after the tag (default: all ten); LISA_<FIELD> variables (LISA_BF16, LISA_BATCH_SIZE)
+# Configs after the tag (default: the five sizes); LISA_<FIELD> variables (LISA_BF16, LISA_BATCH_SIZE)
 # pass through to every config. 5 min before the limit the job requeues itself (same id, args and
 # log) and skips the configs already recorded, up to BENCH_CHUNKS chunks (default 3).
 
@@ -29,12 +29,12 @@ set -euo pipefail
 mkdir -p .slurm-logs reports/benchmarks/training-overhead/data
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 export XLA_PYTHON_CLIENT_MEM_FRACTION=.95
-export XLA_FLAGS="--xla_gpu_enable_command_buffer="
+export XLA_FLAGS=""
 
 # float32 LisaFlow compiles wrong on these GPUs at XLA's default GEMM autotuning (F20, F22),
 # so a run with a float32 backbone (any LISA_BF16 but backbone) switches autotuning off and asks for true fp32 matmuls
 # instead of TF32 (F23). bf16-backbone runs are left as they are.
-if [[ "${LISA_BF16:-none}" != backbone ]]; then
+if [[ "${LISA_BF16:-backbone}" != backbone ]]; then
     XLA_FLAGS="${XLA_FLAGS} --xla_gpu_autotune_level=0"
     export JAX_DEFAULT_MATMUL_PRECISION=highest
 fi
@@ -57,7 +57,7 @@ df -h outputs "$LOCAL"
 TAG="$1"
 shift
 CONFIGS=("$@")
-((${#CONFIGS[@]})) || CONFIGS=(narrow-XS narrow-S narrow-B narrow-L narrow-XL full-XS full-S full-B full-L full-XL)
+((${#CONFIGS[@]})) || CONFIGS=(XS S B L XL)
 OUT="reports/benchmarks/training-overhead/data/$TAG.jsonl"
 
 # what the training job's `srun uv run --extra cuda --frozen` adds before Python starts

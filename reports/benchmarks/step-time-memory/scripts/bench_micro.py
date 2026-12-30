@@ -1,18 +1,17 @@
-"""Time and size one LISA training step at a given batch and micro-batch count; one JSON line per point.
+"""Time and size one LISA training step at a given batch; one JSON line per point.
 
 The step is the trainer's fused epoch (batch draw + train_step), compiled ahead for XLA's memory
 plan, then best of `repeats` calls after a warm-up. The batch draw is also timed alone, as a scan,
-and `prepare` times the schedule-free NorMuon update on fixed gradients once per config, so
-fwd+bwd = step - draw - optimizer. The batch counts observations, `draws` (x0, t) samples each.
+and `prepare` times the optimizer update on fixed gradients once per config, so
+fwd+bwd = step - draw - optimizer. The batch counts observations, `draws` (z0, t) samples each.
 An out-of-memory point is a record with "oom". sweep_micro.py runs many points in one process.
 
 Run from the repo root:
-    LISA_CONFIG=full-B uv run --extra cuda python reports/benchmarks/step-time-memory/scripts/bench_micro.py out.jsonl --batch 256 [--micro 1] [--steps 20]
+    uv run --extra cuda python reports/benchmarks/step-time-memory/scripts/bench_micro.py out.jsonl band5-B --batch 256 [--steps 20]
 """
 
 import argparse
 import json
-import os
 import time
 import warnings
 from collections.abc import Callable
@@ -28,6 +27,7 @@ from einops import rearrange
 
 from canna.lisa import config
 from canna.lisa.train import setup, train_epoch, train_sample
+from canna.lisa.simulator import sample_galaxies
 
 GIB = 2**30
 
@@ -62,21 +62,24 @@ def is_oom(e: Exception) -> bool:
 
 
 def prepare(name: str, repeats: int) -> tuple[tuple, dict]:
-    """Set up one config, time its optimizer update; (config, problem, tx, state) and its shared record."""
-    cfg = config.load(name)
-    problem, tx, state = setup(cfg)
+    """Set up one config, time its optimizer update; (config, problems, galaxies, tx, state) and its shared record."""
+    band, size = name.split("-")
+    cfg = config.load(size)
+    problems, tx, state = setup(cfg)
+    problems = {int(band[4:]): problems[int(band[4:])]}
+    galaxies = {b: sample_galaxies(p, jr.key(2)) for b, p in problems.items()}
     device = jax.devices()[0]
     params = eqx.filter(state.flow, eqx.is_inexact_array)
     param_groups = {}
     for path, leaf in jax.tree_util.tree_leaves_with_path(params):
-        name = jax.tree_util.keystr(path)
+        leaf_name = jax.tree_util.keystr(path)
         group = (
             "embeddings and the rest"
-            if not name.startswith(".backbone")
+            if not leaf_name.startswith(".backbone")
             else (
                 "attention"
-                if ".attention." in name
-                else "adaLN modulation" if ".mod_" in name else "MLPs"
+                if ".attention." in leaf_name
+                else "adaLN modulation" if ".mod_" in leaf_name else "MLPs"
             )
         )
         param_groups[group] = param_groups.get(group, 0) + leaf.size
@@ -94,7 +97,7 @@ def prepare(name: str, repeats: int) -> tuple[tuple, dict]:
 
     optimizer_s = timed(optimizer, params, state.opt_state, repeats=repeats) / 10
     record = dict(
-        config=cfg.name,
+        config=name,
         chip=device.device_kind,
         bf16=cfg.bf16,
         draws=cfg.draws,
@@ -106,14 +109,13 @@ def prepare(name: str, repeats: int) -> tuple[tuple, dict]:
         optimizer_s=optimizer_s,
         limit_gib=(device.memory_stats() or {}).get("bytes_limit", float("nan")) / GIB,
     )
-    return (cfg, problem, tx, state), record
+    return (cfg, problems, galaxies, tx, state), record
 
 
 def compile_point(
     prepared: tuple,
     record: dict,
     batch: int,
-    micro_batches: int,
     repeats: int,
     steps: int | None = None,
 ) -> Callable[[], dict]:
@@ -121,17 +123,19 @@ def compile_point(
 
     Compiling touches no device memory without autotuning, so sweep_micro.py compiles ahead in threads.
     """
-    cfg, problem, tx, state = prepared
-    steps = steps or max(2, min(10, 1024 * micro_batches // batch))
+    cfg, problems, galaxies, tx, state = prepared
+    # one subband per config, so a step has one shape
+    ((band, problem),) = problems.items()
+    steps = steps or max(2, min(10, 1024 // batch))
 
     record = record | dict(
         batch=batch,
-        micro_batches=micro_batches,
-        micro=batch // micro_batches,
+        micro_batches=1,
+        micro=batch,
         steps=steps,
         repeats=repeats,
     )
-    sample = partial(train_sample, problem)
+    sample = partial(train_sample, problem, galaxies=galaxies[band])
 
     def draw(key):
         u = jr.uniform(jr.fold_in(key, 1), (batch * cfg.draws,))
@@ -149,13 +153,13 @@ def compile_point(
 
     def epoch(dynamic):
         new_state, history = train_epoch(
-            problem,
+            problems,
+            galaxies,
             tx,
             eqx.combine(dynamic, static),
             batch * cfg.draws,
             steps,
             cfg.draws,
-            micro_batches,
         )
         return eqx.filter(new_state, eqx.is_array), history
 
@@ -176,7 +180,7 @@ def compile_point(
         def body(k, _):
             k, kb = jr.split(k)
             b = draw(kb)
-            return k, jnp.sum(b.x1) + jnp.sum(b.y)
+            return k, jnp.sum(b.z0) + jnp.sum(b.y)
 
         return jax.lax.scan(body, key, length=steps)[1]
 
@@ -210,20 +214,13 @@ def compile_point(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("out")
+    parser.add_argument("name", help="band<b>-<size>")
     parser.add_argument("--batch", type=int, required=True)
-    parser.add_argument(
-        "--micro",
-        type=int,
-        default=1,
-        help="micro-batch count (gradient accumulation steps)",
-    )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--steps", type=int, help="steps per timed epoch")
     cli = parser.parse_args()
-    prepared, shared = prepare(os.environ.get("LISA_CONFIG"), cli.repeats)
-    record = compile_point(
-        prepared, shared, cli.batch, cli.micro, cli.repeats, cli.steps
-    )()
+    prepared, shared = prepare(cli.name, cli.repeats)
+    record = compile_point(prepared, shared, cli.batch, cli.repeats, cli.steps)()
     # one point per process, so the allocator's peak is this point's own
     stats = jax.devices()[0].memory_stats() or {}
     record["peak_gib"] = stats.get("peak_bytes_in_use", float("nan")) / GIB

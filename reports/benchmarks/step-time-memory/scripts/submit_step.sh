@@ -1,5 +1,5 @@
 #!/bin/bash
-# Submit micro.sbatch, one job per chip and band: ./submit_step.sh [gres types...] from the repo root after `source slurm/<cluster>.env`; LISA_BF16=<mode> tags the jobs and data files -bf16<mode>
+# Submit micro.sbatch, one job per chip and subband: ./submit_step.sh [gres types...] from the repo root after `source slurm/<cluster>.env`; LISA_BF16=<mode> tags the jobs and data files -bf16<mode>
 set -euo pipefail
 [[ -n "${CANNA_SBATCH_GPU:-}" ]] || {
     echo "CANNA_SBATCH_GPU unset: source slurm/unity.env or slurm/trex.env first" >&2; exit 1; }
@@ -16,9 +16,8 @@ if [[ ! -d "$SRC" ]]; then
 fi
 echo "frozen src: $SRC"
 for CHIP in "${CHIPS[@]}"; do
-    TAG="${CHIP//_/}"
-    [[ "${LISA_BF16:-none}" == none ]] || TAG+="-bf16$LISA_BF16"
-    for BAND in narrow full; do
+    TAG="${CHIP//_/}-bf16${LISA_BF16:-backbone}"
+    for BAND in band1 band2 band3 band4 band5; do
         [[ ! -e "reports/benchmarks/step-time-memory/data/$TAG-$BAND.jsonl" ]] || {
             echo "data/$TAG-$BAND.jsonl exists: move it aside first" >&2; exit 1; }
         sbatch --export=ALL,BENCH_SRC="$SRC" $CANNA_SBATCH_GPU --gres="gpu:$CHIP:1" \

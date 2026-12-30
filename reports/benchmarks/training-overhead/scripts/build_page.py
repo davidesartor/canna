@@ -5,12 +5,10 @@ Stdlib only; run from the repo root:
 """
 
 import json
-import re
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).parents[1]
-REPO = HERE.parents[2]
 sys.path.insert(0, str(HERE / "scripts"))
 import overhead as model  # noqa: E402
 
@@ -26,22 +24,8 @@ def sig(v, n: int = 4):
 
 
 def defaults() -> dict:
-    """The trainer's log_interval and total_steps, read from config.py and the band yamls without importing canna."""
-    text = (REPO / "src/canna/lisa/config.py").read_text()
-    log_interval = int(
-        re.search(r"^\s+log_interval: int = ([\d_]+)", text, re.M)[1].replace("_", "")
-    )
-    total = {
-        band: int(
-            re.search(
-                r"^total_steps: (\d+)",
-                (REPO / f"src/canna/lisa/configs/band/{band}.yaml").read_text(),
-                re.M,
-            )[1]
-        )
-        for band in ("narrow", "full")
-    }
-    return dict(log_interval=log_interval, total=total)
+    """The log_interval and the run lengths of the narrow and full bands when these runs were timed."""
+    return dict(log_interval=1000, total=dict(narrow=650_000, full=240_000))
 
 
 def overhead_rows() -> list[dict]:

@@ -1,11 +1,11 @@
 #!/bin/bash
-# Micro-batch and gradient-accumulation sweep of every band x size LISA training step
+# Batch sweep of every band x size LISA training step
 # (reports/benchmarks/step-time-memory/scripts/sweep_micro.py), all in one process. Records go to
 # reports/benchmarks/step-time-memory/data/<tag>.jsonl. Submit from the repo root
 # after `source slurm/<cluster>.env` (unity or trex):
 #     sbatch $CANNA_SBATCH_GPU --gres=gpu:1080_ti:1 \
-#         reports/benchmarks/step-time-memory/scripts/micro.sbatch 1080ti --bands full
-#     sbatch ... reports/benchmarks/step-time-memory/scripts/micro.sbatch smoke --bands narrow --sizes XS --max-micro 4 --max-batch 16
+#         reports/benchmarks/step-time-memory/scripts/micro.sbatch 1080ti-band5 --bands band5
+#     sbatch ... reports/benchmarks/step-time-memory/scripts/micro.sbatch smoke --bands band1 --sizes XS --max-batch 4
 # Flags go to sweep_micro.py; LISA_<FIELD> variables pass through to every config. Runs in 2 h
 # chunks: 5 min before the limit the job requeues itself (same id, args and log) and the sweep
 # resumes from its records, up to BENCH_CHUNKS chunks (default 6).
@@ -29,13 +29,13 @@ mkdir -p .slurm-logs reports/benchmarks/step-time-memory/data
 # arenas grown on demand would pile up per point and run out of memory early
 export XLA_PYTHON_CLIENT_PREALLOCATE=true
 export XLA_PYTHON_CLIENT_MEM_FRACTION=.95
-export XLA_FLAGS="--xla_gpu_enable_command_buffer="
+export XLA_FLAGS=""
 export UV_SYSTEM_CERTS=1
 
 # float32 LisaFlow compiles wrong on these GPUs at XLA's default GEMM autotuning (F20, F22),
 # so a run with a float32 backbone (any LISA_BF16 but backbone) switches autotuning off and asks for true fp32 matmuls
 # instead of TF32 (F23). bf16-backbone runs are left as they are.
-if [[ "${LISA_BF16:-none}" != backbone ]]; then
+if [[ "${LISA_BF16:-backbone}" != backbone ]]; then
     XLA_FLAGS="${XLA_FLAGS} --xla_gpu_autotune_level=0"
     export JAX_DEFAULT_MATMUL_PRECISION=highest
 fi

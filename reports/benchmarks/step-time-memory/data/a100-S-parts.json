@@ -1,0 +1,73 @@
+{
+ "chip": "NVIDIA A100-SXM4-80GB",
+ "size": "S",
+ "batch": 2048,
+ "draws": 16,
+ "rows": [
+  {
+   "band": 1,
+   "window_bins": 32,
+   "n_sources": 4,
+   "catalog_samples": 2048,
+   "data_ms": 1.9551135483197868,
+   "forward_ms": 9.973394975531846,
+   "forward_backward_ms": 39.10273947985843,
+   "update_ms": 21.540160989388824,
+   "step_ms": 43.72501749894582,
+   "eval_catalog_ms": 9.819670463912189,
+   "diagnostics_ms": 17.92463648598641
+  },
+  {
+   "band": 2,
+   "window_bins": 64,
+   "n_sources": 32,
+   "catalog_samples": 2048,
+   "data_ms": 5.725018447265029,
+   "forward_ms": 23.10207800474018,
+   "forward_backward_ms": 91.27271600300446,
+   "update_ms": 21.550528064835817,
+   "step_ms": 98.91666314797476,
+   "eval_catalog_ms": 22.778189508244395,
+   "diagnostics_ms": 43.16773801110685
+  },
+  {
+   "band": 3,
+   "window_bins": 128,
+   "n_sources": 64,
+   "catalog_samples": 2048,
+   "data_ms": 12.845103512518108,
+   "forward_ms": 37.98929543700069,
+   "forward_backward_ms": 158.11058349208906,
+   "update_ms": 21.465477941092104,
+   "step_ms": 174.16528670000844,
+   "eval_catalog_ms": 37.85840701311827,
+   "diagnostics_ms": 71.34783250512555
+  },
+  {
+   "band": 4,
+   "window_bins": 256,
+   "n_sources": 32,
+   "catalog_samples": 2048,
+   "data_ms": 14.002257492393255,
+   "forward_ms": 23.555336985737085,
+   "forward_backward_ms": 93.56475999811664,
+   "update_ms": 21.758837974630296,
+   "step_ms": 108.99474939797074,
+   "eval_catalog_ms": 23.27460056403652,
+   "diagnostics_ms": 44.34875352308154
+  },
+  {
+   "band": 5,
+   "window_bins": 512,
+   "n_sources": 4,
+   "catalog_samples": 2048,
+   "data_ms": 7.197515049483627,
+   "forward_ms": 11.275115015450865,
+   "forward_backward_ms": 43.563533981796354,
+   "update_ms": 21.661890496034175,
+   "step_ms": 51.49215895216912,
+   "eval_catalog_ms": 10.782841534819454,
+   "diagnostics_ms": 19.85284499824047
+  }
+ ]
+}
